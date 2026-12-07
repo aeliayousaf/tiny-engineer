@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <math.h>
 
 #include "animation.h"
 #include "animation/constants.h"
@@ -90,14 +91,16 @@ void commandHandStroke() {
 void commandHead() {
   if (g_headHigh) {
     const float upSpeed =
-      35.0f + 25.0f * randUnit();
+      anim::TYPING_HEAD_UP_SPEED_MIN_DEG_S +
+      anim::TYPING_HEAD_UP_SPEED_SPAN_DEG_S * randUnit();
     servoAt(SERVO_HEAD).setNormTarget(
       anim::TYPING_HEAD_HIGH,
       upSpeed
     );
   } else {
     const float downSpeed =
-      6.0f + 6.0f * randUnit();
+      anim::TYPING_HEAD_DOWN_SPEED_MIN_DEG_S +
+      anim::TYPING_HEAD_DOWN_SPEED_SPAN_DEG_S * randUnit();
     servoAt(SERVO_HEAD).setNormTarget(
       anim::TYPING_HEAD_LOW,
       downSpeed
@@ -165,12 +168,44 @@ void startTyping() {
   g_loggedSwaySplit = false;
   g_handPauseUntilMs = 0;
   g_swayPauseUntilMs = 0;
-  g_headHigh = true;
   g_headPauseUntilMs = 0;
   wavStreamStart(WavClip::Typing);
-  commandBodyNeckSway();
   commandHandStroke();
-  snapHeadToRangeHigh(anim::TYPING_HEAD_HIGH);
+
+  // Coming back from talking / face-me: get eyes on the keyboard quickly.
+  // Otherwise keep the old enter snap into the typing nod band.
+  const float headNow =
+    servoDegToNorm(SERVO_HEAD, servoAt(SERVO_HEAD).angle());
+  const float neckNow =
+    servoDegToNorm(SERVO_NECK, servoAt(SERVO_NECK).angle());
+  const float bodyNow =
+    servoDegToNorm(SERVO_BODY, servoAt(SERVO_BODY).angle());
+  const bool resumeFromFace =
+    headNow > (anim::TYPING_HEAD_HIGH + 0.08f) ||
+    fabsf(neckNow - anim::TYPING_NECK_MID) > 0.18f ||
+    fabsf(bodyNow - anim::TYPING_BODY_MID) > 0.18f;
+
+  if (resumeFromFace) {
+    g_headHigh = false;
+    servoAt(SERVO_HEAD).setNormTarget(
+      anim::TYPING_HEAD_LOW,
+      anim::TYPING_RESUME_HEAD_SPEED_DEG_S
+    );
+    servoAt(SERVO_NECK).setNormTarget(
+      anim::TYPING_NECK_MID,
+      anim::TYPING_RESUME_TORSO_SPEED_DEG_S
+    );
+    servoAt(SERVO_BODY).setNormTarget(
+      anim::TYPING_BODY_MID,
+      anim::TYPING_RESUME_TORSO_SPEED_DEG_S
+    );
+    // Start sway after the fast return settles (updateTyping watches pauses).
+    g_swayPauseUntilMs = millis() + 180;
+  } else {
+    g_headHigh = true;
+    commandBodyNeckSway();
+    snapHeadToRangeHigh(anim::TYPING_HEAD_HIGH);
+  }
 }
 
 void updateTyping(uint32_t now) {

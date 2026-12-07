@@ -18,6 +18,15 @@ constexpr float TRANSITION_HAND_SPEED_DEG_S = 90.0f;
 // for its first neck turn after a transition.
 constexpr float TYPING_SWAY_SPEED_MIN_DEG_S = 12.0f;
 constexpr float TYPING_SWAY_SPEED_SPAN_DEG_S = 18.0f;
+// Head nod while typing (deg/s). Down used to be ~6–12 and felt stuck after
+// returning from face-me / talking.
+constexpr float TYPING_HEAD_UP_SPEED_MIN_DEG_S = 35.0f;
+constexpr float TYPING_HEAD_UP_SPEED_SPAN_DEG_S = 25.0f;
+constexpr float TYPING_HEAD_DOWN_SPEED_MIN_DEG_S = 55.0f;
+constexpr float TYPING_HEAD_DOWN_SPEED_SPAN_DEG_S = 35.0f;
+// Resume from looking at the user: snap back over the keyboard.
+constexpr float TYPING_RESUME_HEAD_SPEED_DEG_S = 110.0f;
+constexpr float TYPING_RESUME_TORSO_SPEED_DEG_S = 80.0f;
 
 constexpr float TYPING_RIGHT_LOW = -1.0f;
 constexpr float TYPING_RIGHT_HIGH = TYPING_RIGHT_LOW + TYPING_HAND_BAND;
