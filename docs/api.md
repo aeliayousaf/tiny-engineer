@@ -208,7 +208,7 @@ curl http://tiny-engineer.local/settings
 ```json
 {
   "ok": true,
-  "sleep_timeout": 10,
+  "sleep_timeout": 15,
   "hostname": "tiny-engineer",
   "volume": 70,
   "welcome": true,
@@ -241,7 +241,7 @@ curl http://tiny-engineer.local/settings
 
 | Field | Meaning |
 | --- | --- |
-| `sleep_timeout` | Minutes of continuous animation `none` before OLED blanks (default **10**). Any non-idle animation keeps the device awake and restarts the idle clock when returning to `none`. Other APIs do not affect the timer. |
+| `sleep_timeout` | Minutes of continuous idle (`none` or ambient `thinking`) before the robot nods off / OLED blanks (default **15**). Typing, reading, talking, and other work poses keep it awake and restart the idle clock when idle resumes. Other APIs do not affect the timer. |
 | `hostname` | DHCP/mDNS label without `.local` (default **`tiny-engineer`**) |
 | `volume` | Speaker gain percent for tones and WAV playback (default **70**) |
 | `welcome` | Play welcome animation on boot when Wi-Fi connects (default **true**). Also enables head/neck motion during `sleep_inertia` loading |
@@ -433,7 +433,7 @@ curl -X POST "http://tiny-engineer.local/settings/reset"
 ```json
 {
   "ok": true,
-  "sleep_timeout": 10,
+  "sleep_timeout": 15,
   "hostname": "tiny-engineer",
   "volume": 70,
   "welcome": true,

@@ -7,7 +7,7 @@ import { App } from "../src/App";
 const DEFAULT_SETTINGS: Settings = {
   ok: true,
   hostname: "tiny-engineer",
-  sleep_timeout: 10,
+  sleep_timeout: 15,
   continuous_timeout: 5,
   volume: 70,
   welcome: true,

@@ -7,7 +7,7 @@
 class ActionList;
 class WifiNetworkList;
 
-constexpr uint32_t SETTINGS_DEFAULT_SLEEP_TIMEOUT_MIN = 10;
+constexpr uint32_t SETTINGS_DEFAULT_SLEEP_TIMEOUT_MIN = 15;
 constexpr const char* SETTINGS_DEFAULT_HOSTNAME = "tiny-engineer";
 constexpr uint8_t SETTINGS_DEFAULT_VOLUME = 70;
 constexpr bool SETTINGS_DEFAULT_WELCOME = true;

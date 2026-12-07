@@ -25,6 +25,13 @@ enum class SleepState {
 
 SleepState g_state = SleepState::Awake;
 uint32_t g_idleSinceMs = 0;
+// True while sitting on an idle pose (none / thinking) so ambient thinking
+// does not keep resetting the sleep clock.
+bool g_idleCounting = false;
+
+bool isSleepIdleAnimation(AnimationId id) {
+  return id == AnimationId::None || id == AnimationId::Thinking;
+}
 
 void commandSleepHead(float n) {
   servoAt(SERVO_HEAD).setNormTarget(n, SERVO_BOOT_SPEED_DEG_S);
@@ -61,6 +68,7 @@ void beginSleepClosing(uint32_t now) {
 
 void initSleep() {
   g_idleSinceMs = millis();
+  g_idleCounting = true;
 }
 
 void prepareSleepWakePose() {
@@ -86,10 +94,15 @@ void noteActivity(uint32_t now) {
 }
 
 void onAnimationApplied(AnimationId id, uint32_t now) {
-  if (id == AnimationId::None) {
-    noteActivity(now);
+  if (isSleepIdleAnimation(id)) {
+    if (!g_idleCounting) {
+      noteActivity(now);
+      g_idleCounting = true;
+    }
     return;
   }
+
+  g_idleCounting = false;
 
   if (id == AnimationId::Sleep) {
     return;
@@ -131,7 +144,7 @@ void updateSleep(uint32_t now) {
     case SleepState::Awake:
       // g_idleSinceMs may be set with millis() after this loop's `now`
       // (e.g. POST /anim during pollHttpServer). Guard against underflow.
-      if (getAnimation() == AnimationId::None &&
+      if (isSleepIdleAnimation(getAnimation()) &&
           now >= g_idleSinceMs &&
           now - g_idleSinceMs >= settingsSleepTimeoutMs()) {
         setAnimation(AnimationId::Sleep);
@@ -154,8 +167,9 @@ void updateSleep(uint32_t now) {
     case SleepState::Opening:
       if (updateSleepEyes(now) == SleepEyeResult::OpenComplete) {
         g_state = SleepState::Awake;
-        if (getAnimation() == AnimationId::None) {
+        if (isSleepIdleAnimation(getAnimation())) {
           g_idleSinceMs = now;
+          g_idleCounting = true;
         }
       }
       break;
