@@ -258,7 +258,7 @@ curl http://tiny-engineer.local/settings
 | `lcd1602_line1` / `lcd1602_line2` | Configured boot lines when `lcd1602_boot` is `config` (max **64** bytes each, no C0 control bytes, default empty). Persists when off. Applies **immediately** |
 | `continuous_timeout` | Minutes a continuous animation (`typing` / `reading` / `thinking` / `talking` / `waiting`) may run before the firmware switches to `attention` then idle (default **5**) |
 | `loading` | Boot loading screen: `progress` (bar + large IP for 3 s) or `sleep_inertia` (eyes wake; no bar/IP). Default **`progress`**. Applies on **next reboot** |
-| `eyes_style` | OLED eyes look: `classic` (procedural rounded eyes), `kaomoji` (animated faces), `cover` (full-half bars for an eye-hole mask), `dots` (12×12 circles), `kawaii` (round eyes with big moving pupils, a talking mouth, and blush), or `evil` (solid white scowling silhouettes). Default **`classic`**. Applies **immediately**. Classic, cover, and dots sequences are described under [`POST /anim`](#post-anim); kaomoji face mapping is under [Kaomoji eyes](#kaomoji-eyes); cover drawing is under [Cover eyes](#cover-eyes); dots drawing is under [Dots eyes](#dots-eyes); kawaii moods are under [Kawaii eyes](#kawaii-eyes); evil drawing is under [Evil eyes](#evil-eyes) |
+| `eyes_style` | OLED eyes look: `classic` (procedural rounded eyes), `kaomoji` (animated faces), `cover` (full-half bars for an eye-hole mask), `dots` (12×12 circles), `kawaii` (round eyes with big moving pupils, a talking mouth, and blush), or `evil` (solid white scowling silhouettes). Default **`classic`**. Applies **immediately**. If the saved style is not already `evil`, the firmware may temporarily draw `evil` (NVS unchanged) and force the onboard RGB lamp solid red: after about a minute on animation `none` (chance roll), or after roughly 1.5–2.5 minutes of continuous `typing` / `reading` / `thinking`. The overlay clears when that stretch ends. Classic, cover, and dots sequences are described under [`POST /anim`](#post-anim); kaomoji face mapping is under [Kaomoji eyes](#kaomoji-eyes); cover drawing is under [Cover eyes](#cover-eyes); dots drawing is under [Dots eyes](#dots-eyes); kawaii moods are under [Kawaii eyes](#kawaii-eyes); evil drawing is under [Evil eyes](#evil-eyes) |
 | `access_token_set` | `true` when a non-empty access token is stored (secret itself is never returned) |
 | `link_mode` | `""` unprovisioned, `"wifi"`, or `"usb"` (connection mode; see [`serial.md`](serial.md)) |
 | `wifi_configured` | `true` when at least one WiFi network is saved |
@@ -758,6 +758,66 @@ Wrong fields return **400** and do not move any servo:
 
 Assembled robot: firmware clamps to the NVS min/max from setup (stock defaults in [robot-movement.md](robot-movement.md)); this route still accepts 0–180 and clamps. For unclamped assembly moves, use setup AP `POST /setup/servo`.
 
+### `GET /oled`
+
+OLED overlay status. No hardware side effects.
+
+```bash
+curl http://tiny-engineer.local/oled
+```
+
+```json
+{ "ok": true, "oled": true, "mode": "none", "active": false, "sticky": false, "remaining_ms": 0 }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `oled` | Display was found at boot and is currently usable |
+| `mode` | `none`, `text`, or `progress` |
+| `active` | Overlay currently owns the panel (eyes paused) |
+| `sticky` | Overlay stays until `mode=eyes` (or a new overlay) |
+| `remaining_ms` | Time left before eyes return; `0` when inactive or sticky |
+
+### `POST /oled`
+
+Temporary OLED overlay: two-line text or a progress bar, then eyes again. Non-blocking (returns immediately). Eyes stay paused until the hold ends, `mode` is `eyes`/`none`, sleep blanks the panel, or setup AP takes over. Requires Bearer when auth is enabled. Unavailable during setup AP (**409**) or with no OLED (**503**).
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `mode` | string | yes | `text`, `progress`, or `eyes` (`none` same as `eyes`) |
+| `line1` | string | for `text` | Top line (truncated to 21 chars) |
+| `line2` | string | no | Second line (truncated to 21 chars) |
+| `label` | string | no | Progress label (default `Working`, truncated to 21 chars) |
+| `pct` | integer | for `progress` without `total` | Fill 0–100 |
+| `step` / `total` | integers | alt for `progress` | Step counter (`total` 1–999); overrides `pct` |
+| `ms` | integer | no | Hold 1–60000 then eyes; omit = **3000**; `0` = sticky until cleared |
+
+```bash
+curl -X POST http://tiny-engineer.local/oled -H "Content-Type: application/json" \
+  -d '{"mode":"text","line1":"Build","line2":"passed","ms":2500}'
+curl -X POST http://tiny-engineer.local/oled -H "Content-Type: application/json" \
+  -d '{"mode":"progress","label":"Compile","pct":40,"ms":0}'
+curl -X POST http://tiny-engineer.local/oled -H "Content-Type: application/json" \
+  -d '{"mode":"progress","label":"Steps","step":2,"total":5}'
+curl -X POST http://tiny-engineer.local/oled -H "Content-Type: application/json" \
+  -d '{"mode":"eyes"}'
+```
+
+```json
+{ "ok": true, "oled": true, "mode": "text", "active": true, "sticky": false, "remaining_ms": 2500 }
+```
+
+| `error` | When |
+| --- | --- |
+| `mode required` | `mode` missing or empty |
+| `mode must be text, progress, or eyes` | Unknown `mode` |
+| `line1 required` | `text` without a non-empty `line1` |
+| `pct or step+total required` | `progress` without `pct` or `total` |
+| `step required with total` | `total` set without `step` |
+| `invalid ms` / `invalid pct` / `invalid step` / `invalid total` | Out of range or wrong type |
+| `oled overlay unavailable during setup AP` | Setup AP is up (**409**) |
+| `oled unavailable` | No display (**503**) |
+
 ### `GET /anim`
 
 Current animation name. Default at boot: `none`. No hardware side effects.
@@ -957,6 +1017,8 @@ Onboard WS2812 on **GPIO10** (`RGB_LED_PIN`). Byte order is the saved `rgb_order
 | `attention`, `error`, `dead` | Red pulse: 500 ms 10%→100%, 500 ms hold 100%, 500 ms 100%→10%, repeat |
 | `abort` | Red (full intensity, solid) |
 | `none`, `sleep` | Off |
+
+Temporary evil eyes (idle prank or long coding stretch; see `eyes_style`) override the table above with solid red until the overlay clears. Pulse modes (`attention` / `error` / `dead`) are unchanged because they already clear the overlay.
 
 Transitions take **1 s** with smooth fade in/out (pulse modes start immediately, no enter fade):
 

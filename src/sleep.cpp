@@ -5,6 +5,7 @@
 #include "display/eyes.h"
 #include "display/eyes/core/internal.h"
 #include "display/oled.h"
+#include "display/oled_overlay.h"
 #include "extensions/lcd1602/lcd1602.h"
 #include "hardware/servo_wrapper.h"
 #include "network/wifi_connect.h"
@@ -139,6 +140,7 @@ void updateSleep(uint32_t now) {
 
     case SleepState::Closing:
       if (updateSleepEyes(now) == SleepEyeResult::CloseComplete) {
+        oledOverlayAbort();
         blankOled();
         sleepOled();
         stopEyes();

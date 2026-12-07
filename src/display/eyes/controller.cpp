@@ -9,12 +9,14 @@
 #include "animation/util.h"
 #include "display/eyes.h"
 #include "display/oled.h"
+#include "display/oled_overlay.h"
 #include "display/eyes/core/blink.h"
 #include "display/eyes/core/constants.h"
 #include "display/eyes/core/impact.h"
 #include "display/eyes/core/internal.h"
 #include "display/eyes/core/util.h"
 #include "display/eyes/styles/eye_style.h"
+#include "display/eyes/styles/idle_evil.h"
 #include "display/eyes/styles/kaomoji.h"
 #include "settings/settings.h"
 
@@ -118,7 +120,7 @@ bool advanceSleepEyeAnim(uint32_t now) {
 }
 
 void noteStyleIfChanged() {
-  const char* styleId = settingsEyesStyle();
+  const char* styleId = eyesEffectiveStyleId();
   if (strcmp(g_lastDrawnStyle, styleId) != 0) {
     strncpy(g_lastDrawnStyle, styleId, SETTINGS_EYES_STYLE_MAX_LEN);
     g_lastDrawnStyle[SETTINGS_EYES_STYLE_MAX_LEN] = '\0';
@@ -204,6 +206,10 @@ void setEyeMode(EyeMode mode, uint32_t now) {
 }
 
 void startEyes() {
+  // Overlay owns the panel until it expires or POST /oled mode=eyes.
+  if (oledOverlayActive()) {
+    return;
+  }
   g_eyesActive = true;
   blinkResetCounters();
   blinkSetOpenAmount(1.0f);

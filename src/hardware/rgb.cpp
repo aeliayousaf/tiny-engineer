@@ -2,6 +2,7 @@
 #include "esp32-hal-rgb-led.h"
 
 #include "animation.h"
+#include "display/eyes/styles/idle_evil.h"
 #include "network/wifi_connect.h"
 #include "pins.h"
 #include "hardware/rgb.h"
@@ -105,6 +106,14 @@ void writeRgb(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 void resolveAnimationTarget(AnimationId id, uint8_t& r, uint8_t& g, uint8_t& b) {
+  // Temporary evil eyes (idle prank or long coding stretch) force solid red.
+  if (eyesTemporaryEvilActive()) {
+    r = RGB_ANIM_RED;
+    g = 0;
+    b = 0;
+    return;
+  }
+
   switch (id) {
     case AnimationId::Typing:
     case AnimationId::Reading:
@@ -306,6 +315,7 @@ void setRgbForAnimation(AnimationId id, uint32_t nowMs) {
 
 void updateRgb(uint32_t nowMs) {
   static bool wasProvisioning = false;
+  static bool wasTempEvil = false;
 
   if (wifiProvisioningMode()) {
     if (g_setupLedHold) {
@@ -322,6 +332,12 @@ void updateRgb(uint32_t nowMs) {
 
   if (wasProvisioning) {
     wasProvisioning = false;
+    setRgbForAnimation(getAnimation(), nowMs);
+  }
+
+  const bool tempEvil = eyesTemporaryEvilActive();
+  if (tempEvil != wasTempEvil) {
+    wasTempEvil = tempEvil;
     setRgbForAnimation(getAnimation(), nowMs);
   }
 

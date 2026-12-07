@@ -7,6 +7,7 @@
 #include "display/eyes.h"
 #include "display/oled.h"
 #include "display/oled_internal.h"
+#include "display/oled_overlay.h"
 #include "network/wifi_connect.h"
 #include "settings/settings.h"
 
@@ -33,6 +34,8 @@ void showProvisioningOled(
   const char* line1,
   const char* line2
 ) {
+  // Drop any runtime overlay so the setup AP owns the panel.
+  oledOverlayAbort();
   stopEyes();
   wakeOled();
   lastProvisionRotateMs = 0;

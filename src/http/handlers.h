@@ -10,6 +10,9 @@ void handleHealth(WebServer& server);
 void handleAnimGet(WebServer& server);
 void handleAnimPost(WebServer& server);
 
+void handleOledGet(WebServer& server);
+void handleOledPost(WebServer& server);
+
 // /play streams its body: handlePlayBody runs for each slice, handlePlayDone once it is consumed.
 void handlePlayBody(WebServer& server);
 void handlePlayDone(WebServer& server);

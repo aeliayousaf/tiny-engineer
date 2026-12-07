@@ -31,6 +31,8 @@ constexpr Route kRoutes[] = {
   {"/health", HTTP_GET, handleHealth, Access::Token},
   {"/anim", HTTP_GET, handleAnimGet, Access::Configured},
   {"/anim", HTTP_POST, handleAnimPost, Access::Configured},
+  {"/oled", HTTP_GET, handleOledGet, Access::Configured},
+  {"/oled", HTTP_POST, handleOledPost, Access::Configured},
   {"/settings", HTTP_GET, handleSettingsGet, Access::Token},
   {"/settings", HTTP_POST, handleSettingsPost, Access::Token},
   {"/settings/reset", HTTP_POST, handleSettingsReset, Access::Token},

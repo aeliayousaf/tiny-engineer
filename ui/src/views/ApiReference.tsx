@@ -19,6 +19,8 @@ const ROUTES = [
   ["POST", "/actions/test", "Simulate an event type for Actions"],
   ["GET", "/anim", "Current animation name"],
   ["POST", "/anim", "Set animation (see parameters below)"],
+  ["GET", "/oled", "OLED overlay status"],
+  ["POST", "/oled", "Temporary OLED text or progress, then eyes"],
   ["POST", "/play", "Stream a WAV while an animation runs (see parameters below)"],
   ["POST", "/test/audio", "Play tone test"],
   ["POST", "/test/audio/bell", "Play bell WAV from LittleFS"],

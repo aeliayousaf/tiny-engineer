@@ -11,6 +11,8 @@ Extensible eye renderers selected by Config / `POST /settings` `{"eyes_style":"�
 | `kawaii` | Round eyes with big moving pupils, a talking mouth, and blush. Each animation has its own mood (with occasional accents while idle, typing, reading, or thinking), the mouth says the stock voice clips in sync, and the bell gets a celebration ([`kawaii/`](kawaii/)) |
 | `evil` | Solid white scowling silhouettes (pointed high outers, rounded low inners, concave brow notch, convex bottoms; no pupils). Always menacing; pose and blink track classic |
 
+**Temporary evil:** when the saved style is not already `evil`, firmware may temporarily draw `evil` and force the onboard RGB lamp solid red — after roughly a minute on `none` (chance roll), or after ~1.5–2.5 minutes of continuous `typing` / `reading` / `thinking`. The overlay clears when that stretch ends. NVS `eyes_style` is not written.
+
 ## Add a style
 
 1. Implement an `EyeStyleRenderer` in a new `styles/*.cpp` (export `const EyeStyleRenderer kFooEyeStyle`).

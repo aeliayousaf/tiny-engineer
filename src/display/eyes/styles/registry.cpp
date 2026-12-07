@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include "display/eyes/styles/idle_evil.h"
 #include "settings/settings.h"
 
 extern const EyeStyleRenderer kClassicEyeStyle;
@@ -37,5 +38,5 @@ const EyeStyleRenderer* findEyeStyle(const char* id) {
 }
 
 const EyeStyleRenderer* currentEyeStyle() {
-  return findEyeStyle(settingsEyesStyle());
+  return findEyeStyle(eyesEffectiveStyleId());
 }

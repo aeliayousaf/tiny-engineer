@@ -4,7 +4,9 @@
 
 #include "animation.h"
 #include "audio/wav_stream.h"
+#include "display/eyes/styles/idle_evil.h"
 #include "display/oled.h"
+#include "display/oled_overlay.h"
 #include "extensions/lcd1602/lcd1602.h"
 #include "hardware/i2c_health.h"
 #include "hardware/rgb.h"
@@ -17,6 +19,8 @@ void tickRobot() {
   updateI2cHealth();
   pollWifi();
   updateProvisioningOled(now);
+  oledOverlayPoll(now);
+  eyesUpdateIdleEvil(now);
   updateAnimation();
   // Button SFX (and any other orphan LittleFS stream) needs a pump when no
   // animation owns the stream; anim updates already call wavStreamUpdate.
