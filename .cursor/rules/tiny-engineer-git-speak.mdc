@@ -1,0 +1,17 @@
+---
+description: Robot announces git commit/push via Tiny Engineer speak.ps1
+alwaysApply: true
+---
+
+# Tiny Engineer git speech
+
+When the user asks to commit and/or push (e.g. "commit to git", "push", or a GitHub URL):
+
+1. **Before** git work, run:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Pushing to GitHub." talking`
+2. Perform the commit/push.
+3. **After success**, run:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Files committed." talking`
+4. On failure, speak a short `"Commit failed."` (or similar) instead.
+
+Follow the `tiny-engineer-play` skill for speak details.
