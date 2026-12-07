@@ -19,7 +19,7 @@ namespace {
 
 // Torso turned to the robot's left, away from the bell (body + = left).
 constexpr float WAIT_BODY = 0.8f;
-constexpr float WAIT_SETTLE_SPEED_DEG_S = 30.0f;
+constexpr float WAIT_SETTLE_SPEED_DEG_S = 55.0f;
 
 // Left hand rests on the desk (+1, its scale is inverted) and lifts toward -
 // a little for each tap.
@@ -42,10 +42,10 @@ constexpr float WAIT_HEAD_JITTER = 0.06f;
 constexpr float WAIT_NECK_JITTER = 0.05f;
 constexpr uint32_t WAIT_LOOK_HOLD_MIN_MS = 3000;
 constexpr uint32_t WAIT_LOOK_HOLD_MAX_MS = 7000;
-// Longer moves for the wide corners keep the head speed calm.
-constexpr uint32_t WAIT_LOOK_MOVE_MIN_MS = 1400;
-constexpr uint32_t WAIT_LOOK_MOVE_MAX_MS = 2300;
-constexpr uint32_t WAIT_LOOK_STAGGER_MAX_MS = 200;
+// Wide corner glances — kept eased, but snappier than the old ~2 s sweeps.
+constexpr uint32_t WAIT_LOOK_MOVE_MIN_MS = 700;
+constexpr uint32_t WAIT_LOOK_MOVE_MAX_MS = 1200;
+constexpr uint32_t WAIT_LOOK_STAGGER_MAX_MS = 100;
 
 struct WaitCorner {
   const char* name;

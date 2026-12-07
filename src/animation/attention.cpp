@@ -17,7 +17,7 @@ using anim::stopAnimServos;
 namespace {
 
 constexpr float ATTENTION_PREP_SPEED_DEG_S = 140.0f;
-constexpr float ATTENTION_WAIT_SPEED_DEG_S = 18.0f;
+constexpr float ATTENTION_WAIT_SPEED_DEG_S = 40.0f;
 constexpr float ATTENTION_WAVE_SPEED_DEG_S = 55.0f;
 
 enum class AttentionPhase {

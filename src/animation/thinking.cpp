@@ -33,9 +33,18 @@ constexpr float THINK_LEFT_REST = 1.0f;
 constexpr float THINK_RIGHT_REST = -1.0f;
 constexpr float THINK_LEFT_RAISED = -0.15f;
 constexpr float THINK_RIGHT_RAISED = 0.85f;
+// Higher lift for a head-scratch (no elbow — hand joint only).
+constexpr float THINK_LEFT_SCRATCH = -0.85f;
+constexpr float THINK_RIGHT_SCRATCH = 1.0f;
+constexpr float THINK_SCRATCH_PUMP = 0.28f;
 constexpr float THINK_HAND_SPEED_DEG_S = 55.0f;
+constexpr float THINK_SCRATCH_SPEED_DEG_S = 95.0f;
 constexpr uint32_t THINK_HAND_HOLD_MIN_MS = 700;
 constexpr uint32_t THINK_HAND_HOLD_MAX_MS = 1600;
+constexpr uint8_t THINK_SCRATCH_PUMP_MIN = 3;
+constexpr uint8_t THINK_SCRATCH_PUMP_MAX = 5;
+// Guarantee a visible scratch early in each thinking stretch.
+constexpr uint32_t THINK_FORCE_SCRATCH_AFTER_MS = 5000;
 
 enum class ThinkPhase {
   TransitionPark,
@@ -44,6 +53,7 @@ enum class ThinkPhase {
   MicroMove,
   HandRaise,
   HandHold,
+  HandScratch,
   HandLower,
 };
 
@@ -64,6 +74,12 @@ uint8_t g_thinkMicroChain = 0;
 int8_t g_thinkHandServo = -1;  // SERVO_HAND_LEFT / RIGHT while waving; -1 idle
 uint32_t g_thinkHandHoldUntilMs = 0;
 uint32_t g_thinkNextHandMs = 0;
+bool g_thinkHandScratch = false;
+bool g_thinkDidScratchThisRun = false;
+float g_thinkScratchHigh = 0.0f;
+float g_thinkScratchLow = 0.0f;
+uint8_t g_thinkScratchPumpsLeft = 0;
+bool g_thinkScratchAtHigh = true;
 
 constexpr ThinkPose THINK_POSES[] = {
   {6.0f / 7.0f, 0.0f},
@@ -178,13 +194,13 @@ void tickThinkAxisMoves(uint32_t now) {
 }
 
 uint32_t primaryDurationMs(float deltaNorm) {
-  const uint32_t base = randRangeMs(480, 950);
+  const uint32_t base = randRangeMs(220, 480);
   const float scale = 0.65f + 0.55f * (deltaNorm / 0.57f);
   return (uint32_t)(base * constrain(scale, 0.65f, 1.2f));
 }
 
 uint32_t microDurationMs() {
-  return randRangeMs(300, 700);
+  return randRangeMs(140, 320);
 }
 
 void startThinkPrimaryMove(uint32_t now, const ThinkPose& pose) {
@@ -197,7 +213,7 @@ void startThinkPrimaryMove(uint32_t now, const ThinkPose& pose) {
     primaryDurationMs(fabsf(headTo - headFrom));
   const uint32_t neckDur =
     primaryDurationMs(fabsf(neckTo - neckFrom));
-  const uint32_t stagger = randRangeMs(100, 320);
+  const uint32_t stagger = randRangeMs(40, 140);
   const bool headFirst = randChance(50);
 
   uint32_t headStart = now;
@@ -318,20 +334,81 @@ bool beginThinkHandRaise(uint32_t now) {
   if (now < g_thinkNextHandMs) {
     return false;
   }
-  // Occasional "hey, over here" wave while pondering.
-  if (!randChance(22)) {
-    g_thinkNextHandMs = now + randRangeMs(1800, 4200);
+
+  const bool forceScratch = !g_thinkDidScratchThisRun
+    && (now - g_animationStartedMs) >= THINK_FORCE_SCRATCH_AFTER_MS;
+
+  // Occasional wave or head-scratch while pondering / idling.
+  // Forced first scratch skips the miss roll so it actually shows up.
+  if (!forceScratch && !randChance(40)) {
+    g_thinkNextHandMs = now + randRangeMs(1200, 2800);
     return false;
   }
 
-  const bool left = randChance(50);
+  // Prefer the right hand for scratches (clearer at the desk).
+  const bool left = forceScratch ? false : randChance(35);
+  g_thinkHandScratch = forceScratch || randChance(70);
   g_thinkHandServo = left ? SERVO_HAND_LEFT : SERVO_HAND_RIGHT;
-  const float raised = left ? THINK_LEFT_RAISED : THINK_RIGHT_RAISED;
-  servoAt(g_thinkHandServo).setNormTarget(raised, THINK_HAND_SPEED_DEG_S);
+
+  float raised;
+  if (g_thinkHandScratch) {
+    raised = left ? THINK_LEFT_SCRATCH : THINK_RIGHT_SCRATCH;
+    g_thinkScratchHigh = raised;
+    // Pump toward rest, then back — bigger travel so it reads as a scratch.
+    g_thinkScratchLow = left
+      ? clampThinkNorm(raised + THINK_SCRATCH_PUMP)
+      : clampThinkNorm(raised - THINK_SCRATCH_PUMP);
+    g_thinkScratchPumpsLeft = (uint8_t)(
+      THINK_SCRATCH_PUMP_MIN +
+      (esp_random() %
+        (uint32_t)(THINK_SCRATCH_PUMP_MAX - THINK_SCRATCH_PUMP_MIN + 1))
+    );
+    g_thinkScratchAtHigh = true;
+    g_thinkDidScratchThisRun = true;
+    // Tip head / neck toward the scratching hand.
+    const float headFrom =
+      servoDegToNorm(SERVO_HEAD, servoAt(SERVO_HEAD).angle());
+    const float neckFrom =
+      servoDegToNorm(SERVO_NECK, servoAt(SERVO_NECK).angle());
+    beginThinkAxisMove(
+      g_thinkHeadMove,
+      headFrom,
+      clampThinkNorm(headFrom + 0.18f),
+      now,
+      randRangeMs(140, 260)
+    );
+    beginThinkAxisMove(
+      g_thinkNeckMove,
+      neckFrom,
+      clampThinkNorm(neckFrom + (left ? 0.28f : -0.28f)),
+      now,
+      randRangeMs(150, 280)
+    );
+    servoAt(g_thinkHandServo)
+      .setNormTarget(raised, THINK_SCRATCH_SPEED_DEG_S);
+  } else {
+    raised = left ? THINK_LEFT_RAISED : THINK_RIGHT_RAISED;
+    servoAt(g_thinkHandServo).setNormTarget(raised, THINK_HAND_SPEED_DEG_S);
+  }
+
   g_thinkPhase = ThinkPhase::HandRaise;
-  serialLogPrint("[anim] think hand raise ");
+  serialLogPrint("[anim] think hand ");
+  serialLogPrint(g_thinkHandScratch ? "scratch " : "raise ");
   serialLogPrintln(left ? "left" : "right");
   return true;
+}
+
+void beginThinkHandLower(uint32_t now) {
+  (void)now;
+  if (g_thinkHandServo >= 0) {
+    const float rest = (g_thinkHandServo == SERVO_HAND_LEFT)
+      ? THINK_LEFT_REST
+      : THINK_RIGHT_REST;
+    const float speed =
+      g_thinkHandScratch ? THINK_SCRATCH_SPEED_DEG_S : THINK_HAND_SPEED_DEG_S;
+    servoAt(g_thinkHandServo).setNormTarget(rest, speed);
+  }
+  g_thinkPhase = ThinkPhase::HandLower;
 }
 
 }  // namespace
@@ -353,7 +430,11 @@ void startThinking(uint32_t animationStartedMs) {
   g_thinkMicroChain = 0;
   g_thinkHandServo = -1;
   g_thinkHandHoldUntilMs = 0;
-  g_thinkNextHandMs = animationStartedMs + randRangeMs(2500, 5500);
+  // First gesture soon so a forced scratch can land ~5–8 s in.
+  g_thinkNextHandMs = animationStartedMs + randRangeMs(1800, 3500);
+  g_thinkHandScratch = false;
+  g_thinkDidScratchThisRun = false;
+  g_thinkScratchPumpsLeft = 0;
 }
 
 void updateThinking(uint32_t now) {
@@ -421,6 +502,10 @@ void updateThinking(uint32_t now) {
     case ThinkPhase::HandRaise:
       if (g_thinkHandServo >= 0 &&
           !servoAt(g_thinkHandServo).isMoving()) {
+        if (g_thinkHandScratch) {
+          g_thinkPhase = ThinkPhase::HandScratch;
+          break;
+        }
         g_thinkHandHoldUntilMs =
           now + randRangeMs(THINK_HAND_HOLD_MIN_MS, THINK_HAND_HOLD_MAX_MS);
         g_thinkPhase = ThinkPhase::HandHold;
@@ -429,20 +514,35 @@ void updateThinking(uint32_t now) {
 
     case ThinkPhase::HandHold:
       if (now >= g_thinkHandHoldUntilMs) {
-        if (g_thinkHandServo >= 0) {
-          const float rest = (g_thinkHandServo == SERVO_HAND_LEFT)
-            ? THINK_LEFT_REST
-            : THINK_RIGHT_REST;
-          servoAt(g_thinkHandServo).setNormTarget(rest, THINK_HAND_SPEED_DEG_S);
-        }
-        g_thinkPhase = ThinkPhase::HandLower;
+        beginThinkHandLower(now);
       }
+      break;
+
+    case ThinkPhase::HandScratch:
+      if (g_thinkHandServo < 0) {
+        beginThinkHandLower(now);
+        break;
+      }
+      if (servoAt(g_thinkHandServo).isMoving()) {
+        break;
+      }
+      if (g_thinkScratchPumpsLeft == 0) {
+        beginThinkHandLower(now);
+        break;
+      }
+      g_thinkScratchAtHigh = !g_thinkScratchAtHigh;
+      servoAt(g_thinkHandServo).setNormTarget(
+        g_thinkScratchAtHigh ? g_thinkScratchHigh : g_thinkScratchLow,
+        THINK_SCRATCH_SPEED_DEG_S
+      );
+      g_thinkScratchPumpsLeft--;
       break;
 
     case ThinkPhase::HandLower:
       if (g_thinkHandServo < 0 ||
           !servoAt(g_thinkHandServo).isMoving()) {
         g_thinkHandServo = -1;
+        g_thinkHandScratch = false;
         g_thinkNextHandMs = now + randRangeMs(4000, 9000);
         g_thinkDidMicro = false;
         g_thinkMicroChain = 0;

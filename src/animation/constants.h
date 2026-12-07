@@ -12,7 +12,7 @@ constexpr float TYPING_SWAY = 1.0f / 9.0f;
 constexpr float READING_HEAD_BAND = 2.0f / 7.0f;
 constexpr float READING_NECK_SWAY = 2.0f / 9.0f;
 
-constexpr float TRANSITION_TORSO_SPEED_DEG_S = 25.0f;
+constexpr float TRANSITION_TORSO_SPEED_DEG_S = 55.0f;
 constexpr float TRANSITION_HAND_SPEED_DEG_S = 90.0f;
 // Typing body/neck sway speed (deg/s): min + span * random. Reading reuses it
 // for its first neck turn after a transition.
@@ -51,7 +51,7 @@ constexpr float TALKING_NECK_SWAY = 1.0f / 6.0f;
 constexpr float TALKING_BODY_SWAY = 1.0f / 10.0f;
 // Neck and body turn to the face pose at this speed when talking starts; the
 // slow drift and sway begin only after they arrive.
-constexpr float TALKING_FACE_ARRIVE_SPEED_DEG_S = 40.0f;
+constexpr float TALKING_FACE_ARRIVE_SPEED_DEG_S = 85.0f;
 constexpr float TALKING_HAND_LIFT = TYPING_HAND_BAND * 2.0f;
 constexpr float TALKING_HAND_LIFT_AMBIENT = TYPING_HAND_BAND * 1.4f;
 constexpr float TALKING_EMPHASIS_NOD = 0.18f;

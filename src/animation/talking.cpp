@@ -52,7 +52,7 @@ void commandAmbientHeadBeat() {
 void commandNeckDrift() {
   const float target =
     servoSaturateNorm(g_face.neck + anim::TALKING_NECK_SWAY * (2.0f * randUnit() - 1.0f));
-  servoAt(SERVO_NECK).setNormTarget(target, 8.0f + 8.0f * randUnit());
+  servoAt(SERVO_NECK).setNormTarget(target, 16.0f + 14.0f * randUnit());
 }
 
 void commandBodyDrift() {
