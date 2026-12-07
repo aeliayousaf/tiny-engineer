@@ -28,12 +28,23 @@ constexpr float THINK_HEAD_MICRO_SPAN = 3.5f / 35.0f;
 constexpr float THINK_NECK_MICRO = 1.5f / 45.0f;
 constexpr float THINK_NECK_MICRO_SPAN = 3.5f / 45.0f;
 constexpr uint32_t THINK_MIN_POSE_CHANGE_MS = 2200;
+// Hands at rest: left +1 (down), right -1 (down). Raise toward the opposite.
+constexpr float THINK_LEFT_REST = 1.0f;
+constexpr float THINK_RIGHT_REST = -1.0f;
+constexpr float THINK_LEFT_RAISED = -0.15f;
+constexpr float THINK_RIGHT_RAISED = 0.55f;
+constexpr float THINK_HAND_SPEED_DEG_S = 55.0f;
+constexpr uint32_t THINK_HAND_HOLD_MIN_MS = 700;
+constexpr uint32_t THINK_HAND_HOLD_MAX_MS = 1600;
 
 enum class ThinkPhase {
   TransitionPark,
   PrimaryMove,
   Pause,
   MicroMove,
+  HandRaise,
+  HandHold,
+  HandLower,
 };
 
 struct ThinkPose {
@@ -50,6 +61,9 @@ uint8_t g_thinkPoseIndex = 0;
 uint8_t g_thinkPoseChanges = 0;
 bool g_thinkDidMicro = false;
 uint8_t g_thinkMicroChain = 0;
+int8_t g_thinkHandServo = -1;  // SERVO_HAND_LEFT / RIGHT while waving; -1 idle
+uint32_t g_thinkHandHoldUntilMs = 0;
+uint32_t g_thinkNextHandMs = 0;
 
 constexpr ThinkPose THINK_POSES[] = {
   {6.0f / 7.0f, 0.0f},
@@ -300,6 +314,26 @@ void beginNextThinkPose(uint32_t now) {
   startThinkPrimaryMove(now, perturbedPose(g_thinkPoseIndex));
 }
 
+bool beginThinkHandRaise(uint32_t now) {
+  if (now < g_thinkNextHandMs) {
+    return false;
+  }
+  // Occasional "hey, over here" wave while pondering.
+  if (!randChance(22)) {
+    g_thinkNextHandMs = now + randRangeMs(1800, 4200);
+    return false;
+  }
+
+  const bool left = randChance(50);
+  g_thinkHandServo = left ? SERVO_HAND_LEFT : SERVO_HAND_RIGHT;
+  const float raised = left ? THINK_LEFT_RAISED : THINK_RIGHT_RAISED;
+  servoAt(g_thinkHandServo).setNormTarget(raised, THINK_HAND_SPEED_DEG_S);
+  g_thinkPhase = ThinkPhase::HandRaise;
+  serialLogPrint("[anim] think hand raise ");
+  serialLogPrintln(left ? "left" : "right");
+  return true;
+}
+
 }  // namespace
 
 void startThinking(uint32_t animationStartedMs) {
@@ -317,6 +351,9 @@ void startThinking(uint32_t animationStartedMs) {
   g_thinkPoseChanges = 0;
   g_thinkDidMicro = false;
   g_thinkMicroChain = 0;
+  g_thinkHandServo = -1;
+  g_thinkHandHoldUntilMs = 0;
+  g_thinkNextHandMs = animationStartedMs + randRangeMs(2500, 5500);
 }
 
 void updateThinking(uint32_t now) {
@@ -351,6 +388,9 @@ void updateThinking(uint32_t now) {
       if (now < g_thinkPauseUntilMs) {
         break;
       }
+      if (beginThinkHandRaise(now)) {
+        break;
+      }
       if (!g_thinkDidMicro && randChance(48)) {
         beginThinkMicroMove(now);
         break;
@@ -375,6 +415,38 @@ void updateThinking(uint32_t now) {
     case ThinkPhase::MicroMove:
       if (!thinkMovesActive()) {
         enterThinkPause(now, true);
+      }
+      break;
+
+    case ThinkPhase::HandRaise:
+      if (g_thinkHandServo >= 0 &&
+          !servoAt(g_thinkHandServo).isMoving()) {
+        g_thinkHandHoldUntilMs =
+          now + randRangeMs(THINK_HAND_HOLD_MIN_MS, THINK_HAND_HOLD_MAX_MS);
+        g_thinkPhase = ThinkPhase::HandHold;
+      }
+      break;
+
+    case ThinkPhase::HandHold:
+      if (now >= g_thinkHandHoldUntilMs) {
+        if (g_thinkHandServo >= 0) {
+          const float rest = (g_thinkHandServo == SERVO_HAND_LEFT)
+            ? THINK_LEFT_REST
+            : THINK_RIGHT_REST;
+          servoAt(g_thinkHandServo).setNormTarget(rest, THINK_HAND_SPEED_DEG_S);
+        }
+        g_thinkPhase = ThinkPhase::HandLower;
+      }
+      break;
+
+    case ThinkPhase::HandLower:
+      if (g_thinkHandServo < 0 ||
+          !servoAt(g_thinkHandServo).isMoving()) {
+        g_thinkHandServo = -1;
+        g_thinkNextHandMs = now + randRangeMs(4000, 9000);
+        g_thinkDidMicro = false;
+        g_thinkMicroChain = 0;
+        enterThinkPause(now, false);
       }
       break;
   }
