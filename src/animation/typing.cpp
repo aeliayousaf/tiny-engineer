@@ -57,7 +57,8 @@ void commandBodyNeckSway() {
 }
 
 void commandHandStroke() {
-  if (!randChance(45)) {
+  // Prefer alternating hands — reads as faster, more aggressive typing.
+  if (!randChance(22)) {
     g_typingMoveRight = !g_typingMoveRight;
   }
 
@@ -70,10 +71,11 @@ void commandHandStroke() {
     g_leftIsPress = !g_leftIsPress;
   }
 
-  const float lift = 0.55f + 0.45f * randUnit();
+  // Full lifts, near-max speed on both press and release.
+  const float lift = 0.8f + 0.2f * randUnit();
   const float speedDegS = isPress
-    ? SERVO_MAX_SPEED_DEG_S * (0.55f + 0.20f * randUnit())
-    : SERVO_MAX_SPEED_DEG_S * (0.85f + 0.15f * randUnit());
+    ? SERVO_MAX_SPEED_DEG_S * (0.88f + 0.12f * randUnit())
+    : SERVO_MAX_SPEED_DEG_S * (0.92f + 0.08f * randUnit());
 
   if (g_typingMoveRight) {
     const float target = isPress
@@ -110,8 +112,8 @@ void commandHead() {
 
 void advanceTypingStep() {
   const uint32_t pauseMs = g_lastStrokeWasPress
-    ? randRangeMs(15, 40)
-    : (randChance(8) ? randRangeMs(40, 90) : randRangeMs(0, 25));
+    ? randRangeMs(0, 18)
+    : (randChance(5) ? randRangeMs(25, 55) : randRangeMs(0, 12));
   g_handPauseUntilMs = millis() + pauseMs;
 }
 

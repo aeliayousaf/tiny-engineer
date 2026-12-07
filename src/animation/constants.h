@@ -6,7 +6,8 @@ namespace anim {
 
 // Pose units are -1..1 (saved min / mid / max). Speeds stay deg/s.
 
-constexpr float TYPING_HAND_BAND = 1.0f / 3.0f;
+// Wider lift band = punchier keystrokes (was 1/3).
+constexpr float TYPING_HAND_BAND = 0.5f;
 constexpr float TYPING_HEAD_BAND = 2.0f / 7.0f;
 constexpr float TYPING_SWAY = 1.0f / 9.0f;
 constexpr float READING_HEAD_BAND = 2.0f / 7.0f;
@@ -63,11 +64,12 @@ constexpr float READING_NECK_MID = 0.0f;
 
 constexpr float RING_HEAD_START = 2.0f / 7.0f;
 constexpr float RING_BODY_START = -1.0f;
-constexpr float RING_RIGHT_START = 1.0f;
+// Wind-up: right hand lower / nearer the bell (was full up at 1.0).
+constexpr float RING_RIGHT_START = 0.45f;
 constexpr float RING_LEFT_START = 7.0f / 9.0f;
 constexpr float RING_NECK_START = 0.0f;
-constexpr float RING_RIGHT_STRIKE = -8.0f / 9.0f;
-constexpr float RING_RIGHT_BOUNCE = -5.0f / 9.0f;
+constexpr float RING_RIGHT_STRIKE = -1.0f;
+constexpr float RING_RIGHT_BOUNCE = -0.65f;
 constexpr float RING_HEAD_STRIKE = -1.0f;
 
 constexpr float WELCOME_HEAD_UP = 2.0f / 7.0f;
