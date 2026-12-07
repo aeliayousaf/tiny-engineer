@@ -30,6 +30,7 @@ constexpr WavClipDef kClips[kWavClipCount] = {
   {"/abort.wav", "Abort", "ABORT"},
   {"/dead.wav", "Dead", "DEAD"},
   {"/click.wav", "Click", "CLICK"},
+  {"/typing.wav", "Typing", "TYPING"},
 };
 
 File g_file;

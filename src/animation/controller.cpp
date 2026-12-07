@@ -163,6 +163,7 @@ bool animationIsContinuous(AnimationId id) {
 
 bool animationDrivesWavStream(AnimationId id) {
   switch (id) {
+    case AnimationId::Typing:
     case AnimationId::Ring:
     case AnimationId::Welcome:
     case AnimationId::Attention:

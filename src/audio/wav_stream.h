@@ -10,9 +10,10 @@ enum class WavClip : uint8_t {
   Abort,
   Dead,
   Click,
+  Typing,
 };
 
-constexpr uint8_t kWavClipCount = 7;
+constexpr uint8_t kWavClipCount = 8;
 
 const char* wavClipPath(WavClip clip);
 const char* wavClipOledTitle(WavClip clip);

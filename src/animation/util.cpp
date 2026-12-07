@@ -178,6 +178,26 @@ void parkHandsAndBody() {
 }
 
 void parkNonePose() {
+  // When Face me is saved, idle/"none" should look at the user instead of
+  // parking head/neck/body at mid (desk-forward).
+  const ::FacePose& saved = settingsFacePose();
+  if (saved.set) {
+    parkHands(TRANSITION_HAND_SPEED_DEG_S);
+    servoAt(SERVO_BODY).setNormTarget(
+      saved.values[2],
+      TRANSITION_TORSO_SPEED_DEG_S
+    );
+    servoAt(SERVO_NECK).setNormTarget(
+      saved.values[1],
+      TRANSITION_TORSO_SPEED_DEG_S
+    );
+    servoAt(SERVO_HEAD).setNormTarget(
+      saved.values[0],
+      TRANSITION_TORSO_SPEED_DEG_S
+    );
+    return;
+  }
+
   parkForTransition();
   servoAt(SERVO_HEAD).setNormTarget(0.0f, TRANSITION_TORSO_SPEED_DEG_S);
 }

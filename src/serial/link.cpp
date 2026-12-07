@@ -258,6 +258,15 @@ void handleReq(uint16_t id, uint8_t ver, const uint8_t* payload, size_t payloadL
 
     body["rgb_order"] = settingsRgbOrder();
     body["oled_rotate_180"] = settingsOledRotate180();
+
+    const FacePose& face = settingsFacePose();
+    JsonArray facePose = body["face_pose"].to<JsonArray>();
+    if (face.set) {
+      for (size_t i = 0; i < SETTINGS_FACE_POSE_COUNT; i++) {
+        facePose.add(face.values[i]);
+      }
+    }
+
     body["reboot_required"] = settingsRebootRequired();
     sendJsonRes(id, 200, nullptr, body);
     return;
@@ -396,6 +405,32 @@ void handleReq(uint16_t id, uint8_t ver, const uint8_t* payload, size_t payloadL
       }
       patch.lcd1602Line2 = line2.c_str();
       any = true;
+    }
+    if (!req["face_pose"].isUnbound()) {
+      if (!req["face_pose"].is<JsonArrayConst>()) {
+        sendJsonRes(id, 400, "invalid face_pose", body);
+        return;
+      }
+      const JsonArrayConst list = req["face_pose"].as<JsonArrayConst>();
+      FacePose pose{};
+      if (list.size() == 0) {
+        patch.facePose = pose;
+        any = true;
+      } else if (list.size() != SETTINGS_FACE_POSE_COUNT) {
+        sendJsonRes(id, 400, "invalid face_pose", body);
+        return;
+      } else {
+        for (size_t i = 0; i < SETTINGS_FACE_POSE_COUNT; i++) {
+          if (!list[i].is<float>()) {
+            sendJsonRes(id, 400, "invalid face_pose", body);
+            return;
+          }
+          pose.values[i] = list[i].as<float>();
+        }
+        pose.set = true;
+        patch.facePose = pose;
+        any = true;
+      }
     }
 
     if (!any) {

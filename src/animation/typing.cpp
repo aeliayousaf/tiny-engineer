@@ -4,6 +4,7 @@
 #include "animation/constants.h"
 #include "animation/typing.h"
 #include "animation/util.h"
+#include "audio/wav_stream.h"
 #include "hardware/servo_wrapper.h"
 #include "servos.h"
 #include "serial_log.h"
@@ -166,12 +167,18 @@ void startTyping() {
   g_swayPauseUntilMs = 0;
   g_headHigh = true;
   g_headPauseUntilMs = 0;
+  wavStreamStart(WavClip::Typing);
   commandBodyNeckSway();
   commandHandStroke();
   snapHeadToRangeHigh(anim::TYPING_HEAD_HIGH);
 }
 
 void updateTyping(uint32_t now) {
+  // Loop the keyboard clip for as long as typing stays active.
+  if (!wavStreamUpdate()) {
+    wavStreamStart(WavClip::Typing);
+  }
+
   ServoWrapper& left = servoAt(SERVO_HAND_LEFT);
   ServoWrapper& right = servoAt(SERVO_HAND_RIGHT);
   ServoWrapper& head = servoAt(SERVO_HEAD);
