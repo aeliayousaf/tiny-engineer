@@ -94,37 +94,28 @@ function Ensure-OpenAiKey {
 
 function Invoke-WhisperStt([string]$WavPath) {
   if (-not (Test-Path -LiteralPath $transcribeJs)) { return $null }
-  $errFile = Join-Path $env:TEMP ("te-gptt-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
-  $outFile = Join-Path $env:TEMP ("te-gptt-out-{0}.txt" -f [guid]::NewGuid().ToString("n"))
   # Command turns must not inherit a Jarvis-biased prompt (echoes as the
   # whole transcript on quiet/handoff clips).
   $prevPrompt = $env:OPENAI_TRANSCRIBE_PROMPT
   $env:OPENAI_TRANSCRIBE_PROMPT = ""
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
   try {
-    $p = Start-Process -FilePath "node.exe" `
-      -ArgumentList @($transcribeJs, $WavPath) `
-      -NoNewWindow -Wait -PassThru `
-      -RedirectStandardOutput $outFile `
-      -RedirectStandardError $errFile
-    if ($p.ExitCode -ne 0) {
-      $err = ""
-      if (Test-Path -LiteralPath $errFile) {
-        $err = (Get-Content -LiteralPath $errFile -Raw).Trim()
-      }
-      if ($err) { Write-Warning "Whisper STT: $err" }
-      return $null
-    }
-    if (-not (Test-Path -LiteralPath $outFile)) { return $null }
-    $text = (Get-Content -LiteralPath $outFile -Raw).Trim()
+    # Direct invoke — faster than Start-Process + temp redirect files.
+    $text = & node.exe $transcribeJs $WavPath 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $text = [string]$text
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
-    return $text
+    return $text.Trim()
+  } catch {
+    return $null
   } finally {
+    $ErrorActionPreference = $prevEap
     if ($null -eq $prevPrompt) {
       Remove-Item Env:OPENAI_TRANSCRIBE_PROMPT -ErrorAction SilentlyContinue
     } else {
       $env:OPENAI_TRANSCRIBE_PROMPT = $prevPrompt
     }
-    Remove-Item -LiteralPath $errFile, $outFile -Force -ErrorAction SilentlyContinue
   }
 }
 

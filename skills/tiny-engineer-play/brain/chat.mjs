@@ -12,7 +12,7 @@
  *   OPENAI_MODEL     (default gpt-4o-mini)
  *   TINY_ENGINEER_URL, TINY_ENGINEER_TOKEN
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,17 +24,17 @@ import {
   COMMAND_IDS,
   COMMANDS,
 } from "./commands.mjs";
+import { speakToRobot } from "./speak.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SPEAK_PS1 = path.join(__dirname, "..", "scripts", "speak.ps1");
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
 const HISTORY_FILE = path.join(
   process.env.APPDATA || "",
   "tiny-engineer",
   "brain-history.json"
 );
-const MAX_HISTORY = 20;
-const MAX_IMAGE_EDGE = 1280;
+const MAX_HISTORY = 6;
+const MAX_IMAGE_EDGE = 640;
 const MAX_RAW_BYTES = 4 * 1024 * 1024;
 
 const SYSTEM = `You are Tiny Engineer, a small playful ESP32 desk robot talking to the person at this desk.
@@ -195,27 +195,15 @@ async function postAnim(name, { quiet = true } = {}) {
   }
 }
 
-function speak(text) {
-  return new Promise((resolve, reject) => {
-    const ps = spawn(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        SPEAK_PS1,
-        text,
-        "talking",
-      ],
-      { stdio: "inherit", windowsHide: true }
-    );
-    ps.on("error", reject);
-    ps.on("close", (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`speak.ps1 exited ${code}`));
-    });
-  });
+async function speak(text) {
+  // In-process TTS + /play — avoids PowerShell cold start (~0.5–1s).
+  await speakToRobot(text, "talking");
+}
+
+function looksLikeRobotOrAppAction(text) {
+  return /\b(ring(\s+the)?\s*bell|wave|greet|raise|arms?|hands? up|look (up|down|left|right)|twist|spin|blink|close (your )?eyes|fart|burp|dance|open |launch |start |run )\b/i.test(
+    text
+  );
 }
 
 function loadHistory() {
@@ -332,8 +320,8 @@ async function openaiChat(messages, { useTools = true } = {}) {
   const payload = {
     model: model(),
     messages,
-    temperature: 0.6,
-    max_tokens: 60,
+    temperature: 0.5,
+    max_tokens: 45,
   };
   if (useTools) {
     payload.tools = TOOLS;
@@ -346,6 +334,7 @@ async function openaiChat(messages, { useTools = true } = {}) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(30000),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -353,6 +342,86 @@ async function openaiChat(messages, { useTools = true } = {}) {
     throw new Error(`OpenAI error: ${msg}`);
   }
   return body.choices?.[0]?.message || {};
+}
+
+/** Stream until the first short sentence — starts TTS sooner for Q&A turns. */
+async function openaiChatFirstSentence(messages) {
+  const key = apiKey();
+  if (!key) {
+    throw new Error(
+      "OPENAI_API_KEY missing. Set it in the environment or %APPDATA%\\tiny-engineer\\env"
+    );
+  }
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: model(),
+      messages,
+      temperature: 0.5,
+      max_tokens: 40,
+      stream: true,
+    }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    const msg = body?.error?.message || res.statusText || `HTTP ${res.status}`;
+    throw new Error(`OpenAI error: ${msg}`);
+  }
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error("OpenAI stream unavailable");
+  const dec = new TextDecoder();
+  let buf = "";
+  let content = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const parts = buf.split("\n");
+    buf = parts.pop() || "";
+    for (const line of parts) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const data = trimmed.slice(5).trim();
+      if (data === "[DONE]") {
+        try {
+          reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        return content.trim();
+      }
+      try {
+        const json = JSON.parse(data);
+        const delta = json.choices?.[0]?.delta?.content;
+        if (delta) content += delta;
+      } catch {
+        /* ignore partial */
+      }
+      const sentence = content.match(/^(.+?[.!?])(?:\s|$)/);
+      if (sentence && sentence[1].trim().length >= 8) {
+        try {
+          reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        return sentence[1].trim();
+      }
+      if (content.length >= 120) {
+        try {
+          reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        break;
+      }
+    }
+  }
+  return content.trim();
 }
 
 function appendHistory(userText, reply, imagePath) {
@@ -375,6 +444,14 @@ async function chatCompletion(userText, imagePath = null) {
     ...history,
     { role: "user", content: userContent },
   ];
+
+  // Fast path: stream first sentence, no tools (most wake Q&A / vision turns).
+  if (!looksLikeRobotOrAppAction(userText)) {
+    const reply = await openaiChatFirstSentence(messages);
+    if (!reply) throw new Error("OpenAI returned an empty reply");
+    appendHistory(userText, reply, imagePath);
+    return { reply, acted: false };
+  }
 
   let acted = false;
   let message = await openaiChat(messages, { useTools: true });
@@ -504,8 +581,6 @@ async function handleMessage(
       return fail;
     }
   }
-
-  await postAnim("thinking");
 
   const { reply: rawReply, acted } = await chatCompletion(cleaned, imagePath);
   const reply = sanitizeForSpeech(rawReply);

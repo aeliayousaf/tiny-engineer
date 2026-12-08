@@ -173,12 +173,12 @@ def main() -> int:
     }
 
     # UntilSilence-ish params (same intent as record-ptt wake path).
-    # Slightly snappier end-of-utterance so answering starts sooner.
-    min_seconds = 1.5
-    silence_seconds = 0.8
-    no_speech_seconds = 8.0
-    max_seconds = 15.0
-    arm_after = 0.35  # stream already open — short arm only
+    # Snappy end-of-utterance so STT/brain start ASAP after you pause.
+    min_seconds = 1.15
+    silence_seconds = 0.55
+    no_speech_seconds = 7.0
+    max_seconds = 12.0
+    arm_after = 0.3  # stream already open — short arm only
     speech_db = -30.0
     quiet_db = -34.0
 

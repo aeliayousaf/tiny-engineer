@@ -7,7 +7,7 @@
 param(
   [string]$OutPath = "",
   [string]$Device = "",
-  [int]$Retries = 3
+  [int]$Retries = 2
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,12 +35,13 @@ function Invoke-OneCapture([string]$CamName, [string]$Dest) {
     $ErrorActionPreference = "Continue"
     # video_size + short warm-up frames help flaky UVC devices; -crossbar_video_input_pin_number
     # is not needed for simple webcams.
-    & $ffmpeg -y -hide_banner -loglevel error `
-      -f dshow -rtbufsize 100M -framerate 30 -video_size 1280x720 `
+    # 640x480 opens faster than 720p and is enough for fingers/shirt/desk objects.
+    & $ffmpeg -y -hide_banner -loglevel error -threads 1 `
+      -f dshow -rtbufsize 50M -framerate 30 -video_size 640x480 `
       -i "video=$CamName" `
       -frames:v 1 -update 1 `
-      -vf "scale=1280:-2:force_original_aspect_ratio=decrease" `
-      -q:v 5 $Dest 2>$stderrPath | Out-Null
+      -vf "scale=640:-2:force_original_aspect_ratio=decrease" `
+      -q:v 6 $Dest 2>$stderrPath | Out-Null
     $code = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
 
@@ -72,16 +73,16 @@ for ($i = 1; $i -le [Math]::Max(1, $Retries); $i++) {
   Start-Sleep -Milliseconds (250 * $i)
 }
 
-# Fallback without forcing 1280x720 (some cams reject that mode when busy/recovering).
+# Fallback without forcing a mode (some cams reject fixed sizes when busy/recovering).
 $stderrPath = Join-Path $env:TEMP ("te-cap-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
 try {
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
-  & $ffmpeg -y -hide_banner -loglevel error `
-    -f dshow -rtbufsize 100M -i "video=$cam" `
+  & $ffmpeg -y -hide_banner -loglevel error -threads 1 `
+    -f dshow -rtbufsize 50M -i "video=$cam" `
     -frames:v 1 -update 1 `
-    -vf "scale=1280:-2:force_original_aspect_ratio=decrease" `
-    -q:v 5 $OutPath 2>$stderrPath | Out-Null
+    -vf "scale=640:-2:force_original_aspect_ratio=decrease" `
+    -q:v 6 $OutPath 2>$stderrPath | Out-Null
   $code = $LASTEXITCODE
   $ErrorActionPreference = $prevEap
   if ($code -eq 0 -and (Test-Path -LiteralPath $OutPath) -and ((Get-Item $OutPath).Length -ge 100)) {

@@ -31,7 +31,8 @@ function apiKey() {
 }
 
 function model() {
-  return env("OPENAI_TRANSCRIBE_MODEL", "whisper-1");
+  // gpt-4o-mini-transcribe is usually snappier than whisper-1 for short desk clips.
+  return env("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe");
 }
 
 function mimeFor(filePath) {
@@ -65,14 +66,16 @@ export async function transcribeFile(filePath) {
       ? new File([buf], name, { type })
       : new Blob([buf], { type });
   form.append("file", file, name);
-  form.append("model", model());
+  const sttModel = model();
+  form.append("model", sttModel);
   form.append("language", "en");
   // Do NOT default to "Jarvis…" — on truncated/broken WAVs Whisper echoes the
   // prompt as the whole transcript, which then strips to empty after wake.
   // Wake probes may set OPENAI_TRANSCRIBE_PROMPT explicitly.
   const prompt = env("OPENAI_TRANSCRIBE_PROMPT", "").trim();
   if (prompt) form.append("prompt", prompt);
-  form.append("temperature", "0");
+  // temperature is whisper-1 only; newer transcribe models reject it.
+  if (sttModel === "whisper-1") form.append("temperature", "0");
 
   const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
     method: "POST",

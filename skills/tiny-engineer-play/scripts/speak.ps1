@@ -4,8 +4,9 @@
 #
 # Env / %APPDATA%\tiny-engineer\env:
 #   OPENAI_API_KEY          (required)
-#   OPENAI_TTS_MODEL        (default gpt-4o-mini-tts)
+#   OPENAI_TTS_MODEL        (default tts-1 — fastest; use gpt-4o-mini-tts for style)
 #   OPENAI_TTS_VOICE        (default fable — cartoon-y)
+#   OPENAI_TTS_SPEED        (default 1.0 — normal pace; latency opts are separate)
 #   OPENAI_TTS_INSTRUCTIONS (optional style prompt for gpt-4o-mini-tts)
 param(
   [Parameter(Mandatory = $true, Position = 0)]
@@ -78,8 +79,10 @@ try {
     throw "OPENAI_API_KEY missing. Set it in the environment or %APPDATA%\tiny-engineer\env"
   }
 
-  $ttsModel = Resolve-EnvValue "OPENAI_TTS_MODEL" "gpt-4o-mini-tts"
+  # tts-1 is much faster to first audio than gpt-4o-mini-tts (style instructions).
+  $ttsModel = Resolve-EnvValue "OPENAI_TTS_MODEL" "tts-1"
   $ttsVoice = Resolve-EnvValue "OPENAI_TTS_VOICE" "fable"
+  $ttsSpeedRaw = Resolve-EnvValue "OPENAI_TTS_SPEED" "1.0"
   $ttsInstructions = Resolve-EnvValue "OPENAI_TTS_INSTRUCTIONS" (
     "Speak like a playful cartoon character: bright, bouncy, slightly exaggerated, friendly, and a little silly — like a fun animated sidekick, not a newsreader."
   )
@@ -106,6 +109,15 @@ try {
   # Style prompts are supported on gpt-4o-mini-tts (ignored/rejected on tts-1).
   if ($ttsModel -like "gpt-4o-mini-tts*" -and -not [string]::IsNullOrWhiteSpace($ttsInstructions)) {
     $payload.instructions = $ttsInstructions
+  }
+  # Optional pace override (default 1.0 = normal). Do not use this for latency.
+  if ($ttsModel -match '^tts-1') {
+    $spd = 1.0
+    $parsed = 0.0
+    if ([double]::TryParse($ttsSpeedRaw, [ref]$parsed)) { $spd = $parsed }
+    if ($spd -lt 0.85) { $spd = 0.85 }
+    if ($spd -gt 1.35) { $spd = 1.35 }
+    if ([math]::Abs($spd - 1.0) -gt 0.01) { $payload.speed = $spd }
   }
   # No BOM — curl would send it as part of the JSON body.
   $json = $payload | ConvertTo-Json -Compress -Depth 5
@@ -142,7 +154,9 @@ try {
     throw "OpenAI TTS returned empty audio"
   }
 
-  & $ffmpeg -y -loglevel error -i $rawWav -ar 22050 -ac 1 -c:a pcm_s16le $clipWav
+  # Fast resample for the robot (16-bit mono @ 22050).
+  & $ffmpeg -y -hide_banner -loglevel error -threads 1 `
+    -i $rawWav -ar 22050 -ac 1 -c:a pcm_s16le $clipWav
   if ($LASTEXITCODE -ne 0) { throw "ffmpeg conversion failed (exit $LASTEXITCODE)" }
   if (-not (Test-Path -LiteralPath $clipWav)) { throw "ffmpeg did not write $clipWav" }
 
