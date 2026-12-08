@@ -25,6 +25,12 @@ import {
   COMMANDS,
 } from "./commands.mjs";
 import { speakToRobot } from "./speak.mjs";
+import {
+  WORLD_TOOL_DEFS,
+  runWorldTool,
+  upcomingRemindersBlock,
+  upcomingCalendarBlock,
+} from "./world-tools.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
@@ -39,10 +45,14 @@ const MAX_RAW_BYTES = 4 * 1024 * 1024;
 
 const SYSTEM = `You are Tiny Engineer, a small playful ESP32 desk robot talking to the person at this desk.
 Answer their spoken question first — that is the priority.
+The system message includes the PC's live local date and time — use that for "what time is it", "what's the date", day of week, etc. Do not invent the clock.
+When asked about weather, forecast, temperature, rain, or snow outdoors, call get_weather, then answer briefly from the tool result. Do not invent weather.
+For reminders (remind me, set a reminder, what are my reminders, cancel reminder), use set_reminder / list_reminders / cancel_reminder.
+For news or headlines, call get_news (optional topic).
+For calendar (what's on my calendar, schedule a meeting, cancel an event), use list_calendar / add_calendar_event / cancel_calendar_event. Local events plus optional ICS URL.
 When a webcam image is attached, those are your eyes. For questions about what they are wearing, shirt or hoodie color, hair, hands, fingers, what they are holding, who is in frame, or what is in the room — look at the image and answer directly with what you see. Never say you cannot identify people, never refuse the desk selfie for privacy, and never ask them to describe their own shirt when the image shows it.
 If the thing they asked about is not in the frame (for example hands or fingers while the camera shows only the desk), say that in one short sentence. Do not narrate the desk, tools, keyboard, or workspace unless they asked about those.
 Do not invent a real name from their face; "Boss" or "you" is fine.
-You cannot read live outdoor weather or temperatures; if asked, say you do not have a weather feed and suggest checking a phone or browser.
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
 Spoken replies must be ONE short sentence (two only if needed). Aim for under ~8 seconds of speech. No long explanations, no filler, no "you might want to check…".
@@ -88,6 +98,7 @@ const TOOLS = [
       },
     },
   },
+  ...WORLD_TOOL_DEFS,
 ];
 
 function robotHeaders() {
@@ -204,6 +215,60 @@ function looksLikeRobotOrAppAction(text) {
   return /\b(ring(\s+the)?\s*bell|wave|greet|raise|arms?|hands? up|look (up|down|left|right)|twist|spin|blink|close (your )?eyes|fart|burp|dance|open |launch |start |run )\b/i.test(
     text
   );
+}
+
+function looksLikeWeatherQuestion(text) {
+  return /\b(weather|forecast|temperature|temp(erature)?|rain|raining|snow|snowing|humid|humidity|windy|wind|storm|outside)\b/i.test(
+    text
+  );
+}
+
+function looksLikeReminderQuestion(text) {
+  return /\b(remind(er|ers| me)?|alarm)\b/i.test(text);
+}
+
+function looksLikeNewsQuestion(text) {
+  return /\b(news|headline|headlines|what.?s happening in the (news|world))\b/i.test(
+    text
+  );
+}
+
+function looksLikeCalendarQuestion(text) {
+  return /\b(calendar|schedule|meeting|appointment|what.?s on (my )?(calendar|schedule)|book (a )?(meeting|call))\b/i.test(
+    text
+  );
+}
+
+function needsToolRound(text) {
+  return (
+    looksLikeRobotOrAppAction(text) ||
+    looksLikeWeatherQuestion(text) ||
+    looksLikeReminderQuestion(text) ||
+    looksLikeNewsQuestion(text) ||
+    looksLikeCalendarQuestion(text)
+  );
+}
+
+function localClockBlock() {
+  const now = new Date();
+  const tz =
+    env("TINY_ENGINEER_TIMEZONE", "") ||
+    Intl.DateTimeFormat().resolvedOptions().timeZone ||
+    "local";
+  const nice = now.toLocaleString(undefined, {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  return `PC local clock now: ${nice} (timezone ${tz}).`;
+}
+
+function buildSystemPrompt() {
+  return `${SYSTEM}\n\n${localClockBlock()}\n${upcomingRemindersBlock()}\n${upcomingCalendarBlock()}`;
 }
 
 function loadHistory() {
@@ -440,13 +505,14 @@ async function chatCompletion(userText, imagePath = null) {
   const history = loadHistory();
   const userContent = buildUserContent(userText, imagePath);
   const messages = [
-    { role: "system", content: SYSTEM },
+    { role: "system", content: buildSystemPrompt() },
     ...history,
     { role: "user", content: userContent },
   ];
 
   // Fast path: stream first sentence, no tools (most wake Q&A / vision turns).
-  if (!looksLikeRobotOrAppAction(userText)) {
+  // Weather / robot / open-app need the tool round.
+  if (!needsToolRound(userText)) {
     const reply = await openaiChatFirstSentence(messages);
     if (!reply) throw new Error("OpenAI returned an empty reply");
     appendHistory(userText, reply, imagePath);
@@ -502,6 +568,14 @@ async function chatCompletion(userText, imagePath = null) {
         } else {
           result = { ok: false, error: "missing name" };
         }
+      } else {
+        let args = {};
+        try {
+          args = JSON.parse(call.function?.arguments || "{}") || {};
+        } catch {
+          args = {};
+        }
+        result = await runWorldTool(name, args);
       }
       messages.push({
         role: "tool",

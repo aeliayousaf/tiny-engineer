@@ -135,6 +135,26 @@ function Invoke-Speak([string]$Text) {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $speakScript $Text "talking" | Out-Null
 }
 
+function Invoke-DueReminders {
+  $tickJs = Join-Path $brainDir "tick-reminders.mjs"
+  if (-not (Test-Path -LiteralPath $tickJs)) { return }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return }
+  try {
+    $json = & node.exe $tickJs 2>$null
+    if (-not $json) { return }
+    $due = $json | ConvertFrom-Json
+    if (-not $due -or @($due).Count -eq 0) { return }
+    foreach ($item in @($due)) {
+      $text = [string]$item.text
+      if (-not $text) { continue }
+      Write-PttLog "reminder due: $text"
+      Invoke-Speak "Reminder: $text"
+    }
+  } catch {
+    Write-PttLog ("reminder tick: " + $_.Exception.Message)
+  }
+}
+
 function Set-TrayTip([string]$Title, [string]$Text, [int]$Ms = 1500) {
   try {
     $script:notify.BalloonTipTitle = $Title
@@ -661,6 +681,7 @@ if ($WakeEnabled -and $script:useLocalWake) {
 $VK_ESCAPE = 0x1B
 $wasDown = $false
 $wakeProbePath = Join-Path $env:TEMP "te-wake-probe.wav"
+$script:nextReminderCheck = Get-Date
 
 try {
   while (-not $script:shouldQuit) {
@@ -669,6 +690,11 @@ try {
     if (Test-KeyDown $VK_ESCAPE) {
       Write-Host "Bye."
       break
+    }
+
+    if ((Get-Date) -ge $script:nextReminderCheck) {
+      $script:nextReminderCheck = (Get-Date).AddSeconds(20)
+      try { Invoke-DueReminders } catch {}
     }
 
     # --- F8 rising edge (always available) ---

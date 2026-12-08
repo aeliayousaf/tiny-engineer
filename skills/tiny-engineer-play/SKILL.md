@@ -98,18 +98,27 @@ trigger celebrate / roast lines (failed tests/builds use the `error` pose).
 
 ## How (Windows) — speak
 
-Uses **OpenAI TTS** (`/v1/audio/speech`), then `ffmpeg` → `POST /play` on the
-robot. Needs `OPENAI_API_KEY` in the environment or `%APPDATA%\tiny-engineer\env`.
-
-Optional overrides in that env file:
+Uses **ElevenLabs** when configured, otherwise **OpenAI TTS**, then `ffmpeg` →
+`POST /play` on the robot. Put keys in `%APPDATA%\tiny-engineer\env`.
 
 ```text
+# Prefer ElevenLabs (falls back to OpenAI on error or if unset)
+ELEVENLABS_API_KEY=...
+ELEVENLABS_VOICE_ID=...          # from elevenlabs.io → Voices
+# ELEVENLABS_MODEL_ID=eleven_flash_v2_5
+# TTS_PROVIDER=auto               # auto | elevenlabs | openai
+
+# Fallback / default without ElevenLabs
+OPENAI_API_KEY=sk-...
 OPENAI_TTS_MODEL=gpt-4o-mini-tts
 OPENAI_TTS_VOICE=fable
 OPENAI_TTS_INSTRUCTIONS=Speak like a playful cartoon character...
 ```
 
-Default voice is **fable** with cartoon-style instructions. Other voices:
+With both keys set, `TTS_PROVIDER=auto` (default) tries ElevenLabs first, then
+OpenAI fable. Force one path with `TTS_PROVIDER=elevenlabs` or `openai`.
+
+OpenAI default voice is **fable** with cartoon-style instructions. Other voices:
 `alloy`, `ash`, `ballad`, `coral`, `echo`, `onyx`, `nova`, `sage`, `shimmer`,
 `verse`, `marin`, `cedar`. If `gpt-4o-mini-tts` fails, set `OPENAI_TTS_MODEL=tts-1`
 (that model ignores `OPENAI_TTS_INSTRUCTIONS`).
@@ -142,7 +151,24 @@ Or edit the env file yourself:
 ```text
 OPENAI_API_KEY=sk-...
 OPENAI_MODEL=gpt-4o-mini
+# Optional: default city for "what's the weather?" (Open-Meteo, no key)
+TINY_ENGINEER_WEATHER_CITY=Toronto
+# Or fixed coordinates instead of a city name:
+# TINY_ENGINEER_LAT=43.65
+# TINY_ENGINEER_LON=-79.38
+# Optional: secret ICS/iCal URL (Google Calendar → Settings → Integrate calendar)
+# TINY_ENGINEER_CALENDAR_ICS=https://calendar.google.com/calendar/ical/.../basic.ics
 ```
+
+The brain always sees the PC clock (time/date/day). Desk tools:
+
+- **Weather** — `get_weather` (Open-Meteo)
+- **Reminders** — local JSON under `%APPDATA%\tiny-engineer\reminders.json`;
+  global-ptt speaks due ones about every 20s while idle
+- **News** — `get_news` (Google News RSS)
+- **Calendar** — local events in `calendar.json` plus optional ICS URL
+
+Robot moves and app opens stay as tools too.
 
 2. One-shot or REPL:
 
@@ -264,7 +290,7 @@ Speech / DictationGrammar. Robot must be on Wi‑Fi (`ws://<host>:81/mic`).
 
 - Robot on Wi‑Fi (or reachable URL in user config)
 - `ffmpeg` installed (`winget install Gyan.FFmpeg`)
-- `OPENAI_API_KEY` for TTS (and brain / see-ui)
+- `OPENAI_API_KEY` for TTS fallback / brain / see-ui; optional `ELEVENLABS_API_KEY` + `ELEVENLABS_VOICE_ID` for primary voice
 - For listen STT fallback: Windows Speech / DictationGrammar; Node.js 18+, wired mic + PTT, `mic: true` in settings
 
 ## Errors
@@ -277,7 +303,7 @@ Speech / DictationGrammar. Robot must be on Wi‑Fi (`ws://<host>:81/mic`).
 | busy / overlapping speech | Wait for the current clip to finish; keep lines short |
 | record / mic socket fails | Confirm Wi‑Fi mode, `mic: true`, wiring; port 81 not blocked |
 | STT empty | Speak closer / louder; install Windows Speech language pack |
-| brain / OpenAI / TTS error | Set `OPENAI_API_KEY` in env or `%APPDATA%\tiny-engineer\env`; check billing/quota; try `OPENAI_TTS_MODEL=tts-1` |
+| brain / OpenAI / TTS error | Set `OPENAI_API_KEY` (and optional ElevenLabs keys) in `%APPDATA%\tiny-engineer\env`; check billing/quota; try `TTS_PROVIDER=openai` or `OPENAI_TTS_MODEL=tts-1` |
 | ffmpeg not found | `winget install Gyan.FFmpeg`, then reopen the terminal |
 | webcam capture failed | Close apps using the camera; pass `-VideoDevice "Name"` from `ffmpeg -list_devices` |
 | see-chat STT empty | Hold Space longer; check default mic; Windows Speech language pack |

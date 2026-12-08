@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 /**
  * Fast in-process TTS → robot /play (no PowerShell spawn).
+ * Prefers ElevenLabs when ELEVENLABS_API_KEY + ELEVENLABS_VOICE_ID are set;
+ * falls back to OpenAI (fable / gpt-4o-mini-tts).
+ *
  * Usage: node speak.mjs "Hello Boss" [talking]
  */
 import { spawnSync } from "node:child_process";
@@ -77,16 +80,85 @@ function findFfmpeg() {
   return null;
 }
 
-export async function speakToRobot(text, animation = "talking") {
-  const cleaned = String(text || "").trim();
-  if (!cleaned) throw new Error("empty speak text");
+function clamp(n, lo, hi, fallback) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return fallback;
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function elevenConfigured() {
+  return Boolean(
+    env("ELEVENLABS_API_KEY", "").trim() &&
+      env("ELEVENLABS_VOICE_ID", "").trim()
+  );
+}
+
+/** @returns {"elevenlabs"|"openai"} */
+function preferProvider() {
+  const forced = env("TTS_PROVIDER", "auto").trim().toLowerCase();
+  if (forced === "openai" || forced === "elevenlabs") return forced;
+  return elevenConfigured() ? "elevenlabs" : "openai";
+}
+
+async function synthesizeElevenLabs(text) {
+  const key = env("ELEVENLABS_API_KEY", "").trim();
+  const voiceId = env("ELEVENLABS_VOICE_ID", "").trim();
+  if (!key || !voiceId) {
+    throw new Error("ElevenLabs not configured (need API key + voice id)");
+  }
+
+  const model = env("ELEVENLABS_MODEL_ID", "eleven_flash_v2_5");
+  const outputFormat = env("ELEVENLABS_OUTPUT_FORMAT", "mp3_44100_128");
+  const stability = clamp(env("ELEVENLABS_STABILITY", "0.45"), 0, 1, 0.45);
+  const similarity = clamp(
+    env("ELEVENLABS_SIMILARITY", "0.75"),
+    0,
+    1,
+    0.75
+  );
+  const speed = clamp(env("ELEVENLABS_SPEED", "1.0"), 0.7, 1.2, 1.0);
+
+  const voiceSettings = {
+    stability,
+    similarity_boost: similarity,
+    use_speaker_boost: true,
+  };
+  // Speed is ignored on some models (e.g. eleven_v4); harmless to send.
+  if (Math.abs(speed - 1) > 0.01) voiceSettings.speed = speed;
+
+  const url =
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}` +
+    `?output_format=${encodeURIComponent(outputFormat)}`;
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "xi-api-key": key,
+      "Content-Type": "application/json",
+      Accept: "audio/mpeg",
+    },
+    body: JSON.stringify({
+      text: text.slice(0, 2500),
+      model_id: model,
+      voice_settings: voiceSettings,
+    }),
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => res.statusText);
+    throw new Error(`ElevenLabs TTS HTTP ${res.status}: ${err}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 64) throw new Error("ElevenLabs returned empty audio");
+  return { buffer: buf, ext: outputFormat.startsWith("wav") ? "wav" : "mp3" };
+}
+
+async function synthesizeOpenAI(text) {
   const key = env("OPENAI_API_KEY", "");
   if (!key) throw new Error("OPENAI_API_KEY missing");
 
-  const model = env("OPENAI_TTS_MODEL", "tts-1");
+  const model = env("OPENAI_TTS_MODEL", "gpt-4o-mini-tts");
   const voice = env("OPENAI_TTS_VOICE", "fable");
-  // Default 1.0 = normal speaking pace. Latency comes from faster models/pipeline,
-  // not from rushing the voice.
   let speed = Number(env("OPENAI_TTS_SPEED", "1.0"));
   if (!Number.isFinite(speed)) speed = 1.0;
   speed = Math.min(1.35, Math.max(0.85, speed));
@@ -94,14 +166,14 @@ export async function speakToRobot(text, animation = "talking") {
   const payload = {
     model,
     voice,
-    input: cleaned.slice(0, 4096),
+    input: text.slice(0, 4096),
     response_format: "wav",
   };
   if (/^tts-1/.test(model) && Math.abs(speed - 1) > 0.01) payload.speed = speed;
   if (/^gpt-4o-mini-tts/.test(model)) {
     const instructions = env(
       "OPENAI_TTS_INSTRUCTIONS",
-      "Speak like a playful cartoon character: bright, bouncy, friendly, short."
+      "Old-timey vibe: warm vintage radio announcer energy, slightly theatrical and formal, friendly classic cartoon charm — like a 1930s–50s newsreel sidekick. Keep it playful and clear, not slangy or modern."
     );
     if (instructions) payload.instructions = instructions;
   }
@@ -117,18 +189,40 @@ export async function speakToRobot(text, animation = "talking") {
   });
   if (!ttsRes.ok) {
     const err = await ttsRes.text().catch(() => ttsRes.statusText);
-    throw new Error(`TTS HTTP ${ttsRes.status}: ${err}`);
+    throw new Error(`OpenAI TTS HTTP ${ttsRes.status}: ${err}`);
   }
-  const rawBuf = Buffer.from(await ttsRes.arrayBuffer());
-  if (rawBuf.length < 64) throw new Error("TTS returned empty audio");
+  const buf = Buffer.from(await ttsRes.arrayBuffer());
+  if (buf.length < 64) throw new Error("OpenAI TTS returned empty audio");
+  return { buffer: buf, ext: "wav" };
+}
+
+async function synthesizeSpeech(text) {
+  const prefer = preferProvider();
+  if (prefer === "elevenlabs") {
+    try {
+      return { ...(await synthesizeElevenLabs(text)), provider: "elevenlabs" };
+    } catch (err) {
+      const msg = String(err?.message || err);
+      console.error(`ElevenLabs TTS failed, falling back to OpenAI: ${msg}`);
+      return { ...(await synthesizeOpenAI(text)), provider: "openai" };
+    }
+  }
+  return { ...(await synthesizeOpenAI(text)), provider: "openai" };
+}
+
+export async function speakToRobot(text, animation = "talking") {
+  const cleaned = String(text || "").trim();
+  if (!cleaned) throw new Error("empty speak text");
+
+  const { buffer: rawBuf, ext } = await synthesizeSpeech(cleaned);
 
   const tmp = path.join(
     os.tmpdir(),
     `te-speak-node-${process.pid}-${Date.now()}`
   );
-  const rawWav = `${tmp}-raw.wav`;
+  const rawPath = `${tmp}-raw.${ext}`;
   const clipWav = `${tmp}-clip.wav`;
-  fs.writeFileSync(rawWav, rawBuf);
+  fs.writeFileSync(rawPath, rawBuf);
 
   const ffmpeg = findFfmpeg();
   if (!ffmpeg) throw new Error("ffmpeg not found");
@@ -142,7 +236,7 @@ export async function speakToRobot(text, animation = "talking") {
       "-threads",
       "1",
       "-i",
-      rawWav,
+      rawPath,
       "-ar",
       "22050",
       "-ac",
@@ -154,7 +248,7 @@ export async function speakToRobot(text, animation = "talking") {
     { encoding: "utf8" }
   );
   try {
-    fs.unlinkSync(rawWav);
+    fs.unlinkSync(rawPath);
   } catch {
     /* ignore */
   }
@@ -163,10 +257,9 @@ export async function speakToRobot(text, animation = "talking") {
   }
 
   const anim = animation === "typing" ? "talking" : animation || "talking";
-  const base = (env("TINY_ENGINEER_URL", "http://tiny-engineer.local") || "").replace(
-    /\/$/,
-    ""
-  );
+  const base = (
+    env("TINY_ENGINEER_URL", "http://tiny-engineer.local") || ""
+  ).replace(/\/$/, "");
   const playUrl = `${base}/play/${anim}`;
   const headers = { "Content-Type": "audio/wav" };
   const token = env("TINY_ENGINEER_TOKEN", "");

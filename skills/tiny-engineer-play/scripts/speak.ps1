@@ -1,13 +1,18 @@
 ﻿# Speak text through the Tiny Engineer robot speaker (Windows).
-# Uses OpenAI TTS → ffmpeg → POST /play.
+# Prefers Node speak.mjs (ElevenLabs → OpenAI fallback). Legacy OpenAI-only
+# path remains if node is unavailable.
 # Usage: speak.ps1 "Hello human" [talking|typing|reading|thinking|waiting|none]
 #
 # Env / %APPDATA%\tiny-engineer\env:
-#   OPENAI_API_KEY          (required)
-#   OPENAI_TTS_MODEL        (default tts-1 — fastest; use gpt-4o-mini-tts for style)
-#   OPENAI_TTS_VOICE        (default fable — cartoon-y)
-#   OPENAI_TTS_SPEED        (default 1.0 — normal pace; latency opts are separate)
-#   OPENAI_TTS_INSTRUCTIONS (optional style prompt for gpt-4o-mini-tts)
+#   ELEVENLABS_API_KEY      (optional — prefer ElevenLabs when set with voice id)
+#   ELEVENLABS_VOICE_ID     (required for ElevenLabs)
+#   ELEVENLABS_MODEL_ID     (default eleven_flash_v2_5)
+#   TTS_PROVIDER            (auto|elevenlabs|openai — default auto)
+#   OPENAI_API_KEY          (fallback / default when ElevenLabs unset)
+#   OPENAI_TTS_MODEL        (default gpt-4o-mini-tts)
+#   OPENAI_TTS_VOICE        (default fable)
+#   OPENAI_TTS_SPEED        (default 1.0)
+#   OPENAI_TTS_INSTRUCTIONS (style for gpt-4o-mini-tts)
 param(
   [Parameter(Mandatory = $true, Position = 0)]
   [string]$Text,
@@ -21,6 +26,12 @@ $allowed = @("talking", "typing", "reading", "thinking", "waiting", "none")
 if ($allowed -notcontains $Animation) {
   [Console]::Error.WriteLine("animation must be one of: $($allowed -join ', ')")
   exit 1
+}
+
+$speakJs = Join-Path (Split-Path -Parent $PSScriptRoot) "brain\speak.mjs"
+if ((Get-Command node -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $speakJs)) {
+  & node.exe $speakJs $Text $Animation
+  exit $LASTEXITCODE
 }
 
 function Read-UserEnvFile {
@@ -79,12 +90,11 @@ try {
     throw "OPENAI_API_KEY missing. Set it in the environment or %APPDATA%\tiny-engineer\env"
   }
 
-  # tts-1 is much faster to first audio than gpt-4o-mini-tts (style instructions).
-  $ttsModel = Resolve-EnvValue "OPENAI_TTS_MODEL" "tts-1"
+  $ttsModel = Resolve-EnvValue "OPENAI_TTS_MODEL" "gpt-4o-mini-tts"
   $ttsVoice = Resolve-EnvValue "OPENAI_TTS_VOICE" "fable"
   $ttsSpeedRaw = Resolve-EnvValue "OPENAI_TTS_SPEED" "1.0"
   $ttsInstructions = Resolve-EnvValue "OPENAI_TTS_INSTRUCTIONS" (
-    "Speak like a playful cartoon character: bright, bouncy, slightly exaggerated, friendly, and a little silly — like a fun animated sidekick, not a newsreader."
+    "Old-timey vibe: warm vintage radio announcer energy, slightly theatrical and formal, friendly classic cartoon charm — like a 1930s–50s newsreel sidekick. Keep it playful and clear, not slangy or modern."
   )
   $robotUrl = Resolve-RobotUrl
   $token = Resolve-RobotToken
@@ -106,11 +116,9 @@ try {
     input = $speakText
     response_format = "wav"
   }
-  # Style prompts are supported on gpt-4o-mini-tts (ignored/rejected on tts-1).
   if ($ttsModel -like "gpt-4o-mini-tts*" -and -not [string]::IsNullOrWhiteSpace($ttsInstructions)) {
     $payload.instructions = $ttsInstructions
   }
-  # Optional pace override (default 1.0 = normal). Do not use this for latency.
   if ($ttsModel -match '^tts-1') {
     $spd = 1.0
     $parsed = 0.0
@@ -119,7 +127,6 @@ try {
     if ($spd -gt 1.35) { $spd = 1.35 }
     if ([math]::Abs($spd - 1.0) -gt 0.01) { $payload.speed = $spd }
   }
-  # No BOM — curl would send it as part of the JSON body.
   $json = $payload | ConvertTo-Json -Compress -Depth 5
   [System.IO.File]::WriteAllText(
     $bodyJson,
@@ -154,13 +161,11 @@ try {
     throw "OpenAI TTS returned empty audio"
   }
 
-  # Fast resample for the robot (16-bit mono @ 22050).
   & $ffmpeg -y -hide_banner -loglevel error -threads 1 `
     -i $rawWav -ar 22050 -ac 1 -c:a pcm_s16le $clipWav
   if ($LASTEXITCODE -ne 0) { throw "ffmpeg conversion failed (exit $LASTEXITCODE)" }
   if (-not (Test-Path -LiteralPath $clipWav)) { throw "ffmpeg did not write $clipWav" }
 
-  # Typing owns click WAV playback; speaking through /play/typing clashes and breaks up.
   if ($Animation -eq "typing") { $Animation = "talking" }
 
   $playUrl = "$robotUrl/play/$Animation"
