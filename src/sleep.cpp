@@ -1,4 +1,6 @@
 #include <Arduino.h>
+#include <cstdio>
+#include <cstring>
 
 #include "animation.h"
 #include "animation/constants.h"
@@ -23,14 +25,52 @@ enum class SleepState {
   Opening
 };
 
+// Warn on OLED this many ms before idle sleep starts.
+constexpr uint32_t kSleepCountdownMs = 10000;
+
 SleepState g_state = SleepState::Awake;
 uint32_t g_idleSinceMs = 0;
 // True while sitting on an idle pose (none / thinking) so ambient thinking
 // does not keep resetting the sleep clock.
 bool g_idleCounting = false;
+// Last whole second shown on the sleep-soon overlay (−1 = not showing).
+int8_t g_sleepCountdownSec = -1;
+bool g_sleepCountdownOwned = false;
 
 bool isSleepIdleAnimation(AnimationId id) {
   return id == AnimationId::None || id == AnimationId::Thinking;
+}
+
+void clearSleepCountdownOverlay() {
+  if (!g_sleepCountdownOwned) {
+    g_sleepCountdownSec = -1;
+    return;
+  }
+  g_sleepCountdownOwned = false;
+  g_sleepCountdownSec = -1;
+  if (oledOverlayActive()) {
+    oledOverlayClear();
+  }
+}
+
+void showSleepCountdown(int sec) {
+  if (sec < 1) {
+    sec = 1;
+  }
+  if (sec > 10) {
+    sec = 10;
+  }
+  if (oledOverlaySticky()) {
+    // Leave a sticky user overlay alone.
+    return;
+  }
+  char line2[8];
+  std::snprintf(line2, sizeof(line2), "%d", sec);
+  // Refresh a bit longer than 1 s so a slow tick does not flicker eyes.
+  if (oledOverlayShowText("Sleep in", line2, 1500)) {
+    g_sleepCountdownOwned = true;
+    g_sleepCountdownSec = static_cast<int8_t>(sec);
+  }
 }
 
 void commandSleepHead(float n) {
@@ -91,6 +131,7 @@ void requestSleep(uint32_t now) {
 
 void noteActivity(uint32_t now) {
   g_idleSinceMs = now;
+  clearSleepCountdownOverlay();
 }
 
 void onAnimationApplied(AnimationId id, uint32_t now) {
@@ -103,6 +144,7 @@ void onAnimationApplied(AnimationId id, uint32_t now) {
   }
 
   g_idleCounting = false;
+  clearSleepCountdownOverlay();
 
   if (id == AnimationId::Sleep) {
     return;
@@ -144,15 +186,33 @@ void updateSleep(uint32_t now) {
     case SleepState::Awake:
       // g_idleSinceMs may be set with millis() after this loop's `now`
       // (e.g. POST /anim during pollHttpServer). Guard against underflow.
-      if (isSleepIdleAnimation(getAnimation()) &&
-          now >= g_idleSinceMs &&
-          now - g_idleSinceMs >= settingsSleepTimeoutMs()) {
-        setAnimation(AnimationId::Sleep);
+      if (isSleepIdleAnimation(getAnimation()) && now >= g_idleSinceMs) {
+        const uint32_t idleMs = now - g_idleSinceMs;
+        const uint32_t timeoutMs = settingsSleepTimeoutMs();
+        if (idleMs >= timeoutMs) {
+          clearSleepCountdownOverlay();
+          setAnimation(AnimationId::Sleep);
+        } else {
+          const uint32_t remainMs = timeoutMs - idleMs;
+          if (remainMs <= kSleepCountdownMs) {
+            // Ceil remaining ms to whole seconds (10 … 1).
+            int sec = static_cast<int>((remainMs + 999U) / 1000U);
+            if (sec != g_sleepCountdownSec) {
+              showSleepCountdown(sec);
+            }
+          } else {
+            clearSleepCountdownOverlay();
+          }
+        }
+      } else {
+        clearSleepCountdownOverlay();
       }
       break;
 
     case SleepState::Closing:
       if (updateSleepEyes(now) == SleepEyeResult::CloseComplete) {
+        g_sleepCountdownOwned = false;
+        g_sleepCountdownSec = -1;
         oledOverlayAbort();
         blankOled();
         sleepOled();
