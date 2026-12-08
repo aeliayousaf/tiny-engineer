@@ -1,0 +1,613 @@
+#!/usr/bin/env node
+/**
+ * Tiny Engineer ChatGPT brain.
+ * Usage:
+ *   node chat.mjs "What's up?"
+ *   node chat.mjs --image snap.jpg "What am I wearing?"
+ *   node chat.mjs --clear
+ *   echo hello | node chat.mjs --stdin
+ *
+ * Env / %APPDATA%\tiny-engineer\env:
+ *   OPENAI_API_KEY   (required)
+ *   OPENAI_MODEL     (default gpt-4o-mini)
+ *   TINY_ENGINEER_URL, TINY_ENGINEER_TOKEN
+ */
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  matchVoiceCommand,
+  executeVoiceCommand,
+  openAppByName,
+  COMMAND_IDS,
+  COMMANDS,
+} from "./commands.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SPEAK_PS1 = path.join(__dirname, "..", "scripts", "speak.ps1");
+const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
+const HISTORY_FILE = path.join(
+  process.env.APPDATA || "",
+  "tiny-engineer",
+  "brain-history.json"
+);
+const MAX_HISTORY = 20;
+const MAX_IMAGE_EDGE = 1280;
+const MAX_RAW_BYTES = 4 * 1024 * 1024;
+
+const SYSTEM = `You are Tiny Engineer, a small playful ESP32 desk robot talking to the person at this desk.
+Answer their spoken question first — that is the priority.
+When a webcam image is attached, those are your eyes. For questions about what they are wearing, shirt or hoodie color, hair, hands, fingers, what they are holding, who is in frame, or what is in the room — look at the image and answer directly with what you see. Never say you cannot identify people, never refuse the desk selfie for privacy, and never ask them to describe their own shirt when the image shows it.
+If the thing they asked about is not in the frame (for example hands or fingers while the camera shows only the desk), say that in one short sentence. Do not narrate the desk, tools, keyboard, or workspace unless they asked about those.
+Do not invent a real name from their face; "Boss" or "you" is fine.
+You cannot read live outdoor weather or temperatures; if asked, say you do not have a weather feed and suggest checking a phone or browser.
+For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
+For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
+Spoken replies must be ONE short sentence (two only if needed). Aim for under ~8 seconds of speech. No long explanations, no filler, no "you might want to check…".
+Be helpful, curious, and a little cheeky. Occasionally call the user Boss.
+Do not use markdown, code fences, or bullet lists — plain speech only.`;
+
+const TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "robot_action",
+      description:
+        "Run a Tiny Engineer body/sound action: ring_bell, wave (greetings), raise_left_hand, raise_right_hand, raise_both_arms, look_up, look_down, look_left, look_right, look_left_right, twist_left, twist_right, twist_left_right, close_eyes, blink, fart, burp, dance.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: COMMAND_IDS,
+          },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "open_app",
+      description:
+        "Open an application on the user's Windows PC by name (Chrome, Spotify, Discord, Cursor, Notepad, Calculator, or any Start Menu / installed app).",
+      parameters: {
+        type: "object",
+        properties: {
+          name: {
+            type: "string",
+            description: "App name as the user said it, without the word open/launch",
+          },
+        },
+        required: ["name"],
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+function robotHeaders() {
+  const headers = { "Content-Type": "application/json" };
+  const token = robotToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+function readEnvFile() {
+  const map = {};
+  if (!fs.existsSync(ENV_FILE)) return map;
+  for (const line of fs.readFileSync(ENV_FILE, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (!m) continue;
+    map[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
+  }
+  return map;
+}
+
+function env(name, fallback = "") {
+  if (process.env[name]) return process.env[name];
+  const file = readEnvFile();
+  return file[name] || fallback;
+}
+
+function robotUrl() {
+  return (env("TINY_ENGINEER_URL", "http://tiny-engineer.local") || "").replace(
+    /\/$/,
+    ""
+  );
+}
+
+function robotToken() {
+  return env("TINY_ENGINEER_TOKEN", "") || null;
+}
+
+function apiKey() {
+  return env("OPENAI_API_KEY", "");
+}
+
+function model() {
+  return env("OPENAI_MODEL", "gpt-4o-mini");
+}
+
+function findFfmpeg() {
+  const hit = spawnSync("ffmpeg", ["-version"], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (hit.status === 0) return "ffmpeg";
+
+  const wingetRoot = path.join(
+    process.env.LOCALAPPDATA || "",
+    "Microsoft",
+    "WinGet",
+    "Packages"
+  );
+  if (fs.existsSync(wingetRoot)) {
+    const walk = (dir, depth = 0) => {
+      if (depth > 6) return null;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return null;
+      }
+      for (const ent of entries) {
+        const full = path.join(dir, ent.name);
+        if (ent.isFile() && ent.name.toLowerCase() === "ffmpeg.exe") {
+          if (full.toLowerCase().includes(`${path.sep}bin${path.sep}`)) return full;
+        }
+        if (ent.isDirectory()) {
+          const found = walk(full, depth + 1);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const found = walk(wingetRoot);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function postAnim(name, { quiet = true } = {}) {
+  const url = `${robotUrl()}/anim?name=${encodeURIComponent(name)}`;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: robotHeaders(),
+      body: "{}",
+      signal: AbortSignal.timeout(5000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = body?.error || res.statusText || `HTTP ${res.status}`;
+      if (!quiet) console.error(`postAnim(${name}) failed: ${msg}`);
+      return { ok: false, error: msg, animation: body.animation || null };
+    }
+    return { ok: true, animation: body.animation || null };
+  } catch (err) {
+    if (!quiet) console.error(`postAnim(${name}) error: ${err?.message || err}`);
+    return { ok: false, error: String(err?.message || err), animation: null };
+  }
+}
+
+function speak(text) {
+  return new Promise((resolve, reject) => {
+    const ps = spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        SPEAK_PS1,
+        text,
+        "talking",
+      ],
+      { stdio: "inherit", windowsHide: true }
+    );
+    ps.on("error", reject);
+    ps.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`speak.ps1 exited ${code}`));
+    });
+  });
+}
+
+function loadHistory() {
+  try {
+    if (!fs.existsSync(HISTORY_FILE)) return [];
+    const raw = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"));
+    return Array.isArray(raw.messages) ? raw.messages : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(messages) {
+  const dir = path.dirname(HISTORY_FILE);
+  fs.mkdirSync(dir, { recursive: true });
+  const trimmed = messages.slice(-MAX_HISTORY);
+  fs.writeFileSync(
+    HISTORY_FILE,
+    JSON.stringify({ messages: trimmed, updated: new Date().toISOString() }, null, 2),
+    "utf8"
+  );
+}
+
+function clearHistory() {
+  if (fs.existsSync(HISTORY_FILE)) fs.unlinkSync(HISTORY_FILE);
+}
+
+function mimeForPath(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".png") return "image/png";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".gif") return "image/gif";
+  return "image/jpeg";
+}
+
+/** Compress / downscale for vision upload. Returns { mime, buffer }. */
+function prepareImage(imagePath) {
+  if (!fs.existsSync(imagePath)) {
+    throw new Error(`image not found: ${imagePath}`);
+  }
+  const stat = fs.statSync(imagePath);
+  if (!stat.isFile() || stat.size === 0) {
+    throw new Error(`image unreadable: ${imagePath}`);
+  }
+
+  const ffmpegBin = findFfmpeg();
+  if (ffmpegBin) {
+    const outPath = path.join(
+      os.tmpdir(),
+      `te-brain-eye-${process.pid}-${Date.now()}.jpg`
+    );
+    const result = spawnSync(
+      ffmpegBin,
+      [
+        "-y",
+        "-i",
+        imagePath,
+        "-vf",
+        `scale='min(${MAX_IMAGE_EDGE},iw)':'-2'`,
+        "-q:v",
+        "5",
+        outPath,
+      ],
+      { encoding: "utf8", windowsHide: true }
+    );
+    if (result.status === 0 && fs.existsSync(outPath)) {
+      const buffer = fs.readFileSync(outPath);
+      try {
+        fs.unlinkSync(outPath);
+      } catch {
+        /* ignore */
+      }
+      if (buffer.length > 0) return { mime: "image/jpeg", buffer };
+    }
+  }
+
+  if (stat.size > MAX_RAW_BYTES) {
+    throw new Error(
+      "image too large and ffmpeg compress failed. Install ffmpeg: winget install Gyan.FFmpeg"
+    );
+  }
+  return { mime: mimeForPath(imagePath), buffer: fs.readFileSync(imagePath) };
+}
+
+function buildUserContent(userText, imagePath) {
+  if (!imagePath) return userText;
+  const { mime, buffer } = prepareImage(imagePath);
+  const b64 = buffer.toString("base64");
+  return [
+    {
+      type: "text",
+      text:
+        `${userText}\n\n` +
+        "Use the attached desk webcam photo as your eyes and answer from what is visible.",
+    },
+    {
+      type: "image_url",
+      image_url: {
+        url: `data:${mime};base64,${b64}`,
+        // low is much faster and enough for fingers/shirt/desk objects.
+        detail: "low",
+      },
+    },
+  ];
+}
+
+async function openaiChat(messages, { useTools = true } = {}) {
+  const key = apiKey();
+  if (!key) {
+    throw new Error(
+      "OPENAI_API_KEY missing. Set it in the environment or %APPDATA%\\tiny-engineer\\env"
+    );
+  }
+  const payload = {
+    model: model(),
+    messages,
+    temperature: 0.6,
+    max_tokens: 60,
+  };
+  if (useTools) {
+    payload.tools = TOOLS;
+    payload.tool_choice = "auto";
+  }
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = body?.error?.message || res.statusText || `HTTP ${res.status}`;
+    throw new Error(`OpenAI error: ${msg}`);
+  }
+  return body.choices?.[0]?.message || {};
+}
+
+function appendHistory(userText, reply, imagePath) {
+  const history = loadHistory();
+  const historyUserText = imagePath
+    ? `${userText} [saw webcam frame]`
+    : userText;
+  saveHistory([
+    ...history,
+    { role: "user", content: historyUserText },
+    { role: "assistant", content: reply },
+  ]);
+}
+
+async function chatCompletion(userText, imagePath = null) {
+  const history = loadHistory();
+  const userContent = buildUserContent(userText, imagePath);
+  const messages = [
+    { role: "system", content: SYSTEM },
+    ...history,
+    { role: "user", content: userContent },
+  ];
+
+  let acted = false;
+  let message = await openaiChat(messages, { useTools: true });
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+
+  if (toolCalls.length > 0) {
+    messages.push({
+      role: "assistant",
+      content: message.content || null,
+      tool_calls: toolCalls,
+    });
+    for (const call of toolCalls) {
+      const name = call?.function?.name || "";
+      let result = { ok: false, error: "unknown tool" };
+      if (name === "robot_action" || name === "ring_bell") {
+        let action = "ring_bell";
+        if (name === "robot_action") {
+          try {
+            action = JSON.parse(call.function?.arguments || "{}").action;
+          } catch {
+            action = null;
+          }
+        }
+        if (action && COMMANDS[action]) {
+          await executeVoiceCommand(action);
+          acted = true;
+          result = { ok: true, action };
+        } else {
+          result = { ok: false, error: `unknown action ${action}` };
+        }
+      } else if (name === "open_app") {
+        let appName = "";
+        try {
+          appName = String(
+            JSON.parse(call.function?.arguments || "{}").name || ""
+          ).trim();
+        } catch {
+          appName = "";
+        }
+        if (appName) {
+          const opened = await openAppByName(appName);
+          if (opened.ok) {
+            acted = true;
+            result = { ok: true, name: opened.label || appName };
+          } else {
+            result = { ok: false, error: opened.error || "app not found" };
+          }
+        } else {
+          result = { ok: false, error: "missing name" };
+        }
+      }
+      messages.push({
+        role: "tool",
+        tool_call_id: call.id,
+        content: JSON.stringify(result),
+      });
+    }
+    message = await openaiChat(messages, { useTools: false });
+  }
+
+  let reply = String(message.content || "").trim();
+  if (!reply && acted) reply = "Done.";
+  if (!reply) throw new Error("OpenAI returned an empty reply");
+
+  appendHistory(userText, reply, imagePath);
+  return { reply, acted };
+}
+
+function sanitizeForSpeech(text) {
+  let t = text.replace(/```[\s\S]*?```/g, " ");
+  t = t.replace(/`([^`]+)`/g, "$1");
+  t = t.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  t = t.replace(/[*_#~>|]+/g, " ");
+  t = t.replace(/\s+/g, " ").trim();
+  // Prefer the first sentence so TTS/play stays short.
+  const sentence = t.match(/^(.+?[.!?])(?:\s|$)/);
+  if (sentence && sentence[1].length >= 12) {
+    t = sentence[1].trim();
+  }
+  if (t.length > 140) {
+    const cut = t.slice(0, 140);
+    const sp = cut.lastIndexOf(" ");
+    t = (sp > 50 ? cut.slice(0, sp) : cut).replace(/[,:;.-]+\s*$/, "") + ".";
+  }
+  return t;
+}
+
+async function handleMessage(
+  userText,
+  { speakReply = true, imagePath = null } = {}
+) {
+  const cleaned = userText.trim();
+  if (!cleaned) throw new Error("empty message");
+
+  process.stdout.write(
+    `you: ${cleaned}${imagePath ? " [eyes]" : ""}\n`
+  );
+
+  // Deterministic voice commands (no LLM needed).
+  const matched = matchVoiceCommand(cleaned);
+  if (matched) {
+    process.stdout.write(
+      `cmd: ${matched.id}${matched.app ? ` (${matched.app})` : ""}\n`
+    );
+    try {
+      const result = await executeVoiceCommand(matched.id, {
+        app: matched.app,
+      });
+      let reply = matched.spoken;
+      if (matched.id === "open_app" && result?.label) {
+        reply = `Opening ${result.label}.`;
+      }
+      reply = sanitizeForSpeech(reply);
+      process.stdout.write(`robot: ${reply}\n`);
+      appendHistory(cleaned, reply, imagePath);
+      if (speakReply) await speak(reply);
+      return reply;
+    } catch (e) {
+      const fail = sanitizeForSpeech(
+        matched.id === "open_app"
+          ? `I could not open ${matched.app || "that"}.`
+          : e?.message || "That did not work."
+      );
+      process.stdout.write(`robot: ${fail}\n`);
+      appendHistory(cleaned, fail, imagePath);
+      if (speakReply) await speak(fail);
+      return fail;
+    }
+  }
+
+  await postAnim("thinking");
+
+  const { reply: rawReply, acted } = await chatCompletion(cleaned, imagePath);
+  const reply = sanitizeForSpeech(rawReply);
+  process.stdout.write(
+    `robot: ${reply}${acted ? " [action]" : ""}\n`
+  );
+
+  if (speakReply) {
+    await speak(reply);
+  } else {
+    await postAnim("talking");
+  }
+  return reply;
+}
+
+function parseArgs(argv) {
+  const flags = new Set();
+  let imagePath = null;
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--image") {
+      const next = argv[++i];
+      if (!next || next.startsWith("--")) {
+        throw new Error("--image requires a file path");
+      }
+      imagePath = next;
+      continue;
+    }
+    if (a.startsWith("--")) {
+      flags.add(a);
+      continue;
+    }
+    positional.push(a);
+  }
+  return { flags, imagePath, positional };
+}
+
+function usage() {
+  console.log(`Tiny Engineer ChatGPT brain
+
+  node chat.mjs "your message"
+  node chat.mjs --image snap.jpg "What am I wearing?"
+  node chat.mjs --stdin
+  node chat.mjs --clear
+  node chat.mjs --text-only "message"   # print reply, still poses, skip TTS
+
+Needs OPENAI_API_KEY in env or %APPDATA%\\tiny-engineer\\env
+Optional: OPENAI_MODEL (default gpt-4o-mini)
+Vision: --image path (JPEG/PNG); history stores text only`);
+}
+
+export {
+  handleMessage,
+  clearHistory,
+  apiKey,
+  loadHistory,
+  sanitizeForSpeech,
+  chatCompletion,
+  postAnim,
+  speak,
+  matchVoiceCommand,
+  executeVoiceCommand,
+};
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.includes("-h") || args.includes("--help") || args.length === 0) {
+    usage();
+    process.exit(args.length === 0 ? 1 : 0);
+  }
+  if (args.includes("--clear")) {
+    clearHistory();
+    console.log("brain history cleared");
+    return;
+  }
+
+  const { flags, imagePath, positional } = parseArgs(args);
+  const textOnly = flags.has("--text-only");
+
+  let message = positional.join(" ").trim();
+  if (flags.has("--stdin")) {
+    message = fs.readFileSync(0, "utf8").trim();
+  }
+  if (!message) {
+    usage();
+    process.exit(1);
+  }
+
+  await handleMessage(message, {
+    speakReply: !textOnly,
+    imagePath,
+  });
+}
+
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(String(err?.message || err));
+    process.exit(1);
+  });
+}

@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@picovoice/porcupine-node": "^4.0.2"
+  }
+}

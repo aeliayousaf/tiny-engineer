@@ -1,38 +1,283 @@
 ---
 name: tiny-engineer-play
-description: Make the Tiny Engineer desk robot say something out loud through its speaker while it gestures, via POST /play. Use whenever the user asks the robot to speak, announce or celebrate a result, greet them, or "tell me through the robot", and when debugging /play errors such as 415 "expected 16-bit mono PCM" or 400 "name must be ...".
+description: >-
+  Make the Tiny Engineer desk robot speak out loud through its built-in speaker
+  while gesturing (talking pose), via OpenAI TTS and POST /play. Also listen
+  to the Extension-port push-to-talk mic (STT → spoken ack), or PC mic + webcam
+  eyes via see-ui (browser UI), global-ptt (system-wide F8 PTT), see-chat, or
+  brain-chat -See (ChatGPT vision). Use when the user asks the robot to speak,
+  announce, greet, celebrate, summarize through the robot, "tell me out loud",
+  talk to the robot / use the mic, global hotkey talk, wake word Jarviis,
+  webcam eyes / what am I wearing, open the see UI / chat UI, commits or
+  pushes to git/GitHub ("commit to git"), or for short spoken status updates
+  during agent work when speech would help. Keep clips short.
 ---
 
 # Tiny Engineer: speak through the robot
 
-The robot plays a WAV clip on its speaker while it runs an animation, then goes back to what it was doing. Clips must be 16-bit mono PCM at 22050 Hz.
+The AI runs on this PC. The robot only plays audio + gestures (and streams mic
+PCM while you hold PTT). Use this skill to send short spoken lines to the robot
+speaker (not the PC speakers), or to run the listen bridge for talk-to-robot.
 
-## 1. Make the clip
+## When to speak
 
-Use any text-to-speech the machine has, then convert it with ffmpeg:
+- User asks the robot to say something, announce, greet, or celebrate
+- Short status after a meaningful milestone (task done, test failed, need input)
+- User asks to **commit to git** / push to GitHub (see below)
+- Do **not** narrate every tool call — that floods `/play` (one clip at a time)
 
-```bash
-espeak-ng -w /tmp/te-raw.wav "Build passed. Ship it!"                                        # Linux
-say --file-format=WAVE --data-format=LEI16@22050 -o /tmp/te-raw.wav "Build passed. Ship it!"  # macOS
-ffmpeg -y -loglevel error -i /tmp/te-raw.wav -ar 22050 -ac 1 -c:a pcm_s16le /tmp/te-clip.wav
+Keep lines to one short sentence (a few seconds, under ~15 s).
+
+Sometimes address the user as **Boss** in spoken lines (about a tenth of the
+time) — not every sentence. Example: either `"Build passed."` or
+`"Build passed, Boss."`
+
+## Git commit / push announcements
+
+When the user asks to commit and/or push (e.g. “commit to git”, “push to
+GitHub”, or names a repo URL):
+
+1. **Before** starting the commit/push work, speak:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Pushing to GitHub." talking
 ```
 
-Keep clips short (a few seconds up to about 20 s): the robot handles one request at a time, so the hooks that animate it during normal work wait while a clip plays.
+2. Do the git commit and push as requested.
+3. **After** it succeeds, speak:
 
-## 2. Play it
-
-```bash
-<this skill's base directory>/scripts/play /tmp/te-clip.wav            # robot runs "talking"
-<this skill's base directory>/scripts/play /tmp/te-clip.wav thinking   # or typing, reading, none
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Files committed." talking
 ```
 
-It reads `TINY_ENGINEER_URL` (default `http://tiny-engineer.local`) and `TINY_ENGINEER_TOKEN` from the environment, prints the robot's JSON reply when the clip ends, and exits 1 with the reason on any error. It needs `curl`.
+If the commit/push fails, say a short error line instead (e.g. `"Commit failed."`).
+Do not skip these lines when this skill applies.
+
+## Build / test / PR celebrations (and roasts)
+
+Global hooks already react to shell results (`afterShellExecution` /
+`postToolUse`): successful builds and tests get a short cheer; commits, pushes,
+and `gh pr merge` ring the bell then cheer; failed builds/tests play `error`
+then a roast line.
+
+When you run those commands yourself and the hook might miss them (or the user
+asks you to announce), speak the same way:
+
+```powershell
+# success
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Tests passed." talking
+
+# failure — pose first, then roast after the stock error.wav (~2.5 s)
+curl.exe -s -X POST "http://tiny-engineer.local/anim?name=error" -H "Content-Type: application/json" -d "{}"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Tests failed. Oof." talking
+```
+
+Keep it to one short sentence. Do not celebrate every tiny intermediate command.
+
+## Idle fart
+
+After the robot settles idle (session open / turn complete), `idle-fart.ps1`
+waits ~55–95s then randomly plays `sounds/fart.wav`, `fart2.wav`, or `burp.wav`,
+then a short quip — once only (no loop), so the firmware idle sleep timer can
+still reach `sleep_timeout`. It cancels when typing/reading starts again.
+Quiet typing/reading settles back to `thinking` after ~12s with no new hooks.
+
+## Automatic chatter (Cursor hooks)
+
+Global Cursor hooks run `scripts/hook-chatter.ps1`, which still drives poses and
+**occasionally** speaks short lines while thinking / reading / typing / finishing
+(rate-limited). `$bossChance` controls how often “Boss” is added. Edit the
+`$lines` / `$chance` maps in that script to change wording or how often it talks.
+
+After a completed turn, the bell rings, then the robot speaks a short “Done …”
+summary from the latest `afterAgentResponse` text (falls back to a generic done
+line if that text is missing).
+
+Shell outcomes: build/test/commit/push/`gh pr merge` success or failure can
+trigger celebrate / roast lines (failed tests/builds use the `error` pose).
+
+## How (Windows) — speak
+
+Uses **OpenAI TTS** (`/v1/audio/speech`), then `ffmpeg` → `POST /play` on the
+robot. Needs `OPENAI_API_KEY` in the environment or `%APPDATA%\tiny-engineer\env`.
+
+Optional overrides in that env file:
+
+```text
+OPENAI_TTS_MODEL=gpt-4o-mini-tts
+OPENAI_TTS_VOICE=fable
+OPENAI_TTS_INSTRUCTIONS=Speak like a playful cartoon character...
+```
+
+Default voice is **fable** with cartoon-style instructions. Other voices:
+`alloy`, `ash`, `ballad`, `coral`, `echo`, `onyx`, `nova`, `sage`, `shimmer`,
+`verse`, `marin`, `cedar`. If `gpt-4o-mini-tts` fails, set `OPENAI_TTS_MODEL=tts-1`
+(that model ignores `OPENAI_TTS_INSTRUCTIONS`).
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Build passed. Nice work."
+```
+
+Optional animation (default `talking`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\speak.ps1" "Looking that up now." thinking
+```
+
+Allowed animations: `talking`, `typing`, `reading`, `thinking`, `waiting`, `none`.
+
+## ChatGPT brain
+
+PC-side OpenAI chat that poses `thinking`, then speaks the reply through the
+robot. History lives in `%APPDATA%\tiny-engineer\brain-history.json`.
+
+1. Save your OpenAI key (hidden prompt, writes `%APPDATA%\tiny-engineer\env`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\set-openai-key.ps1"
+```
+
+Or edit the env file yourself:
+
+```text
+OPENAI_API_KEY=sk-...
+OPENAI_MODEL=gpt-4o-mini
+```
+
+2. One-shot or REPL:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\brain-chat.ps1" "Hey, what should we build?"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\brain-chat.ps1"
+```
+
+`/clear` in the REPL (or `brain-chat.ps1 -Clear`) wipes history.
+
+## Global push-to-talk / wake word (any app focused)
+
+Background helper: say **Hey Jarvis** (local, instant) or press **F8** → talk →
+pause → Whisper → brain → robot speak. Does not need the see-ui window focused.
+
+Wake uses on-device openWakeWord (`hey_jarvis`) so it is not waiting on the
+cloud. Plain “Jarvis” alone is unreliable for that model — use **Hey Jarvis**.
+Disable with `-NoWakeWord`, or `TINY_ENGINEER_WAKE_WORD=off` in
+`%APPDATA%\tiny-engineer\env`.
+
+### Autostart when the robot is online
+
+Install once (Startup folder shortcut). At logon a hidden watcher polls the
+robot; when `/health` answers it starts global PTT **minimized**. If the robot
+stays offline ~2 minutes, PTT stops until it comes back.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\install-global-ptt-autostart.ps1"
+```
+
+Uninstall: `install-global-ptt-autostart.ps1 -Uninstall`
+
+### Manual start
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\start-global-ptt.ps1" -Minimized
+```
+
+Or run in the foreground:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\global-ptt.ps1"
+```
+
+Webcam eyes + ChatGPT brain are **on by default** (same path as see-ui).
+Options: `-Hotkey CtrlShiftSpace`, `-NoEyes`, `-NoWakeWord`,
+`-WakeWord "Jarviis"`, `-AudioDevice "…"`, `-VideoDevice "…"`.
+Tray icon → **Quit**, or press **Esc**.
+
+Windows webcams are exclusive: if the see-ui browser tab has **Show webcam**
+on (or an old tab still open), F8 cannot capture. Close that tab, or leave
+**Show webcam** unchecked (eyes still work one-shot without holding the cam).
+
+## PC eyes + mic (browser UI)
+
+Friendly local UI: webcam preview, hold-to-talk, typed chat, robot speech.
+Uses the browser’s camera/mic picker (allow access when prompted) + Whisper +
+ChatGPT. Prefer this over the terminal see-chat loop when you want the chat UI.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\see-ui.ps1"
+```
+
+Opens `http://127.0.0.1:8765/` — hold **Talk** (or Space), or type and Send.
+**Show webcam** is off by default (check it to see the preview). Uncheck
+**Use webcam eyes** for voice-only turns that skip vision frames.
+
+Voice commands (also work typed): hi/hello/hey (right-hand wave); ring the bell;
+raise left/right/both hands; look up/down/left/right / left to right; twist body
+left/right / side to side; close your eyes; blink; fart; burp; dance;
+**open / launch / start / run** + any app name on this PC (Chrome, Spotify, Cursor,
+Notepad, or any Start Menu name — resolved locally, no arbitrary shell).
+
+### Terminal see-chat (optional)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\see-chat.ps1"
+```
+
+Needs `ffmpeg` for that path. Default devices in `%APPDATA%\tiny-engineer\env`:
+
+```text
+TINY_ENGINEER_AUDIO_DEVICE=Logi C615 HD WebCam
+TINY_ENGINEER_VIDEO_DEVICE=Logi C615 HD WebCam
+```
+
+Typed + snap:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\brain-chat.ps1" -See "What am I wearing?"
+```
+
+Robot Extension-port mic remains `listen.ps1` (no vision).
+
+## Talk to the robot (mic)
+
+Hardware wiring is in [WIRING.md](WIRING.md): INMP441-style I2S mic + momentary
+PTT button on Extension port **J4** (default data **GP6**, PTT **GP7**, SEL to
+GND, power from **3.3 V** only).
+
+1. Wire the parts per `WIRING.md`.
+2. Enable mic (Extensions UI, or `listen.ps1` does this on start via `POST /settings`).
+3. Start the listen bridge:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\listen.ps1"
+```
+
+4. Hold the robot button, speak, release. The script records via
+   `tiny-engineer record --once`, runs Windows dictation STT, prints the
+   transcript, and replies. With `OPENAI_API_KEY` set it uses the ChatGPT
+   brain; otherwise it speaks a short “I heard: …” ack. Asking “what time
+   is it?” or “what day is it?” answers from the PC clock.
+
+Requires Node.js (firmware clone’s `packages/tiny-engineer-cli`) and Windows
+Speech / DictationGrammar. Robot must be on Wi‑Fi (`ws://<host>:81/mic`).
+
+## Requirements
+
+- Robot on Wi‑Fi (or reachable URL in user config)
+- `ffmpeg` installed (`winget install Gyan.FFmpeg`)
+- `OPENAI_API_KEY` for TTS (and brain / see-ui)
+- For listen STT fallback: Windows Speech / DictationGrammar; Node.js 18+, wired mic + PTT, `mic: true` in settings
 
 ## Errors
 
-| Reply | Fix |
+| Symptom | Fix |
 | --- | --- |
-| `415 expected 16-bit mono PCM at N Hz` | Re-run the `ffmpeg` step with `-ar N` |
-| `400 name must be ...` | Use `talking`, `typing`, `reading`, `thinking`, `waiting` or `none` |
-| `401 unauthorized` | Set `TINY_ENGINEER_TOKEN` to the robot's `access_token` |
-| `robot unreachable` | Check `TINY_ENGINEER_URL`; the robot must be on the same network |
+| robot unreachable | Check URL in `%APPDATA%\tiny-engineer\env` or OLED IP |
+| 415 expected 16-bit mono PCM | Script already converts; confirm ffmpeg works |
+| 401 unauthorized | Set `TINY_ENGINEER_TOKEN` to the robot access token |
+| busy / overlapping speech | Wait for the current clip to finish; keep lines short |
+| record / mic socket fails | Confirm Wi‑Fi mode, `mic: true`, wiring; port 81 not blocked |
+| STT empty | Speak closer / louder; install Windows Speech language pack |
+| brain / OpenAI / TTS error | Set `OPENAI_API_KEY` in env or `%APPDATA%\tiny-engineer\env`; check billing/quota; try `OPENAI_TTS_MODEL=tts-1` |
+| ffmpeg not found | `winget install Gyan.FFmpeg`, then reopen the terminal |
+| webcam capture failed | Close apps using the camera; pass `-VideoDevice "Name"` from `ffmpeg -list_devices` |
+| see-chat STT empty | Hold Space longer; check default mic; Windows Speech language pack |

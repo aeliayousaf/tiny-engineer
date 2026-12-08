@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tiny Engineer</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="top">
+        <div class="brand">
+          <span class="mark" aria-hidden="true"></span>
+          <h1>Tiny Engineer</h1>
+        </div>
+        <div class="top-right">
+          <p class="status" id="status">Starting…</p>
+          <button type="button" class="shutdown" id="shutdown" title="Stop server and close">
+            Shut down
+          </button>
+        </div>
+      </header>
+
+      <main class="stage preview-off" id="stage">
+        <section class="eye" id="eye" aria-label="Webcam preview" hidden>
+          <video id="preview" playsinline autoplay muted></video>
+          <div class="eye-veil" id="veil"></div>
+          <p class="eye-label">eyes</p>
+        </section>
+
+        <section class="panel">
+          <div class="log" id="log" aria-live="polite"></div>
+
+          <div class="controls">
+            <button
+              type="button"
+              class="talk"
+              id="talk"
+              disabled
+              aria-pressed="false"
+            >
+              <span class="talk-title">Hold to talk</span>
+              <span class="talk-hint">or hold Space</span>
+            </button>
+
+            <form class="type" id="typeForm">
+              <input
+                id="text"
+                type="text"
+                autocomplete="off"
+                placeholder="Or type a message…"
+              />
+              <button type="submit" id="send" disabled>Send</button>
+            </form>
+
+            <div class="row checks">
+              <label class="check">
+                <input type="checkbox" id="showWebcam" />
+                Show webcam
+              </label>
+              <label class="check">
+                <input type="checkbox" id="useEyes" checked />
+                Use webcam eyes
+              </label>
+              <button type="button" class="ghost" id="clear">Clear chat</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

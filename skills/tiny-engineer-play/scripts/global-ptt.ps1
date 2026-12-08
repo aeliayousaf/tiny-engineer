@@ -1,0 +1,824 @@
+﻿# System-wide talk for Tiny Engineer (works while other apps are focused).
+# Say "Jarviis" (or press F8) → talk → pause (or F8 again) → Whisper + brain + eyes.
+#
+# Usage:
+#   global-ptt.ps1
+#   global-ptt.ps1 -NoWakeWord
+#   global-ptt.ps1 -WakeWord "Jarviis"
+#   global-ptt.ps1 -Hotkey CtrlShiftSpace
+#   global-ptt.ps1 -NoEyes
+#
+# Esc quits. Tray icon: right-click → Quit.
+param(
+  [ValidateSet("F8", "CtrlShiftSpace")]
+  [string]$Hotkey = "F8",
+
+  # Webcam frame each turn (same ChatGPT vision path as see-ui). Pass -NoEyes to skip.
+  [switch]$NoEyes,
+
+  [string]$AudioDevice = "",
+
+  [string]$VideoDevice = "",
+
+  # Hands-free wake word (default on). Pass -NoWakeWord for F8-only.
+  [switch]$NoWakeWord,
+
+  # Spoken name to listen for. Matches jarvis / jarviis / etc.
+  [string]$WakeWord = "Jarviis"
+)
+
+$Eyes = -not $NoEyes
+$WakeEnabled = -not $NoWakeWord
+
+$ErrorActionPreference = "Stop"
+$scriptDir = $PSScriptRoot
+$brainDir = Join-Path (Split-Path -Parent $scriptDir) "brain"
+$chatJs = Join-Path $brainDir "chat.mjs"
+$transcribeJs = Join-Path $brainDir "transcribe.mjs"
+$speakScript = Join-Path $scriptDir "speak.ps1"
+$captureScript = Join-Path $scriptDir "capture-frame.ps1"
+$recordScript = Join-Path $scriptDir "record-ptt.ps1"
+$wakeLocalPy = Join-Path $scriptDir "wake-local.py"
+
+. "$scriptDir\dshow-devices.ps1"
+
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+Add-Type -AssemblyName System.Drawing | Out-Null
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TeGlobalKb {
+  [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+}
+"@ -ErrorAction SilentlyContinue | Out-Null
+
+function Test-KeyDown([int]$Vk) {
+  return (([TeGlobalKb]::GetAsyncKeyState($Vk) -band 0x8000) -ne 0)
+}
+
+function Test-HoldDown {
+  switch ($Hotkey) {
+    "CtrlShiftSpace" {
+      return (
+        (Test-KeyDown 0x20) -and
+        (Test-KeyDown 0x11) -and
+        (Test-KeyDown 0x10)
+      )
+    }
+    default { return (Test-KeyDown 0x77) } # F8
+  }
+}
+
+function Read-UserEnvFile {
+  $map = @{}
+  $envFile = Join-Path $env:APPDATA "tiny-engineer\env"
+  if (-not (Test-Path -LiteralPath $envFile)) { return $map }
+  foreach ($line in Get-Content -LiteralPath $envFile) {
+    if ($line -match '^\s*([A-Za-z0-9_]+)\s*=\s*(.*)\s*$') {
+      $map[$Matches[1]] = $Matches[2].Trim().Trim('"')
+    }
+  }
+  return $map
+}
+
+function Ensure-OpenAiKey {
+  if ($env:OPENAI_API_KEY) { return }
+  $map = Read-UserEnvFile
+  if ($map.ContainsKey("OPENAI_API_KEY") -and $map["OPENAI_API_KEY"]) {
+    $env:OPENAI_API_KEY = $map["OPENAI_API_KEY"]
+    return
+  }
+  throw "OPENAI_API_KEY not set. Add it to %APPDATA%\tiny-engineer\env"
+}
+
+function Invoke-WhisperStt([string]$WavPath) {
+  if (-not (Test-Path -LiteralPath $transcribeJs)) { return $null }
+  $errFile = Join-Path $env:TEMP ("te-gptt-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+  $outFile = Join-Path $env:TEMP ("te-gptt-out-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+  # Command turns must not inherit a Jarvis-biased prompt (echoes as the
+  # whole transcript on quiet/handoff clips).
+  $prevPrompt = $env:OPENAI_TRANSCRIBE_PROMPT
+  $env:OPENAI_TRANSCRIBE_PROMPT = ""
+  try {
+    $p = Start-Process -FilePath "node.exe" `
+      -ArgumentList @($transcribeJs, $WavPath) `
+      -NoNewWindow -Wait -PassThru `
+      -RedirectStandardOutput $outFile `
+      -RedirectStandardError $errFile
+    if ($p.ExitCode -ne 0) {
+      $err = ""
+      if (Test-Path -LiteralPath $errFile) {
+        $err = (Get-Content -LiteralPath $errFile -Raw).Trim()
+      }
+      if ($err) { Write-Warning "Whisper STT: $err" }
+      return $null
+    }
+    if (-not (Test-Path -LiteralPath $outFile)) { return $null }
+    $text = (Get-Content -LiteralPath $outFile -Raw).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    return $text
+  } finally {
+    if ($null -eq $prevPrompt) {
+      Remove-Item Env:OPENAI_TRANSCRIBE_PROMPT -ErrorAction SilentlyContinue
+    } else {
+      $env:OPENAI_TRANSCRIBE_PROMPT = $prevPrompt
+    }
+    Remove-Item -LiteralPath $errFile, $outFile -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Write-PttLog([string]$Message) {
+  $line = "{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
+  Write-Host $line
+  try {
+    Add-Content -LiteralPath (Join-Path $env:TEMP "te-global-ptt.log") -Value $line -Encoding UTF8
+  } catch {}
+}
+
+function Invoke-Speak([string]$Text) {
+  if (-not (Test-Path -LiteralPath $speakScript)) {
+    Write-Warning "speak.ps1 missing"
+    return
+  }
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $speakScript $Text "talking" | Out-Null
+}
+
+function Set-TrayTip([string]$Title, [string]$Text, [int]$Ms = 1500) {
+  try {
+    $script:notify.BalloonTipTitle = $Title
+    $script:notify.BalloonTipText = $Text
+    $script:notify.ShowBalloonTip($Ms)
+  } catch {}
+}
+
+function Get-WakeRegex([string]$Word) {
+  $w = ($Word -replace '[^A-Za-z]', '').ToLowerInvariant()
+  if (-not $w) { $w = "jarviis" }
+  # jarviis / jarvis / jarviss / jarvey-ish
+  return "(?i)\b(j\s*a\s*r\s*v\s*i+\s*s|j\s*a\s*r\s*v\s*i\s*s|jarvey|jarves|$([regex]::Escape($w)))\b"
+}
+
+function Get-PythonExe {
+  # Prefer real python.exe over the py.exe launcher (PassThru/ExitCode is unreliable on py).
+  foreach ($name in @("python.exe", "python")) {
+    $cmd = Get-Command $name -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+  }
+  $py = Get-Command py -ErrorAction SilentlyContinue
+  if ($py) {
+    try {
+      $listed = & py -c "import sys; print(sys.executable)" 2>$null
+      if ($listed -and (Test-Path -LiteralPath $listed)) { return $listed.Trim() }
+    } catch {}
+  }
+  return $null
+}
+
+function Stop-WakeListener {
+  if ($script:wakeProc -and -not $script:wakeProc.HasExited) {
+    try { Stop-Process -Id $script:wakeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  # Also kill any orphaned wake-local interpreters.
+  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and ($_.CommandLine -match 'wake-local\.py') } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  $script:wakeProc = $null
+  # Brief release wait — keep short so capture starts quickly after the beep.
+  Start-Sleep -Milliseconds 80
+}
+
+function Start-WakeListener {
+  Stop-WakeListener
+  if (-not (Test-Path -LiteralPath $wakeLocalPy)) { return $false }
+  $pyExe = Get-PythonExe
+  if (-not $pyExe) { return $false }
+
+  $script:wakeOut = Join-Path $env:TEMP "te-wake-local-out.txt"
+  $script:wakeErr = Join-Path $env:TEMP "te-wake-local-err.txt"
+  $script:wakeSignal = Join-Path $env:TEMP "te-wake-signal.txt"
+  Remove-Item -LiteralPath $script:wakeOut, $script:wakeErr, $script:wakeSignal -Force -ErrorAction SilentlyContinue
+
+  $pref = if ($script:AudioDevice) { $script:AudioDevice } else { "Logi" }
+  $argLine = "-u `"$wakeLocalPy`" `"$pref`" 0.35 `"$($script:wakeSignal)`""
+  $script:wakeProc = Start-Process -FilePath $pyExe `
+    -ArgumentList $argLine `
+    -NoNewWindow -PassThru `
+    -RedirectStandardOutput $script:wakeOut `
+    -RedirectStandardError $script:wakeErr
+  return [bool]$script:wakeProc
+}
+
+function Test-WakeSignal {
+  if (-not $script:wakeSignal -or -not (Test-Path -LiteralPath $script:wakeSignal)) { return $null }
+  try {
+    $text = (Get-Content -LiteralPath $script:wakeSignal -Raw -ErrorAction SilentlyContinue)
+    if ($text -match 'WAKE\s+([0-9.]+)') {
+      return $Matches[1]
+    }
+    if ($text -match 'WAKE') { return "1" }
+  } catch {}
+  return $null
+}
+
+function Get-WakeUtteranceWav {
+  if (-not $script:wakeSignal -or -not (Test-Path -LiteralPath $script:wakeSignal)) { return $null }
+  try {
+    $text = (Get-Content -LiteralPath $script:wakeSignal -Raw -ErrorAction SilentlyContinue)
+    if ($text -match '(?m)^WAV\s+(.+)$') {
+      $p = $Matches[1].Trim()
+      if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+    }
+  } catch {}
+  return $null
+}
+
+function Clear-WakeSignal {
+  Remove-Item -LiteralPath $script:wakeSignal -Force -ErrorAction SilentlyContinue
+}
+
+function Test-WakeHit([string]$Text, [string]$Pattern) {
+  if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+  return [bool]([regex]::IsMatch($Text, $Pattern))
+}
+
+function Strip-WakeWord([string]$Text, [string]$Pattern) {
+  $t = [regex]::Replace($Text, $Pattern, " ").Trim()
+  $t = [regex]::Replace($t, '^[\s,.\-!?]+', '').Trim()
+  $t = [regex]::Replace($t, '\s{2,}', ' ').Trim()
+  return $t
+}
+
+function Record-MicSnippet {
+  param(
+    [string]$DeviceName,
+    [string]$OutPath,
+    [double]$Seconds = 1.6
+  )
+  $ffmpeg = Assert-Ffmpeg
+  $err = Join-Path $env:TEMP ("te-wake-rec-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+  $outNull = Join-Path $env:TEMP ("te-wake-rec-{0}.out" -f [guid]::NewGuid().ToString("n"))
+  try {
+    $arg = "-y -f dshow -rtbufsize 100M -i audio=`"$DeviceName`" -ac 1 -ar 16000 -c:a pcm_s16le -af `"highpass=f=80,volume=12dB`" -t $Seconds `"$OutPath`""
+    $p = Start-Process -FilePath $ffmpeg -ArgumentList $arg `
+      -NoNewWindow -Wait -PassThru `
+      -RedirectStandardError $err -RedirectStandardOutput $outNull
+    $minBytes = [Math]::Max(1500, [int]($Seconds * 16000 * 2 * 0.4))
+    return ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $OutPath) -and (Get-Item -LiteralPath $OutPath).Length -gt $minBytes)
+  } finally {
+    Remove-Item -LiteralPath $err, $outNull -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Get-WavMaxDb([string]$WavPath) {
+  $ffmpeg = Assert-Ffmpeg
+  $vd = Join-Path $env:TEMP ("te-wake-vd-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+  try {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $ffmpeg -i $WavPath -af volumedetect -f null NUL 2>$vd | Out-Null
+    $ErrorActionPreference = $prev
+    $t = Get-Content -LiteralPath $vd -Raw -ErrorAction SilentlyContinue
+    if ($t -match 'max_volume:\s*([-\d.]+)\s*dB') { return [double]$Matches[1] }
+    return -100
+  } finally {
+    Remove-Item -LiteralPath $vd -Force -ErrorAction SilentlyContinue
+  }
+}
+
+# Fast gate without spawning ffmpeg (PCM s16le wav after 44-byte header).
+function Get-WavPeakAmp([string]$WavPath) {
+  try {
+    $fs = [System.IO.File]::Open($WavPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      if ($fs.Length -lt 1000) { return 0 }
+      $buf = New-Object byte[] ($fs.Length)
+      [void]$fs.Read($buf, 0, $buf.Length)
+    } finally { $fs.Close() }
+    $max = 0
+    for ($i = 44; $i -lt $buf.Length - 1; $i += 2) {
+      $s = [int][BitConverter]::ToInt16($buf, $i)
+      if ($s -lt 0) { $s = -$s }
+      if ($s -gt $max) { $max = $s }
+    }
+    return $max
+  } catch {
+    return 0
+  }
+}
+
+function Test-NeedsEyes([string]$Text) {
+  if (-not $script:Eyes) { return $false }
+  # Only burn webcam+vision latency when the question is actually visual.
+  return [bool]([regex]::IsMatch(
+    $Text,
+    '(?i)\b(see|look|looking|watch|watching|color|colour|wear|wearing|shirt|hoodie|hair|haircut|finger|fingers|hand|hands|holding|hold|held|show|showing|camera|photo|picture|face|room|desk|printer|duck|behind|front|visible|outfit|clothes|clothing|what.?am.?i|do.?you.?see|can.?you.?see|are.?you.?able.?to.?see|how.?many)\b'
+  ))
+}
+
+function Start-EyeCaptureAsync {
+  $out = Join-Path $env:TEMP ("te-eye-{0:yyyyMMdd-HHmmss-fff}.jpg" -f (Get-Date))
+  $err = Join-Path $env:TEMP ("te-eye-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+  $outLog = Join-Path $env:TEMP ("te-eye-out-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+  # Single argument string — array ArgumentList breaks -Device names with spaces.
+  $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$($script:captureScript)`" -OutPath `"$out`""
+  if ($script:VideoDevice) {
+    $arg += " -Device `"$($script:VideoDevice)`""
+  }
+  $p = Start-Process -FilePath "powershell.exe" -ArgumentList $arg `
+    -NoNewWindow -PassThru `
+    -RedirectStandardOutput $outLog `
+    -RedirectStandardError $err
+  return @{
+    Proc    = $p
+    OutPath = $out
+    OutLog  = $outLog
+    Err     = $err
+    Started = Get-Date
+  }
+}
+
+function Complete-EyeCapture($Job, [int]$TimeoutMs = 5000) {
+  if (-not $Job) { return $null }
+  try {
+    if ($Job.Proc -and -not $Job.Proc.HasExited) {
+      if (-not $Job.Proc.WaitForExit($TimeoutMs)) {
+        try { Stop-Process -Id $Job.Proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+        return $null
+      }
+    }
+    if ((Test-Path -LiteralPath $Job.OutPath) -and ((Get-Item -LiteralPath $Job.OutPath).Length -gt 1000)) {
+      return $Job.OutPath
+    }
+  } finally {
+    Remove-Item -LiteralPath @($Job.OutLog, $Job.Err) -Force -ErrorAction SilentlyContinue
+  }
+  return $null
+}
+
+function Stop-EyeCaptureAsync($Job) {
+  if (-not $Job) { return }
+  try {
+    if ($Job.Proc -and -not $Job.Proc.HasExited) {
+      Stop-Process -Id $Job.Proc.Id -Force -ErrorAction SilentlyContinue
+    }
+  } catch {}
+  Remove-Item -LiteralPath @($Job.OutPath, $Job.OutLog, $Job.Err) -Force -ErrorAction SilentlyContinue
+}
+
+function Invoke-BrainTurn {
+  param(
+    [string]$Transcript,
+    [string]$ImagePath = ""
+  )
+  Write-Host "  you: $Transcript"
+  Set-TrayTip "Tiny Engineer" "Thinking…" 1200
+  $jpg = $null
+  $ownsJpg = $false
+  try {
+    if ($ImagePath -and (Test-Path -LiteralPath $ImagePath)) {
+      $jpg = $ImagePath
+      $ownsJpg = $true
+      Write-Host "  eyes: ready"
+      & node.exe $script:chatJs --image $jpg $Transcript
+    } elseif ($script:Eyes) {
+      Set-TrayTip "Tiny Engineer" "Looking…" 1000
+      $capErr = Join-Path $env:TEMP ("te-gptt-cap-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+      try {
+        if ($script:VideoDevice) {
+          $jpgOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:captureScript -Device $script:VideoDevice 2>$capErr
+        } else {
+          $jpgOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:captureScript 2>$capErr
+        }
+        if ($LASTEXITCODE -eq 0) {
+          $jpg = ($jpgOut | Where-Object { $_ -match '\.jpe?g$' } | Select-Object -Last 1)
+          $ownsJpg = $true
+        }
+      } finally {
+        Remove-Item -LiteralPath $capErr -Force -ErrorAction SilentlyContinue
+      }
+      if ($jpg -and (Test-Path -LiteralPath $jpg)) {
+        Write-Host "  eyes: captured"
+        & node.exe $script:chatJs --image $jpg $Transcript
+      } else {
+        Write-Warning "Webcam busy/unavailable — asking without eyes."
+        & node.exe $script:chatJs $Transcript
+      }
+    } else {
+      & node.exe $script:chatJs $Transcript
+    }
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warning "brain exited $LASTEXITCODE"
+      Invoke-Speak "Something went wrong with my brain."
+    }
+  } finally {
+    if ($ownsJpg -and $jpg) {
+      Remove-Item -LiteralPath $jpg -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Invoke-RecordedTurn {
+  param(
+    [ValidateSet("Toggle", "UntilSilence")]
+    [string]$Mode = "Toggle",
+    # Pre-recorded follow-up from wake-local (same open stream — no dshow handoff).
+    [string]$ExistingWav = ""
+  )
+
+  $code = 0
+  if ($ExistingWav -and (Test-Path -LiteralPath $ExistingWav)) {
+    $wav = $ExistingWav
+  } else {
+    $wav = Join-Path $env:TEMP ("te-ptt-{0:yyyyMMdd-HHmmss-fff}.wav" -f (Get-Date))
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $recArgs = @{
+      HoldKey = $script:Hotkey
+      OutPath = $wav
+    }
+    if ($script:AudioDevice) { $recArgs.Device = $script:AudioDevice }
+    if ($Mode -eq "UntilSilence") {
+      $recArgs.MinSeconds = 1.8
+      $recArgs.MaxSeconds = 15
+      $recArgs.SilenceSeconds = 1.15
+      $recArgs.NoSpeechSeconds = 8.0
+      # F8/cloud-wake fallback still needs BeepWhenReady (ffmpeg reopen).
+      & $script:recordScript @recArgs -UntilSilence -BeepWhenReady | Out-Null
+    } else {
+      $recArgs.MinSeconds = 2.0
+      & $script:recordScript @recArgs -Toggle | Out-Null
+    }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    # End-beep only for F8 toggle (wake already had an instant ack beep).
+    if ($Mode -eq "Toggle") {
+      try { [Console]::Beep(620, 90) } catch {}
+    }
+  }
+
+  if ($code -eq 2) { return "quit" }
+  if ($code -eq 3) {
+    Write-PttLog "record too short (exit 3)"
+    Invoke-Speak "Too short. Say Jarviis, then ask your question."
+    return "ok"
+  }
+  if ($code -eq 4) {
+    Write-PttLog "record empty/short (exit 4)"
+    Invoke-Speak "That recording was empty. Try again."
+    return "ok"
+  }
+  if ($code -eq 5) {
+    Write-PttLog "record silent (exit 5) mic=$($script:audioName)"
+    Invoke-Speak "I didn't hear anything. Try again a bit louder."
+    return "ok"
+  }
+  if ($code -ne 0) {
+    Write-PttLog "record-ptt exited $code"
+    Invoke-Speak "I could not hear the microphone."
+    return "ok"
+  }
+
+  if (-not (Test-Path -LiteralPath $wav)) {
+    $fallback = Join-Path $env:TEMP "te-last-ptt.wav"
+    if (Test-Path -LiteralPath $fallback) { $wav = $fallback }
+  }
+  if (-not (Test-Path -LiteralPath $wav)) {
+    Write-PttLog "No WAV from PTT"
+    Invoke-Speak "I could not save that recording."
+    return "ok"
+  }
+
+  $eyeJob = $null
+  try {
+    Write-Host "  hearing… ($([int]((Get-Item -LiteralPath $wav).Length / 1KB)) KB)"
+    Set-TrayTip "Tiny Engineer" "Hearing…" 1000
+    # Overlap webcam capture with Whisper when eyes are enabled.
+    if ($script:Eyes) {
+      $eyeJob = Start-EyeCaptureAsync
+    }
+    $transcript = Invoke-WhisperStt -WavPath $wav
+    if ([string]::IsNullOrWhiteSpace($transcript)) {
+      Stop-EyeCaptureAsync $eyeJob
+      $eyeJob = $null
+      Write-PttLog "whisper empty size=$((Get-Item -LiteralPath $wav).Length)"
+      Copy-Item -LiteralPath $wav -Destination (Join-Path $env:TEMP "te-last-fail.wav") -Force -ErrorAction SilentlyContinue
+      Invoke-Speak "I didn't catch that. Talk a little longer."
+      return "ok"
+    }
+    # If the utterance still starts with the wake word, strip it.
+    $transcript = Strip-WakeWord $transcript $script:wakeRegex
+    if ([string]::IsNullOrWhiteSpace($transcript)) {
+      Stop-EyeCaptureAsync $eyeJob
+      $eyeJob = $null
+      Invoke-Speak "Yes Boss?"
+      return "ok"
+    }
+
+    $needEyes = Test-NeedsEyes $transcript
+    $jpg = $null
+    if ($needEyes) {
+      $jpg = Complete-EyeCapture $eyeJob
+      $eyeJob = $null
+    } else {
+      Stop-EyeCaptureAsync $eyeJob
+      $eyeJob = $null
+    }
+    # Out-Null: node/brain stdout must not become this function's return value.
+    if ($jpg) {
+      Invoke-BrainTurn -Transcript $transcript -ImagePath $jpg | Out-Null
+    } elseif ($needEyes) {
+      # Keep Eyes on — Invoke-BrainTurn will capture synchronously.
+      Invoke-BrainTurn -Transcript $transcript | Out-Null
+    } else {
+      # Non-visual: skip camera entirely.
+      $prevEyes = $script:Eyes
+      $script:Eyes = $false
+      try {
+        Invoke-BrainTurn -Transcript $transcript | Out-Null
+      } finally {
+        $script:Eyes = $prevEyes
+      }
+    }
+    # Avoid re-hearing the robot / room echo as another wake.
+    $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+    return "ok"
+  } finally {
+    if ($eyeJob) { Stop-EyeCaptureAsync $eyeJob }
+    # Keep last wav for debug inspection.
+    try {
+      if (Test-Path -LiteralPath $wav) {
+        Copy-Item -LiteralPath $wav -Destination (Join-Path $env:TEMP "te-debug-last.wav") -Force -ErrorAction SilentlyContinue
+      }
+    } catch {}
+    Remove-Item -LiteralPath $wav -Force -ErrorAction SilentlyContinue
+  }
+}
+
+if (-not (Test-Path -LiteralPath $chatJs)) { throw "brain chat.mjs not found at $chatJs" }
+if (-not (Test-Path -LiteralPath $recordScript)) { throw "record-ptt.ps1 missing" }
+if (-not (Get-Command node.exe -ErrorAction SilentlyContinue)) {
+  throw "node.exe not found. Install Node.js 18+."
+}
+Assert-Ffmpeg | Out-Null
+Ensure-OpenAiKey
+
+$fileEnv = Read-UserEnvFile
+if (-not $env:OPENAI_MODEL -and $fileEnv.ContainsKey("OPENAI_MODEL") -and $fileEnv["OPENAI_MODEL"]) {
+  $env:OPENAI_MODEL = $fileEnv["OPENAI_MODEL"]
+}
+if ($fileEnv.ContainsKey("TINY_ENGINEER_WAKE_WORD")) {
+  $envWake = [string]$fileEnv["TINY_ENGINEER_WAKE_WORD"]
+  if ($envWake -match '^(off|0|false|no)$') {
+    $WakeEnabled = $false
+  } elseif ($envWake) {
+    $WakeWord = $envWake
+    $WakeEnabled = $true
+  }
+}
+if (-not $AudioDevice) {
+  if ($env:TINY_ENGINEER_AUDIO_DEVICE) {
+    $AudioDevice = $env:TINY_ENGINEER_AUDIO_DEVICE
+  } elseif ($fileEnv.ContainsKey("TINY_ENGINEER_AUDIO_DEVICE") -and $fileEnv["TINY_ENGINEER_AUDIO_DEVICE"]) {
+    $AudioDevice = $fileEnv["TINY_ENGINEER_AUDIO_DEVICE"]
+  }
+}
+if (-not $VideoDevice) {
+  if ($env:TINY_ENGINEER_VIDEO_DEVICE) {
+    $VideoDevice = $env:TINY_ENGINEER_VIDEO_DEVICE
+  } elseif ($fileEnv.ContainsKey("TINY_ENGINEER_VIDEO_DEVICE") -and $fileEnv["TINY_ENGINEER_VIDEO_DEVICE"]) {
+    $VideoDevice = $fileEnv["TINY_ENGINEER_VIDEO_DEVICE"]
+  }
+}
+
+$audioName = Resolve-DshowAudioDevice -Preferred $AudioDevice
+$modelLabel = if ($env:OPENAI_MODEL) { $env:OPENAI_MODEL } else { "gpt-4o-mini" }
+$holdHint = if ($Hotkey -eq "CtrlShiftSpace") { "Ctrl+Shift+Space" } else { "F8" }
+$wakeRegex = Get-WakeRegex $WakeWord
+
+# Script-scoped for helpers
+$script:Eyes = $Eyes
+$script:Hotkey = $Hotkey
+$script:AudioDevice = $AudioDevice
+$script:VideoDevice = $VideoDevice
+$script:audioName = $audioName
+$script:recordScript = $recordScript
+$script:captureScript = $captureScript
+$script:chatJs = $chatJs
+$script:wakeRegex = $wakeRegex
+$script:wakeCooldownUntil = Get-Date
+$script:wakeProc = $null
+$script:wakeOut = $null
+$script:wakeErr = $null
+$script:useLocalWake = $false
+
+$script:shouldQuit = $false
+$script:notify = New-Object System.Windows.Forms.NotifyIcon
+$script:notify.Icon = [System.Drawing.SystemIcons]::Application
+$script:notify.Text = if ($WakeEnabled) { "Tiny Engineer (Hey Jarvis / $holdHint)" } else { "Tiny Engineer PTT ($holdHint)" }
+$script:notify.Visible = $true
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$statusItem = $menu.Items.Add("…")
+$statusItem.Enabled = $false
+$quitItem = $menu.Items.Add("Quit")
+$quitItem.add_Click({ $script:shouldQuit = $true })
+$script:notify.ContextMenuStrip = $menu
+
+if ($WakeEnabled -and (Test-Path -LiteralPath $wakeLocalPy) -and (Get-PythonExe)) {
+  $script:useLocalWake = Start-WakeListener
+  if ($script:useLocalWake) {
+    Write-PttLog "local wake listener started"
+  } else {
+    Write-PttLog "local wake failed to start — check python/openwakeword"
+  }
+}
+
+Write-Host "Tiny Engineer global PTT"
+Write-Host "  hotkey:   $holdHint (works in any app)"
+if ($WakeEnabled -and $script:useLocalWake) {
+  Write-Host "  wake:     local — say 'Hey Jarvis' (instant), then ask"
+} elseif ($WakeEnabled) {
+  Write-Host "  wake:     cloud STT (slower) — say '$WakeWord'"
+} else {
+  Write-Host "  wake:     off"
+}
+Write-Host "  model:    $modelLabel"
+Write-Host "  stt:      OpenAI Whisper (questions)"
+Write-Host "  mic:      $audioName"
+Write-Host "  eyes:     $(if ($Eyes) { 'on (ChatGPT vision)' } else { 'off' })"
+Write-Host ""
+if ($WakeEnabled -and $script:useLocalWake) {
+  Write-Host "Say 'Hey Jarvis' — or press $holdHint — then talk. Pause when done."
+} elseif ($WakeEnabled) {
+  Write-Host "Say $WakeWord — or press $holdHint — then talk. Pause when done."
+} else {
+  Write-Host "Press $holdHint to start talking, press $holdHint again to send."
+}
+Write-Host "Esc or tray → Quit to exit."
+Write-Host ""
+if ($WakeEnabled -and $script:useLocalWake) {
+  Set-TrayTip "Tiny Engineer" "Say Hey Jarvis, or press $holdHint" 3500
+  $statusItem.Text = "Hey Jarvis · or $holdHint"
+} elseif ($WakeEnabled) {
+  Set-TrayTip "Tiny Engineer" "Say $WakeWord, or press $holdHint" 3500
+  $statusItem.Text = "Say $WakeWord · or $holdHint"
+} else {
+  Set-TrayTip "Tiny Engineer" "Press $holdHint to talk, press again to send" 3000
+  $statusItem.Text = "Press $holdHint · again to send"
+}
+
+$VK_ESCAPE = 0x1B
+$wasDown = $false
+$wakeProbePath = Join-Path $env:TEMP "te-wake-probe.wav"
+
+try {
+  while (-not $script:shouldQuit) {
+    [System.Windows.Forms.Application]::DoEvents()
+
+    if (Test-KeyDown $VK_ESCAPE) {
+      Write-Host "Bye."
+      break
+    }
+
+    # --- F8 rising edge (always available) ---
+    $down = Test-HoldDown
+    if ($down -and -not $wasDown) {
+      $wasDown = $true
+      Stop-WakeListener  # free the mic for ffmpeg
+      try {
+        Write-Host "$(Get-Date -Format 'HH:mm:ss') Listening… (press $holdHint again when done)"
+        try { [Console]::Beep(980, 90) } catch {}
+        Set-TrayTip "Tiny Engineer" "Listening… press $holdHint again when done" 2500
+        $result = Invoke-RecordedTurn -Mode Toggle
+        if ($result -eq "quit") { break }
+      } catch {
+        $msg = [string]$_.Exception.Message
+        Write-PttLog ("ERROR: " + $msg)
+        try { Invoke-Speak "Something went wrong. Check the PTT log." } catch {}
+      } finally {
+        while ((Test-HoldDown) -and -not $script:shouldQuit) {
+          [System.Windows.Forms.Application]::DoEvents()
+          Start-Sleep -Milliseconds 40
+        }
+        $wasDown = $false
+        $script:wakeCooldownUntil = (Get-Date).AddSeconds(1.5)
+        if ($WakeEnabled -and $script:useLocalWake) { [void](Start-WakeListener) }
+      }
+      continue
+    }
+    if (-not $down) { $wasDown = $false }
+
+    if (-not $WakeEnabled) {
+      Start-Sleep -Milliseconds 40
+      continue
+    }
+
+    # --- Local wake (Hey Jarvis) — signal file, no cloud ---
+    if ($script:useLocalWake) {
+      if ((Get-Date) -lt $script:wakeCooldownUntil) {
+        Start-Sleep -Milliseconds 40
+        continue
+      }
+      if (-not $script:wakeProc -or $script:wakeProc.HasExited) {
+        # Process died without signal — restart.
+        if ($script:wakeProc -and $script:wakeProc.HasExited -and -not (Test-WakeSignal)) {
+          $errTail = ""
+          if ($script:wakeErr -and (Test-Path -LiteralPath $script:wakeErr)) {
+            $errTail = ((Get-Content -LiteralPath $script:wakeErr -EA SilentlyContinue) | Select-Object -Last 1)
+          }
+          Write-PttLog "local wake process died; restarting. $errTail"
+        }
+        [void](Start-WakeListener)
+        Start-Sleep -Milliseconds 100
+        continue
+      }
+
+      $score = Test-WakeSignal
+      if (-not $score) {
+        Start-Sleep -Milliseconds 40
+        continue
+      }
+
+      # wake-local beeps + records on the open stream, then writes WAKE+WAV.
+      $uttWav = Get-WakeUtteranceWav
+      Write-PttLog "local wake hit score=$score wav=$(if ($uttWav) { $uttWav } else { 'none' })"
+      Clear-WakeSignal
+      # Wait for wake-local to exit (it already finished the utterance).
+      if ($script:wakeProc -and -not $script:wakeProc.HasExited) {
+        try { [void]$script:wakeProc.WaitForExit(2000) } catch {}
+      }
+      Stop-WakeListener
+      Set-TrayTip "Tiny Engineer" "Hearing…" 2000
+      try {
+        if ($uttWav) {
+          $result = Invoke-RecordedTurn -Mode UntilSilence -ExistingWav $uttWav
+        } else {
+          # Older wake-local without inline record — fall back to ffmpeg path.
+          Write-Host "$(Get-Date -Format 'HH:mm:ss') Listening… (pause when done)"
+          $result = Invoke-RecordedTurn -Mode UntilSilence
+        }
+        Write-PttLog "wake turn finished: $result"
+        if ($result -eq "quit") { break }
+      } catch {
+        Write-PttLog ("ERROR after local wake: " + $_.Exception.Message)
+        try { Invoke-Speak "Something went wrong." } catch {}
+      }
+      $script:wakeCooldownUntil = (Get-Date).AddSeconds(1.0)
+      if (-not $script:shouldQuit) { [void](Start-WakeListener) }
+      continue
+    }
+
+    # --- Cloud wake fallback (slow) ---
+    if ((Get-Date) -lt $script:wakeCooldownUntil) {
+      Start-Sleep -Milliseconds 80
+      continue
+    }
+
+    $chunkSec = 1.0
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $okChunk = $false
+    try {
+      $okChunk = Record-MicSnippet -DeviceName $audioName -OutPath $wakeProbePath -Seconds $chunkSec
+    } catch {
+      Write-PttLog ("wake chunk error: " + $_.Exception.Message)
+      Start-Sleep -Milliseconds 100
+      continue
+    }
+    $ErrorActionPreference = $prevEap
+    if (-not $okChunk) {
+      Start-Sleep -Milliseconds 30
+      continue
+    }
+
+    $peak = Get-WavPeakAmp $wakeProbePath
+    if ($peak -lt 1200) {
+      Remove-Item -LiteralPath $wakeProbePath -Force -ErrorAction SilentlyContinue
+      continue
+    }
+
+    Write-PttLog ("wake check peak=$peak")
+    $heard = Invoke-WhisperStt -WavPath $wakeProbePath
+    Remove-Item -LiteralPath $wakeProbePath -Force -ErrorAction SilentlyContinue
+    if (-not $heard) { continue }
+    if (-not (Test-WakeHit $heard $wakeRegex)) { continue }
+
+    Write-PttLog "wake hit: $heard"
+    # BeepWhenReady inside record-ptt (mic must be open before the user talks).
+    Set-TrayTip "Tiny Engineer" "Listening… pause when done" 2500
+    try {
+      $result = Invoke-RecordedTurn -Mode UntilSilence
+      Write-PttLog "wake turn finished: $result"
+      if ($result -eq "quit") { break }
+    } catch {
+      Write-PttLog ("ERROR after wake: " + $_.Exception.Message)
+      try { Invoke-Speak "Something went wrong." } catch {}
+    }
+  }
+} finally {
+  Stop-WakeListener
+  if ($script:notify) {
+    $script:notify.Visible = $false
+    $script:notify.Dispose()
+  }
+}
