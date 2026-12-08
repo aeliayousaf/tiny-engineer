@@ -198,7 +198,10 @@ void updateAnimation() {
     applyAnimation(g_pendingAnimation, now);
   }
 
-  if (animationIsContinuous(g_animation)) {
+  // Thinking is ambient sleep-idle: do not kick it to attention, or the
+  // shorter continuous_timeout would always beat sleep_timeout.
+  if (animationIsContinuous(g_animation) &&
+      g_animation != AnimationId::Thinking) {
     const uint32_t timeoutMs =
       settingsContinuousTimeoutMin() * 60UL * 1000UL;
     if ((now - g_continuousStartedMs) >= timeoutMs) {

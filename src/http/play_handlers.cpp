@@ -191,6 +191,9 @@ public:
         audioMotionBegin(now);
       }
       setAnimationImmediately(animation_);
+      // One bump per clip — not every PCM chunk — so ambient SFX cannot keep
+      // resetting the idle sleep clock for the whole stream.
+      noteActivity(now);
     }
 
     if (animation_ == AnimationId::Talking) {
@@ -198,7 +201,6 @@ public:
     }
 
     writeMonoToSpeaker(samples, count);
-    noteActivity(now);
     pushButtonPoll();
     sinceTick_ += count;
     if (sinceTick_ < kSamplesPerTick) {

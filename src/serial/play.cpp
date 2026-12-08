@@ -147,12 +147,13 @@ public:
         audioMotionBegin(now);
       }
       setAnimationImmediately(animation_);
+      // One bump per clip — see HTTP play handler.
+      noteActivity(now);
     }
     if (animation_ == AnimationId::Talking) {
       audioMotionFeed(samples, count, now);
     }
     writeMonoToSpeaker(samples, count);
-    noteActivity(now);
     // Same cushion as HTTP play: an eye redraw between every parser batch underruns I2S.
     sinceTick_ += count;
     if (sinceTick_ < kSamplesPerTick) {
