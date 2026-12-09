@@ -386,11 +386,34 @@ export function openAppByName(name) {
 }
 
 /**
+ * Several asks in one utterance ("open Spotify and play X", "remind me and
+ * what's the weather"). Deterministic single-command match must not steal these.
+ */
+export function isCompoundVoiceRequest(text) {
+  const t = String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{Nd}\s']/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!t) return false;
+  if (!/\b(and|then|also|plus)\b/.test(t) && !/,/.test(String(text || ""))) {
+    return false;
+  }
+  const verbs = (
+    t.match(
+      /\b(open|launch|start|run|play|put on|queue|remind|set|cancel|tell|check|get|list|schedule|book|ring|wave|blink|dance)\b/g
+    ) || []
+  ).length;
+  return verbs >= 2;
+}
+
+/**
  * Match "open/launch/start &lt;app&gt;" (any installed program by name).
  * Skips eye phrases ("open your eyes").
  * @returns {{ app: string, spoken: string } | null}
  */
 export function matchOpenAppRequest(text) {
+  if (isCompoundVoiceRequest(text)) return null;
   const t = String(text || "")
     .toLowerCase()
     .replace(/[^\p{L}\p{Nd}\s']/gu, " ")
@@ -408,11 +431,12 @@ export function matchOpenAppRequest(text) {
     .replace(/\s+/g, " ")
     .trim();
   if (!app || app.length < 2) return null;
-  // Avoid stealing pure robot motion lines.
+  // Avoid stealing pure robot motion lines or "open Spotify and play …".
   if (
     /^(left|right|both)\b/.test(app) ||
     /^(your|my)\b/.test(app) ||
-    app === "eyes"
+    app === "eyes" ||
+    /\b(and|play|remind|weather|news|calendar)\b/.test(app)
   ) {
     return null;
   }
@@ -425,6 +449,9 @@ export function matchOpenAppRequest(text) {
  * @returns {{ id: string, spoken: string, app?: string } | null}
  */
 export function matchVoiceCommand(text) {
+  // Multi-ask lines go to the LLM so every tool can run.
+  if (isCompoundVoiceRequest(text)) return null;
+
   const openReq = matchOpenAppRequest(text);
   if (openReq) {
     return { id: "open_app", spoken: openReq.spoken, app: openReq.app };

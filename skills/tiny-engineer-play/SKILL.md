@@ -2,7 +2,7 @@
 name: tiny-engineer-play
 description: >-
   Make the Tiny Engineer desk robot speak out loud through its built-in speaker
-  while gesturing (talking pose), via OpenAI TTS and POST /play. Also listen
+  while gesturing (talking pose), via ElevenLabs or OpenAI TTS and POST /play. Also listen
   to the Extension-port push-to-talk mic (STT → spoken ack), or PC mic + webcam
   eyes via see-ui (browser UI), global-ptt (system-wide F8 PTT), see-chat, or
   brain-chat -See (ChatGPT vision). Use when the user asks the robot to speak,
@@ -118,6 +118,9 @@ OPENAI_TTS_INSTRUCTIONS=Speak like a playful cartoon character...
 With both keys set, `TTS_PROVIDER=auto` (default) tries ElevenLabs first, then
 OpenAI fable. Force one path with `TTS_PROVIDER=elevenlabs` or `openai`.
 
+Overlapping speaks share a PC-side lock (`%APPDATA%\tiny-engineer\speak.lock`)
+and retry robot `503 busy`, so a second clip waits instead of chopping the first.
+
 OpenAI default voice is **fable** with cartoon-style instructions. Other voices:
 `alloy`, `ash`, `ballad`, `coral`, `echo`, `onyx`, `nova`, `sage`, `shimmer`,
 `verse`, `marin`, `cedar`. If `gpt-4o-mini-tts` fails, set `OPENAI_TTS_MODEL=tts-1`
@@ -138,7 +141,10 @@ Allowed animations: `talking`, `typing`, `reading`, `thinking`, `waiting`, `none
 ## ChatGPT brain
 
 PC-side OpenAI chat that poses `thinking`, then speaks the reply through the
-robot. History lives in `%APPDATA%\tiny-engineer\brain-history.json`.
+robot. History lives in `%APPDATA%\tiny-engineer\brain-history.json` (keeps
+~8 turns, expires after 45 minutes). Say Hey Jarvis again for follow-ups like
+“play it” or “what about tomorrow” — it uses that history; it does not stay
+listening after each reply.
 
 1. Save your OpenAI key (hidden prompt, writes `%APPDATA%\tiny-engineer\env`):
 
@@ -158,6 +164,10 @@ TINY_ENGINEER_WEATHER_CITY=Toronto
 # TINY_ENGINEER_LON=-79.38
 # Optional: secret ICS/iCal URL (Google Calendar → Settings → Integrate calendar)
 # TINY_ENGINEER_CALENDAR_ICS=https://calendar.google.com/calendar/ical/.../basic.ics
+# Optional: Spotify Developer app (search + auto-open top track)
+# SPOTIFY_CLIENT_ID=...
+# SPOTIFY_CLIENT_SECRET=...
+# SPOTIFY_MARKET=US
 ```
 
 The brain always sees the PC clock (time/date/day). Desk tools:
@@ -167,6 +177,8 @@ The brain always sees the PC clock (time/date/day). Desk tools:
   global-ptt speaks due ones about every 20s while idle
 - **News** — `get_news` (Google News RSS)
 - **Calendar** — local events in `calendar.json` plus optional ICS URL
+- **Spotify** — “play X on Spotify”; with Client ID/Secret opens the top track,
+  otherwise opens a Spotify search
 
 Robot moves and app opens stay as tools too.
 
@@ -216,7 +228,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\sk
 Webcam eyes + ChatGPT brain are **on by default** (same path as see-ui).
 Options: `-Hotkey CtrlShiftSpace`, `-NoEyes`, `-NoWakeWord`,
 `-WakeWord "Jarviis"`, `-AudioDevice "…"`, `-VideoDevice "…"`.
-Tray icon → **Quit**, or press **Esc**.
+Console stays **hidden**; tray icon (notification area) → **Show window** /
+**Hide window** / **Quit** (double-click toggles). **Esc** quits only while the
+console is visible.
+
+### Live debug dashboard
+
+Visual pipeline of each Jarvis / Cursor / speak turn with live stage blocks,
+arrows, timings, and spend. Autostart (via `install-global-ptt-autostart.ps1`)
+opens a **borderless** window at logon — no browser title bar or chrome.
+Drag the top bar, resize from edges/corners, right-click (or □) to maximize
+on any monitor; use the **α** slider (or right-click → Opacity) for glass
+transparency (saved); **Esc** or **×** closes; hub stays running.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\start-debug-dashboard.ps1"
+```
+
+Hub: `http://127.0.0.1:8766`. Pass `-Browser` for a normal browser tab, or
+`-NoBrowser` for hub-only. Events are fire-and-forget — Jarvis still works if
+the window is closed.
 
 Windows webcams are exclusive: if the see-ui browser tab has **Show webcam**
 on (or an old tab still open), F8 cannot capture. Close that tab, or leave

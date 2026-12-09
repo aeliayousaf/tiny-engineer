@@ -689,24 +689,68 @@ function Get-RingSpeakLine([object]$event) {
   return (Add-BossSometimes ($pool[(Get-Random -Minimum 0 -Maximum $pool.Count)]))
 }
 
-function Start-SpeakLine([string]$Text, [string]$SpeakAnim, [int]$DelaySec = 0) {
+function New-CursorDebugTurnId {
+  $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString("x")
+  $rand = Get-Random -Maximum 0xffff
+  return "cursor-$stamp-$rand"
+}
+
+function Emit-TeDebug {
+  param(
+    [Parameter(Mandatory = $true)][string]$TurnId,
+    [Parameter(Mandatory = $true)][string]$Stage,
+    [string]$Status = "start",
+    [hashtable]$Detail = @{}
+  )
+  try {
+    if (-not $Detail.ContainsKey("source")) { $Detail["source"] = "cursor" }
+    $payload = @{
+      turnId = $TurnId
+      stage  = $Stage
+      status = $Status
+      source = "cursor"
+      t      = [int64]([DateTimeOffset]::Now.ToUnixTimeMilliseconds())
+      detail = $Detail
+    } | ConvertTo-Json -Compress -Depth 6
+    $tmp = Join-Path $env:TEMP ("te-debug-" + [guid]::NewGuid().ToString("N") + ".json")
+    Set-Content -LiteralPath $tmp -Value $payload -Encoding utf8
+    Start-Process -WindowStyle Hidden -FilePath "curl.exe" -ArgumentList @(
+      "--silent", "--max-time", "1",
+      "-X", "POST",
+      "http://127.0.0.1:8766/event",
+      "-H", "Content-Type: application/json",
+      "--data-binary", "@$tmp"
+    ) | Out-Null
+    Start-Process -WindowStyle Hidden -FilePath "powershell.exe" -ArgumentList @(
+      "-NoProfile", "-Command",
+      "Start-Sleep -Milliseconds 800; Remove-Item -LiteralPath '$($tmp.Replace("'","''"))' -Force -ErrorAction SilentlyContinue"
+    ) | Out-Null
+  }
+  catch {}
+}
+
+function Start-SpeakLine([string]$Text, [string]$SpeakAnim, [int]$DelaySec = 0, [string]$TurnId = "") {
   $speakScript = Join-Path $env:USERPROFILE ".cursor\skills\tiny-engineer-play\scripts\speak.ps1"
   if (-not (Test-Path -LiteralPath $speakScript)) { return }
   $speakScriptSafe = $speakScript.Replace("'", "''")
   $lineSafe = $Text.Replace("'", "''")
   $speakAnimSafe = $SpeakAnim.Replace("'", "''")
   $delay = [Math]::Max(0, $DelaySec)
+  $tid = if ($TurnId) { $TurnId } else { New-CursorDebugTurnId }
+  $tidSafe = $tid.Replace("'", "''")
+  $prefix = "`$env:TINY_ENGINEER_DEBUG_TURN='$tidSafe'; `$env:TINY_ENGINEER_DEBUG_SOURCE='cursor'; "
   $cmd = if ($delay -gt 0) {
-    "Start-Sleep -Seconds $delay; & '$speakScriptSafe' '$lineSafe' '$speakAnimSafe'"
+    "${prefix}Start-Sleep -Seconds $delay; & '$speakScriptSafe' '$lineSafe' '$speakAnimSafe'"
   }
   else {
-    "& '$speakScriptSafe' '$lineSafe' '$speakAnimSafe'"
+    "${prefix}& '$speakScriptSafe' '$lineSafe' '$speakAnimSafe'"
   }
   Start-Process -WindowStyle Hidden -FilePath "powershell.exe" -ArgumentList @(
     "-NoProfile",
     "-ExecutionPolicy", "Bypass",
     "-Command", $cmd
   ) | Out-Null
+  return $tid
 }
 
 function Get-AnimFromEvent([object]$event) {
@@ -978,10 +1022,21 @@ catch {
 }
 
 $hookName = if ($event) { [string]$event.hook_event_name } else { "" }
+$script:TeDebugTurnId = New-CursorDebugTurnId
+$toolName = if ($event) { [string]$event.tool_name } else { "" }
+Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "start" -Detail @{
+  hook   = $hookName
+  tool   = $toolName
+  source = "cursor"
+}
 
 # Final assistant text arrives here (not on stop). Save it for the ring line.
 if ($hookName -eq "afterAgentResponse") {
   Save-LastAgentResponse $event
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "end" -Detail @{
+    hook = $hookName
+    note = "response saved"
+  }
   exit 0
 }
 
@@ -1000,11 +1055,22 @@ if ($isShellOutcome) {
   if ($null -ne $reaction) {
     Cancel-IdleFart
     if ($reaction.anim) {
+      Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "anim" -Status "start" -Detail @{
+        pose = [string]$reaction.anim
+        hook = $hookName
+      }
       [void](Send-RobotAnim ([string]$reaction.anim))
       Write-AnimState ([string]$reaction.anim)
+      Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "anim" -Status "end" -Detail @{
+        pose = [string]$reaction.anim
+      }
     }
     Mark-ChatterCooldown $(if ($reaction.anim) { [string]$reaction.anim } else { "talking" })
-    Start-SpeakLine ([string]$reaction.line) "talking" -DelaySec ([int]$reaction.delay)
+    Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "end" -Detail @{
+      hook = $hookName
+      line = [string]$reaction.line
+    }
+    [void](Start-SpeakLine ([string]$reaction.line) "talking" -DelaySec ([int]$reaction.delay) -TurnId $script:TeDebugTurnId)
     exit 0
   }
   # postToolUse has no pose map here; afterShellExecution still drives typing below.
@@ -1016,7 +1082,13 @@ $anim = Protect-WorkPose $anim
 
 # 2) Drive the pose directly (fast HTTP). Fail open.
 if ($anim) {
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "anim" -Status "start" -Detail @{
+    pose = $anim
+    hook = $hookName
+    tool = $toolName
+  }
   [void](Send-RobotAnim $anim)
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "anim" -Status "end" -Detail @{ pose = $anim }
   # Busy work cancels a pending fart; idle schedule is armed on ring/session only
   # so afterAgentThought does not keep resetting the timer.
   if ($anim -eq "typing" -or $anim -eq "reading") {
@@ -1034,7 +1106,11 @@ if ($anim -eq "ring") {
   # Mark chatter cooldown so nothing else talks over the bell wait.
   Mark-ChatterCooldown "ring"
   Cancel-IdleFart
-  Start-SpeakLine $line "talking" -DelaySec $ringBellSec
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "end" -Detail @{
+    hook = $hookName
+    line = $line
+  }
+  [void](Start-SpeakLine $line "talking" -DelaySec $ringBellSec -TurnId $script:TeDebugTurnId)
   Start-AmbientFidget -DelaySec $ambientDelay
   Start-IdleFartSchedule
   exit 0
@@ -1045,11 +1121,18 @@ if ($hookName -eq "sessionStart" -or $hookName -eq "workspaceOpen") {
   $project = Get-ProjectDisplayName $event
   if (Should-AnnounceProject $project) {
     if ($project) {
-      Start-SpeakLine (Add-BossSometimes "Let's work on $project.") "talking"
+      [void](Start-SpeakLine (Add-BossSometimes "Let's work on $project.") "talking" -TurnId $script:TeDebugTurnId)
     }
     else {
-      Start-SpeakLine (Add-BossSometimes "Ready when you are.") "talking"
+      [void](Start-SpeakLine (Add-BossSometimes "Ready when you are.") "talking" -TurnId $script:TeDebugTurnId)
     }
+  }
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "end" -Detail @{
+    hook = $hookName
+    project = $project
+  }
+  if (-not $anim) {
+    Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "done" -Status "end" -Detail @{ source = "cursor" }
   }
   Start-IdleFartSchedule
   exit 0
@@ -1057,18 +1140,35 @@ if ($hookName -eq "sessionStart" -or $hookName -eq "workspaceOpen") {
 
 # 4) Maybe speak a short line in the background (do not block the agent).
 $chatterAnim = $anim
-if (-not $chatterAnim) { exit 0 }
-if (-not (Should-Chatter $chatterAnim)) { exit 0 }
+if (-not $chatterAnim) {
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "done" -Status "end" -Detail @{ source = "cursor" }
+  exit 0
+}
+if (-not (Should-Chatter $chatterAnim)) {
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "done" -Status "end" -Detail @{
+    source = "cursor"
+    pose = $chatterAnim
+  }
+  exit 0
+}
 
 if ($chatterAnim -eq "reading") {
   $line = Add-BossSometimes (Pick-ReadingLine)
 }
 else {
   $pool = $lines[$chatterAnim]
-  if ($null -eq $pool -or $pool.Count -eq 0) { exit 0 }
+  if ($null -eq $pool -or $pool.Count -eq 0) {
+    Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "done" -Status "end" -Detail @{ source = "cursor" }
+    exit 0
+  }
   $line = Add-BossSometimes ($pool[(Get-Random -Minimum 0 -Maximum $pool.Count)])
 }
 # Always /play/talking — never typing — so TTS does not stack on click samples.
-Start-SpeakLine $line "talking"
+Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "end" -Detail @{
+  hook = $hookName
+  line = $line
+  pose = $chatterAnim
+}
+[void](Start-SpeakLine $line "talking" -TurnId $script:TeDebugTurnId)
 
 exit 0

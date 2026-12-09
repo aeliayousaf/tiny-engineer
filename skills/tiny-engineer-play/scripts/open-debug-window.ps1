@@ -1,0 +1,809 @@
+﻿# Open the live debug dashboard in a borderless WebView2 window (no browser chrome).
+# Drag from the top bar, resize from edges/corners, right-click → maximize on any monitor.
+# Alpha: title-bar slider / right-click Opacity menu (persisted).
+param(
+  [string]$Url = "http://127.0.0.1:8766",
+  [int]$Width = 1280,
+  [int]$Height = 860,
+  [int]$Left = 72,
+  [int]$Top = 48,
+  # 0.40–1.00; omitted → load saved value or 0.94
+  [double]$Opacity = -1
+)
+
+$ErrorActionPreference = "Stop"
+$mutexName = "Local\TinyEngineerDebugWindow"
+$grip = 6
+$barH = 34
+$settingsPath = Join-Path $env:APPDATA "tiny-engineer\debug-window.json"
+$script:minOpacity = 0.40
+$script:maxOpacity = 1.00
+$script:defaultOpacity = 0.94
+
+# WinForms + WebView2 require STA.
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne "STA") {
+  $arg = @(
+    "-STA",
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-WindowStyle", "Hidden",
+    "-File", $PSCommandPath,
+    "-Url", $Url,
+    "-Width", $Width,
+    "-Height", $Height,
+    "-Left", $Left,
+    "-Top", $Top
+  )
+  if ($Opacity -ge 0) { $arg += @("-Opacity", "$Opacity") }
+  Start-Process -FilePath "powershell.exe" -ArgumentList $arg -WindowStyle Hidden | Out-Null
+  exit 0
+}
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TeDbgConsole {
+  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  public static void Hide() {
+    var h = GetConsoleWindow();
+    if (h != IntPtr.Zero) ShowWindow(h, 0); // SW_HIDE
+  }
+}
+"@
+[TeDbgConsole]::Hide()
+
+$created = $false
+$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created)
+if (-not $created) {
+  Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TeDbgWinFind {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+}
+"@
+  $script:found = [IntPtr]::Zero
+  $cb = [TeDbgWinFind+EnumProc]{
+    param([IntPtr]$h, [IntPtr]$lp)
+    if (-not [TeDbgWinFind]::IsWindowVisible($h)) { return $true }
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][TeDbgWinFind]::GetWindowText($h, $sb, $sb.Capacity)
+    if ($sb.ToString() -eq "Tiny Engineer Debug") {
+      $script:found = $h
+      return $false
+    }
+    return $true
+  }
+  [void][TeDbgWinFind]::EnumWindows($cb, [IntPtr]::Zero)
+  if ($script:found -ne [IntPtr]::Zero) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $wa = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
+    $w = [Math]::Min(1280, $wa.Width - 80)
+    $h = [Math]::Min(860, $wa.Height - 80)
+    $x = $wa.X + [Math]::Max(0, [int](($wa.Width - $w) / 2))
+    $y = $wa.Y + [Math]::Max(0, [int](($wa.Height - $h) / 2))
+    Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class TeDbgWinRaise {
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+}
+"@
+    [void][TeDbgWinRaise]::ShowWindow($script:found, 9)
+    [void][TeDbgWinRaise]::SetWindowPos($script:found, [IntPtr]::new(-1), $x, $y, $w, $h, 0x0040)
+    Start-Sleep -Milliseconds 150
+    [void][TeDbgWinRaise]::SetWindowPos($script:found, [IntPtr]::new(-2), 0, 0, 0, 0, 0x0003 -bor 0x0040)
+    [void][TeDbgWinRaise]::SetForegroundWindow($script:found)
+  }
+  exit 0
+}
+
+function Ensure-WebView2Assemblies {
+  $root = Join-Path $env:APPDATA "tiny-engineer\lib\webview2"
+  $ver = "1.0.2903.40"
+  $pkg = Join-Path $root $ver
+  $winForms = Join-Path $pkg "lib\net462\Microsoft.Web.WebView2.WinForms.dll"
+  $core = Join-Path $pkg "lib\net462\Microsoft.Web.WebView2.Core.dll"
+  $loaderSrc = Join-Path $pkg "runtimes\win-x64\native\WebView2Loader.dll"
+  if (-not [Environment]::Is64BitProcess) {
+    $loaderSrc = Join-Path $pkg "runtimes\win-x86\native\WebView2Loader.dll"
+  }
+
+  if (-not (Test-Path -LiteralPath $winForms)) {
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    $nupkg = Join-Path $root "wv2.nupkg"
+    $uri = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$ver/microsoft.web.webview2.$ver.nupkg"
+    Invoke-WebRequest -Uri $uri -OutFile $nupkg -UseBasicParsing
+    if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
+    Expand-Archive -LiteralPath $nupkg -DestinationPath $pkg -Force
+  }
+
+  $bindir = Join-Path $root "bin"
+  New-Item -ItemType Directory -Path $bindir -Force | Out-Null
+  Copy-Item -LiteralPath $core -Destination (Join-Path $bindir "Microsoft.Web.WebView2.Core.dll") -Force
+  Copy-Item -LiteralPath $winForms -Destination (Join-Path $bindir "Microsoft.Web.WebView2.WinForms.dll") -Force
+  Copy-Item -LiteralPath $loaderSrc -Destination (Join-Path $bindir "WebView2Loader.dll") -Force
+
+  Add-Type -Path (Join-Path $bindir "Microsoft.Web.WebView2.Core.dll")
+  Add-Type -Path (Join-Path $bindir "Microsoft.Web.WebView2.WinForms.dll")
+  return $bindir
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TeDbgWin {
+  public const int WM_NCLBUTTONDOWN = 0xA1;
+  public const int HTCAPTION = 0x2;
+  public const int HTLEFT = 10;
+  public const int HTRIGHT = 11;
+  public const int HTTOP = 12;
+  public const int HTTOPLEFT = 13;
+  public const int HTTOPRIGHT = 14;
+  public const int HTBOTTOM = 15;
+  public const int HTBOTTOMLEFT = 16;
+  public const int HTBOTTOMRIGHT = 17;
+  public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+  public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+  [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, int wParam, int lParam);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MARGINS { public int cxLeftWidth, cxRightWidth, cyTopHeight, cyBottomHeight; }
+  [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
+  [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct AccentPolicy {
+    public int AccentState;
+    public int AccentFlags;
+    public int GradientColor;
+    public int AnimationId;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct WindowCompositionAttributeData {
+    public int Attribute;
+    public IntPtr Data;
+    public int SizeOfData;
+  }
+  [DllImport("user32.dll")]
+  static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+  // Win11 acrylic backdrop + dark; falls back to Win10 acrylic blur.
+  public static void EnableFrostedGlass(IntPtr hwnd) {
+    try {
+      int dark = 1;
+      DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+      int acrylic = 3; // DWMSBT_TRANSIENTWINDOW
+      int hr = DwmSetWindowAttribute(hwnd, 38, ref acrylic, sizeof(int)); // DWMWA_SYSTEMBACKDROP_TYPE
+      var margins = new MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
+      DwmExtendFrameIntoClientArea(hwnd, ref margins);
+      if (hr == 0) return;
+    } catch { }
+
+    try {
+      // ACCENT_ENABLE_ACRYLICBLURBEHIND = 4; color is ABGR (alpha << 24 | B | G << 8 | R << 16)
+      var accent = new AccentPolicy {
+        AccentState = 4,
+        AccentFlags = 2,
+        GradientColor = unchecked((int)0xCC121820),
+        AnimationId = 0
+      };
+      int size = Marshal.SizeOf(accent);
+      IntPtr ptr = Marshal.AllocHGlobal(size);
+      try {
+        Marshal.StructureToPtr(accent, ptr, false);
+        var data = new WindowCompositionAttributeData {
+          Attribute = 19, // WCA_ACCENT_POLICY
+          Data = ptr,
+          SizeOfData = size
+        };
+        SetWindowCompositionAttribute(hwnd, ref data);
+      } finally {
+        Marshal.FreeHGlobal(ptr);
+      }
+    } catch { }
+  }
+}
+"@
+
+try {
+  $null = Ensure-WebView2Assemblies
+} catch {
+  $edge = Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"
+  if (-not (Test-Path -LiteralPath $edge)) {
+    $edge = Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe"
+  }
+  if (Test-Path -LiteralPath $edge) {
+    $profile = Join-Path $env:APPDATA "tiny-engineer\debug-edge-profile"
+    Start-Process -FilePath $edge -ArgumentList @(
+      "--user-data-dir=$profile",
+      "--app=$Url",
+      "--window-size=$Width,$Height",
+      "--window-position=$Left,$Top",
+      "--no-first-run",
+      "--disable-features=TranslateUI"
+    ) | Out-Null
+  } else {
+    Start-Process $Url | Out-Null
+  }
+  exit 0
+}
+
+$userData = Join-Path $env:APPDATA "tiny-engineer\debug-webview-profile"
+New-Item -ItemType Directory -Path $userData -Force | Out-Null
+
+$script:restoreBounds = $null
+$script:isCustomMax = $false
+$script:opacitySaveTimer = $null
+
+function Get-DebugWindowSettings {
+  $s = @{ opacity = $script:defaultOpacity }
+  try {
+    if (Test-Path -LiteralPath $settingsPath) {
+      $j = Get-Content -LiteralPath $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Json
+      if ($null -ne $j.opacity) { $s.opacity = [double]$j.opacity }
+    }
+  } catch {}
+  return $s
+}
+
+function Save-DebugWindowSettings([double]$OpacityValue) {
+  try {
+    $dir = Split-Path -Parent $settingsPath
+    if (-not (Test-Path -LiteralPath $dir)) {
+      New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $payload = @{ opacity = [Math]::Round($OpacityValue, 2) } | ConvertTo-Json -Compress
+    Set-Content -LiteralPath $settingsPath -Value $payload -Encoding utf8
+  } catch {}
+}
+
+function Clamp-Opacity([double]$v) {
+  if ($v -lt $script:minOpacity) { return $script:minOpacity }
+  if ($v -gt $script:maxOpacity) { return $script:maxOpacity }
+  return $v
+}
+
+function Set-WindowOpacity {
+  param(
+    [double]$Value,
+    [switch]$FromTrack,
+    [switch]$Persist
+  )
+  $v = Clamp-Opacity $Value
+  $form.Opacity = $v
+  $pct = [int][Math]::Round($v * 100)
+  if ($script:opacityLabel) { $script:opacityLabel.Text = "$pct%" }
+  if ($script:opacityTrack -and -not $FromTrack) {
+    $script:opacityTrack.Value = $pct
+  }
+  if ($Persist) {
+    if ($script:opacitySaveTimer) {
+      $script:opacitySaveTimer.Stop()
+      $script:opacitySaveTimer.Start()
+    } else {
+      Save-DebugWindowSettings $v
+    }
+  }
+}
+
+$saved = Get-DebugWindowSettings
+if ($Opacity -ge 0) {
+  $script:windowOpacity = Clamp-Opacity $Opacity
+} else {
+  $script:windowOpacity = Clamp-Opacity ([double]$saved.opacity)
+}
+
+# Place on the monitor under the cursor (fallback: primary), centered.
+$cursorScreen = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
+$wa = $cursorScreen.WorkingArea
+$initW = [Math]::Min($Width, [Math]::Max(720, $wa.Width - 80))
+$initH = [Math]::Min($Height, [Math]::Max(480, $wa.Height - 80))
+$initX = $wa.X + [Math]::Max(0, [int](($wa.Width - $initW) / 2))
+$initY = $wa.Y + [Math]::Max(0, [int](($wa.Height - $initH) / 2))
+# Allow explicit -Left/-Top only when both differ from defaults (manual placement).
+if ($PSBoundParameters.ContainsKey("Left") -or $PSBoundParameters.ContainsKey("Top")) {
+  $initX = $Left
+  $initY = $Top
+}
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "Tiny Engineer Debug"
+$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$form.Bounds = New-Object System.Drawing.Rectangle $initX, $initY, $initW, $initH
+# Near-black so DWM acrylic/mica can show through frame + transparent WebView.
+$form.BackColor = [System.Drawing.Color]::Black
+$form.ShowInTaskbar = $true
+$form.KeyPreview = $true
+$form.MinimumSize = New-Object System.Drawing.Size 720, 480
+$form.Padding = New-Object System.Windows.Forms.Padding 0
+$form.TopMost = $true
+$form.Opacity = $script:windowOpacity
+
+$form.Add_HandleCreated({
+  [TeDbgWin]::EnableFrostedGlass($form.Handle)
+})
+
+$form.Add_Shown({
+  [TeDbgWin]::EnableFrostedGlass($form.Handle)
+  Set-WindowOpacity -Value $script:windowOpacity
+  $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+  $form.Show()
+  $form.Activate()
+  $form.BringToFront()
+  [void][TeDbgWin]::ShowWindow($form.Handle, 9) # SW_RESTORE
+  [void][TeDbgWin]::BringWindowToTop($form.Handle)
+  [void][TeDbgWin]::SetForegroundWindow($form.Handle)
+  # Stay topmost briefly so a hidden-console launch is not buried, then release.
+  $script:teTopTimer = New-Object System.Windows.Forms.Timer
+  $script:teTopTimer.Interval = 800
+  $script:teTopTimer.Add_Tick({
+    $form.TopMost = $false
+    if ($script:teTopTimer) {
+      $script:teTopTimer.Stop()
+      $script:teTopTimer.Dispose()
+      $script:teTopTimer = $null
+    }
+  })
+  $script:teTopTimer.Start()
+
+  # Debounced persist while dragging the alpha slider.
+  $script:opacitySaveTimer = New-Object System.Windows.Forms.Timer
+  $script:opacitySaveTimer.Interval = 400
+  $script:opacitySaveTimer.Add_Tick({
+    $script:opacitySaveTimer.Stop()
+    Save-DebugWindowSettings ([double]$form.Opacity)
+  })
+})
+
+function Start-HitDrag([int]$ht) {
+  [void][TeDbgWin]::ReleaseCapture()
+  [void][TeDbgWin]::SendMessage($form.Handle, [TeDbgWin]::WM_NCLBUTTONDOWN, $ht, 0)
+}
+
+function Maximize-OnScreen([System.Windows.Forms.Screen]$screen) {
+  if (-not $script:isCustomMax) {
+    $script:restoreBounds = $form.Bounds
+  }
+  $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+  $wa = $screen.WorkingArea
+  $form.Bounds = $wa
+  $script:isCustomMax = $true
+}
+
+function Restore-WindowSize {
+  if ($script:restoreBounds) {
+    $form.Bounds = $script:restoreBounds
+  } else {
+    $form.Bounds = New-Object System.Drawing.Rectangle $Left, $Top, $Width, $Height
+  }
+  $script:isCustomMax = $false
+}
+
+function Show-WindowMenu {
+  param($mouseArgs)
+  $menu = New-Object System.Windows.Forms.ContextMenuStrip
+  $menu.ShowImageMargin = $false
+
+  if ($script:isCustomMax) {
+    $restore = New-Object System.Windows.Forms.ToolStripMenuItem "Restore"
+    $restore.Add_Click({ Restore-WindowSize })
+    [void]$menu.Items.Add($restore)
+    [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+  }
+
+  $screens = [System.Windows.Forms.Screen]::AllScreens
+  for ($i = 0; $i -lt $screens.Length; $i++) {
+    $s = $screens[$i]
+    $n = $i + 1
+    $label = "Maximize on Monitor $n ($($s.Bounds.Width)×$($s.Bounds.Height))"
+    if ($s.Primary) { $label += " · Primary" }
+    $item = New-Object System.Windows.Forms.ToolStripMenuItem $label
+    $item.Tag = $s
+    $handler = {
+      param($sender, $e)
+      Maximize-OnScreen ([System.Windows.Forms.Screen]$sender.Tag)
+    }.GetNewClosure()
+    $item.Add_Click($handler)
+    [void]$menu.Items.Add($item)
+  }
+
+  [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+  $opacityMenu = New-Object System.Windows.Forms.ToolStripMenuItem ("Opacity · {0}%" -f [int][Math]::Round($form.Opacity * 100))
+  foreach ($pct in @(40, 50, 60, 70, 80, 90, 94, 100)) {
+    $item = New-Object System.Windows.Forms.ToolStripMenuItem ("{0}%" -f $pct)
+    if ([int][Math]::Round($form.Opacity * 100) -eq $pct) { $item.Checked = $true }
+    $item.Tag = $pct
+    $item.Add_Click({
+      param($sender, $e)
+      Set-WindowOpacity -Value (([double]$sender.Tag) / 100.0) -Persist
+    }.GetNewClosure())
+    [void]$opacityMenu.DropDownItems.Add($item)
+  }
+  [void]$menu.Items.Add($opacityMenu)
+  $minItem = New-Object System.Windows.Forms.ToolStripMenuItem "Minimize"
+  $minItem.Add_Click({ $form.WindowState = "Minimized" })
+  [void]$menu.Items.Add($minItem)
+  $closeItem = New-Object System.Windows.Forms.ToolStripMenuItem "Close"
+  $closeItem.Add_Click({ $form.Close() })
+  [void]$menu.Items.Add($closeItem)
+
+  $pt = if ($mouseArgs -and $mouseArgs.GetType().GetProperty("Location")) {
+    $form.PointToClient([System.Windows.Forms.Cursor]::Position)
+  } else {
+    $form.PointToClient([System.Windows.Forms.Cursor]::Position)
+  }
+  $menu.Show($form, $pt)
+}
+
+$gripBottom = New-Object System.Windows.Forms.Panel
+$gripBottom.Height = $grip
+$gripBottom.Dock = [System.Windows.Forms.DockStyle]::Bottom
+$gripBottom.BackColor = [System.Drawing.Color]::FromArgb(32, 18, 24, 32)
+$gripBottom.Cursor = [System.Windows.Forms.Cursors]::SizeNS
+$gripBottom.Add_MouseDown({
+  param($s, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and -not $script:isCustomMax) {
+    $cx = $e.X; $w = $s.Width
+    if ($cx -lt ($grip * 2)) { Start-HitDrag 16 }
+    elseif ($cx -gt ($w - ($grip * 2))) { Start-HitDrag 17 }
+    else { Start-HitDrag 15 }
+  } elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { Show-WindowMenu $e }
+})
+
+$gripTopEdge = New-Object System.Windows.Forms.Panel
+$gripTopEdge.Height = $grip
+$gripTopEdge.Dock = [System.Windows.Forms.DockStyle]::Top
+$gripTopEdge.BackColor = [System.Drawing.Color]::FromArgb(32, 18, 24, 32)
+$gripTopEdge.Cursor = [System.Windows.Forms.Cursors]::SizeNS
+$gripTopEdge.Add_MouseDown({
+  param($s, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and -not $script:isCustomMax) {
+    $cx = $e.X; $w = $s.Width
+    if ($cx -lt ($grip * 2)) { Start-HitDrag 13 }
+    elseif ($cx -gt ($w - ($grip * 2))) { Start-HitDrag 14 }
+    else { Start-HitDrag 12 }
+  } elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { Show-WindowMenu $e }
+})
+
+$gripLeft = New-Object System.Windows.Forms.Panel
+$gripLeft.Width = $grip
+$gripLeft.Dock = [System.Windows.Forms.DockStyle]::Left
+$gripLeft.BackColor = [System.Drawing.Color]::FromArgb(32, 18, 24, 32)
+$gripLeft.Cursor = [System.Windows.Forms.Cursors]::SizeWE
+$gripLeft.Add_MouseDown({
+  param($s, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and -not $script:isCustomMax) { Start-HitDrag 10 }
+  elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { Show-WindowMenu $e }
+})
+
+$gripRight = New-Object System.Windows.Forms.Panel
+$gripRight.Width = $grip
+$gripRight.Dock = [System.Windows.Forms.DockStyle]::Right
+$gripRight.BackColor = [System.Drawing.Color]::FromArgb(32, 18, 24, 32)
+$gripRight.Cursor = [System.Windows.Forms.Cursors]::SizeWE
+$gripRight.Add_MouseDown({
+  param($s, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and -not $script:isCustomMax) { Start-HitDrag 11 }
+  elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { Show-WindowMenu $e }
+})
+
+# Title / drag bar
+$topBar = New-Object System.Windows.Forms.Panel
+$topBar.Height = $barH
+$topBar.Dock = [System.Windows.Forms.DockStyle]::Top
+$topBar.BackColor = [System.Drawing.Color]::FromArgb(140, 18, 26, 36)
+$topBar.Cursor = [System.Windows.Forms.Cursors]::SizeAll
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = "Debug"
+$title.ForeColor = [System.Drawing.Color]::FromArgb(230, 237, 243)
+$title.Font = New-Object System.Drawing.Font "Segoe UI Semibold", 9.5
+$title.AutoSize = $false
+$title.Dock = [System.Windows.Forms.DockStyle]::Fill
+$title.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$title.Padding = New-Object System.Windows.Forms.Padding 12, 0, 0, 0
+$title.Cursor = [System.Windows.Forms.Cursors]::SizeAll
+
+$btnClose = New-Object System.Windows.Forms.Button
+$btnClose.Text = "×"
+$btnClose.Width = 40
+$btnClose.Dock = [System.Windows.Forms.DockStyle]::Right
+$btnClose.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnClose.FlatAppearance.BorderSize = 0
+$chromeBtnBg = [System.Drawing.Color]::FromArgb(0, 18, 26, 36)
+$btnClose.BackColor = $chromeBtnBg
+$btnClose.ForeColor = [System.Drawing.Color]::FromArgb(230, 237, 243)
+$btnClose.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnClose.Add_Click({ $form.Close() })
+$btnClose.Add_MouseEnter({ $btnClose.BackColor = [System.Drawing.Color]::FromArgb(240, 113, 120); $btnClose.ForeColor = [System.Drawing.Color]::FromArgb(14, 17, 22) })
+$btnClose.Add_MouseLeave({ $btnClose.BackColor = $chromeBtnBg; $btnClose.ForeColor = [System.Drawing.Color]::FromArgb(230, 237, 243) })
+
+$btnMin = New-Object System.Windows.Forms.Button
+$btnMin.Text = "–"
+$btnMin.Width = 40
+$btnMin.Dock = [System.Windows.Forms.DockStyle]::Right
+$btnMin.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnMin.FlatAppearance.BorderSize = 0
+$btnMin.BackColor = $chromeBtnBg
+$btnMin.ForeColor = [System.Drawing.Color]::FromArgb(230, 237, 243)
+$btnMin.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnMin.Add_Click({ $form.WindowState = "Minimized" })
+$btnMin.Add_MouseEnter({ $btnMin.BackColor = [System.Drawing.Color]::FromArgb(90, 42, 51, 64) })
+$btnMin.Add_MouseLeave({ $btnMin.BackColor = $chromeBtnBg })
+
+$btnMax = New-Object System.Windows.Forms.Button
+$btnMax.Text = "□"
+$btnMax.Width = 40
+$btnMax.Dock = [System.Windows.Forms.DockStyle]::Right
+$btnMax.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnMax.FlatAppearance.BorderSize = 0
+$btnMax.BackColor = $chromeBtnBg
+$btnMax.ForeColor = [System.Drawing.Color]::FromArgb(230, 237, 243)
+$btnMax.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnMax.Add_Click({
+  if ($script:isCustomMax) {
+    Restore-WindowSize
+  } else {
+    Maximize-OnScreen ([System.Windows.Forms.Screen]::FromControl($form))
+  }
+})
+$btnMax.Add_MouseEnter({ $btnMax.BackColor = [System.Drawing.Color]::FromArgb(90, 42, 51, 64) })
+$btnMax.Add_MouseLeave({ $btnMax.BackColor = $chromeBtnBg })
+
+# Alpha transparency slider (40%–100%), saved to %APPDATA%\tiny-engineer\debug-window.json
+$opacityPanel = New-Object System.Windows.Forms.Panel
+$opacityPanel.Width = 168
+$opacityPanel.Dock = [System.Windows.Forms.DockStyle]::Right
+$opacityPanel.BackColor = [System.Drawing.Color]::FromArgb(140, 18, 26, 36)
+$opacityPanel.Cursor = [System.Windows.Forms.Cursors]::Default
+$opacityPanel.Padding = New-Object System.Windows.Forms.Padding 4, 2, 4, 2
+
+$script:opacityLabel = New-Object System.Windows.Forms.Label
+$script:opacityLabel.Text = ("{0}%" -f [int][Math]::Round($script:windowOpacity * 100))
+$script:opacityLabel.Width = 38
+$script:opacityLabel.Dock = [System.Windows.Forms.DockStyle]::Right
+$script:opacityLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$script:opacityLabel.ForeColor = [System.Drawing.Color]::FromArgb(180, 200, 220)
+$script:opacityLabel.Font = New-Object System.Drawing.Font "Segoe UI", 8.5
+$script:opacityLabel.Cursor = [System.Windows.Forms.Cursors]::Default
+
+$alphaCaption = New-Object System.Windows.Forms.Label
+$alphaCaption.Text = "α"
+$alphaCaption.Width = 16
+$alphaCaption.Dock = [System.Windows.Forms.DockStyle]::Left
+$alphaCaption.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$alphaCaption.ForeColor = [System.Drawing.Color]::FromArgb(139, 155, 176)
+$alphaCaption.Font = New-Object System.Drawing.Font "Segoe UI", 9
+
+$script:opacityTrack = New-Object System.Windows.Forms.TrackBar
+$script:opacityTrack.Minimum = [int]($script:minOpacity * 100)
+$script:opacityTrack.Maximum = [int]($script:maxOpacity * 100)
+$script:opacityTrack.Value = [int][Math]::Round($script:windowOpacity * 100)
+$script:opacityTrack.TickStyle = [System.Windows.Forms.TickStyle]::None
+$script:opacityTrack.AutoSize = $false
+$script:opacityTrack.Height = 28
+$script:opacityTrack.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:opacityTrack.BackColor = [System.Drawing.Color]::FromArgb(22, 30, 40)
+$script:opacityTrack.Cursor = [System.Windows.Forms.Cursors]::Hand
+$script:opacityTrack.Add_Scroll({
+  Set-WindowOpacity -Value (([double]$script:opacityTrack.Value) / 100.0) -FromTrack -Persist
+})
+$script:opacityTrack.Add_MouseUp({
+  param($s, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+    Set-WindowOpacity -Value (([double]$script:opacityTrack.Value) / 100.0) -FromTrack -Persist
+  }
+})
+
+$opacityPanel.Controls.Add($script:opacityTrack)
+$opacityPanel.Controls.Add($script:opacityLabel)
+$opacityPanel.Controls.Add($alphaCaption)
+
+$dragHandler = {
+  param($s, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+    if ($script:isCustomMax) {
+      # Pull out of maximized: restore then drag.
+      $cursor = [System.Windows.Forms.Cursor]::Position
+      $rb = $script:restoreBounds
+      if (-not $rb) { $rb = New-Object System.Drawing.Rectangle $Left, $Top, $Width, $Height }
+      $nx = [Math]::Max(0, $cursor.X - [int]($rb.Width / 2))
+      $ny = [Math]::Max(0, $cursor.Y - 16)
+      $script:isCustomMax = $false
+      $form.Bounds = New-Object System.Drawing.Rectangle $nx, $ny, $rb.Width, $rb.Height
+    }
+    Start-HitDrag 2
+  } elseif ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+    Show-WindowMenu $e
+  }
+}
+$topBar.Add_MouseDown($dragHandler)
+$title.Add_MouseDown($dragHandler)
+$topBar.Add_MouseDoubleClick({
+  if ($script:isCustomMax) { Restore-WindowSize }
+  else { Maximize-OnScreen ([System.Windows.Forms.Screen]::FromControl($form)) }
+})
+$title.Add_MouseDoubleClick({
+  if ($script:isCustomMax) { Restore-WindowSize }
+  else { Maximize-OnScreen ([System.Windows.Forms.Screen]::FromControl($form)) }
+})
+
+$topBar.Controls.Add($title)
+$topBar.Controls.Add($btnClose)
+$topBar.Controls.Add($btnMax)
+$topBar.Controls.Add($btnMin)
+$topBar.Controls.Add($opacityPanel)
+
+$webview = New-Object Microsoft.Web.WebView2.WinForms.WebView2
+$webview.Dock = [System.Windows.Forms.DockStyle]::Fill
+$webview.DefaultBackgroundColor = [System.Drawing.Color]::Transparent
+
+# Dock order: Fill first, then sides, then top/bottom last in reverse of desired visual…
+# WinForms Dock: last added gets outer priority. Add Fill first, then L/R, then Bottom, then Top bars.
+$form.Controls.Add($webview)
+$form.Controls.Add($gripLeft)
+$form.Controls.Add($gripRight)
+$form.Controls.Add($gripBottom)
+$form.Controls.Add($topBar)
+$form.Controls.Add($gripTopEdge)
+
+$form.Add_KeyDown({
+  param($sender, $e)
+  if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $form.Close() }
+})
+
+# Right-click menu + frosted glass page chrome (transparent WebView over acrylic).
+$bootJs = @'
+(() => {
+  if (window.__teDbgChrome) return;
+  window.__teDbgChrome = true;
+  const style = document.createElement("style");
+  style.id = "te-frost-style";
+  style.textContent = `
+    html, body {
+      background: transparent !important;
+      background-image: none !important;
+      overflow: hidden !important;
+      width: 100% !important;
+      height: 100% !important;
+    }
+    .app {
+      position: fixed !important;
+      inset: 0 !important;
+      width: auto !important;
+      height: auto !important;
+      max-width: none !important;
+      max-height: none !important;
+      overflow: hidden !important;
+      background: transparent !important;
+    }
+    body::before {
+      width: 100vw !important;
+      height: 100vh !important;
+    }
+    * {
+      scrollbar-width: none !important;
+      -ms-overflow-style: none !important;
+    }
+    *::-webkit-scrollbar {
+      width: 0 !important;
+      height: 0 !important;
+      display: none !important;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      background:
+        radial-gradient(900px 480px at 12% -8%, rgba(61, 214, 198, 0.10), transparent 55%),
+        linear-gradient(180deg, rgba(14, 17, 22, 0.42), rgba(14, 17, 22, 0.62));
+      backdrop-filter: blur(28px) saturate(1.25);
+      -webkit-backdrop-filter: blur(28px) saturate(1.25);
+    }
+    .app { background: transparent; }
+    .glass, .card, .stage, .hero-answer, .turn-chip {
+      background: rgba(12, 22, 38, 0.42) !important;
+      border-color: rgba(70, 180, 255, 0.28) !important;
+      backdrop-filter: blur(18px) saturate(1.25);
+      -webkit-backdrop-filter: blur(18px) saturate(1.25);
+    }
+    .stage.active {
+      background: rgba(40, 32, 12, 0.55) !important;
+    }
+    button {
+      background: rgba(20, 40, 70, 0.45) !important;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+  `;
+  const mount = () => {
+    if (!document.getElementById("te-frost-style")) {
+      (document.head || document.documentElement).appendChild(style);
+    }
+    document.documentElement.classList.add("te-frost");
+  };
+  if (document.head) mount();
+  else document.addEventListener("DOMContentLoaded", mount);
+
+  document.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    try {
+      if (window.chrome && chrome.webview) {
+        chrome.webview.postMessage(JSON.stringify({
+          type: "contextmenu",
+          x: ev.screenX,
+          y: ev.screenY
+        }));
+      }
+    } catch (_) {}
+  }, true);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      try {
+        chrome.webview.postMessage(JSON.stringify({ type: "close" }));
+      } catch (_) {}
+    }
+  });
+})();
+'@
+
+function Wait-Task($task) {
+  while (-not $task.IsCompleted) {
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 15
+  }
+  if ($task.IsFaulted) { throw $task.Exception }
+  $prop = $task.GetType().GetProperty("Result")
+  if ($prop) { return $prop.GetValue($task) }
+  return $null
+}
+
+try {
+  $envTask = [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::CreateAsync($null, $userData)
+  $env = Wait-Task $envTask
+  $initTask = $webview.EnsureCoreWebView2Async($env)
+  Wait-Task $initTask | Out-Null
+
+  $webview.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $false
+  $webview.CoreWebView2.Settings.AreDevToolsEnabled = $true
+  $webview.CoreWebView2.Settings.IsStatusBarEnabled = $false
+  Wait-Task ($webview.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($bootJs)) | Out-Null
+
+  $webview.add_WebMessageReceived({
+    param($sender, $args)
+    try {
+      $msg = $args.TryGetWebMessageAsString()
+      if (-not $msg) { return }
+      $obj = $msg | ConvertFrom-Json
+      switch ($obj.type) {
+        "contextmenu" { Show-WindowMenu $null }
+        "close" { $form.Close() }
+      }
+    } catch {}
+  })
+
+  $webview.Source = [Uri]$Url
+  [System.Windows.Forms.Application]::EnableVisualStyles()
+  [System.Windows.Forms.Application]::Run($form)
+} finally {
+  try { $mutex.ReleaseMutex() } catch {}
+  $mutex.Dispose()
+}

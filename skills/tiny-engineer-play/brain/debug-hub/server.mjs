@@ -1,0 +1,338 @@
+#!/usr/bin/env node
+/**
+ * Tiny Engineer live debug hub — stage events → SSE dashboard.
+ * http://127.0.0.1:8766
+ */
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { recordSpend, summary as ledgerSummary, resetLedger } from "./ledger.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC = path.join(__dirname, "public");
+const PORT = Number(process.env.TINY_ENGINEER_DEBUG_PORT || 8766);
+const HOST = "127.0.0.1";
+const MAX_TURNS = 40;
+const MAX_EVENTS = 2000;
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+};
+
+/** @type {Map<string, object>} */
+const turns = new Map();
+/** @type {object[]} */
+const eventLog = [];
+/** @type {Set<http.ServerResponse>} */
+const sseClients = new Set();
+let currentTurnId = null;
+
+function send(res, status, body, type = "application/json; charset=utf-8") {
+  res.writeHead(status, {
+    "Content-Type": type,
+    "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": "*",
+  });
+  if (typeof body === "string" || Buffer.isBuffer(body)) {
+    res.end(body);
+    return;
+  }
+  res.end(JSON.stringify(body));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function broadcast(obj) {
+  const line = `data: ${JSON.stringify(obj)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(line);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function emptySpend() {
+  return {
+    chatgpt: null,
+    elevenlabs: null,
+    openai_tts: null,
+  };
+}
+
+function mergeSpend(turn, detail) {
+  if (!turn.spend) turn.spend = emptySpend();
+  if (detail.chatgpt && typeof detail.chatgpt === "object") {
+    turn.spend.chatgpt = { ...detail.chatgpt };
+  }
+  if (detail.elevenlabs && typeof detail.elevenlabs === "object") {
+    const prev = turn.spend.elevenlabs || {
+      characters: 0,
+      character_cost: 0,
+      calls: 0,
+    };
+    turn.spend.elevenlabs = {
+      characters: (prev.characters || 0) + (Number(detail.elevenlabs.characters) || 0),
+      character_cost:
+        (prev.character_cost || 0) +
+        (Number(detail.elevenlabs.character_cost) || 0),
+      calls: (prev.calls || 0) + 1,
+      model: detail.elevenlabs.model || prev.model || null,
+      request_id: detail.elevenlabs.request_id || prev.request_id || null,
+    };
+  }
+  if (detail.openai_tts && typeof detail.openai_tts === "object") {
+    const prev = turn.spend.openai_tts || { characters: 0, calls: 0 };
+    turn.spend.openai_tts = {
+      characters:
+        (prev.characters || 0) + (Number(detail.openai_tts.characters) || 0),
+      calls: (prev.calls || 0) + 1,
+      model: detail.openai_tts.model || prev.model || null,
+      voice: detail.openai_tts.voice || prev.voice || null,
+    };
+  }
+}
+
+function inferSource(turnId, raw, detail) {
+  const fromRaw = String(raw.source || detail.source || "").trim().toLowerCase();
+  if (fromRaw === "cursor" || fromRaw === "jarvis" || fromRaw === "speak") {
+    return fromRaw;
+  }
+  if (String(turnId).startsWith("cursor-")) return "cursor";
+  if (String(turnId).startsWith("speak-")) return "speak";
+  if (String(turnId).startsWith("jarvis-") || String(turnId).startsWith("wake-")) {
+    return "jarvis";
+  }
+  return "jarvis";
+}
+
+function ensureTurn(turnId, source = "jarvis") {
+  if (!turns.has(turnId)) {
+    turns.set(turnId, {
+      id: turnId,
+      source,
+      startedAt: Date.now(),
+      stages: {},
+      question: null,
+      answer: null,
+      spend: emptySpend(),
+      events: [],
+    });
+    // Evict oldest
+    while (turns.size > MAX_TURNS) {
+      const first = turns.keys().next().value;
+      turns.delete(first);
+    }
+  }
+  return turns.get(turnId);
+}
+
+function ingestEvent(raw) {
+  const turnId = String(raw.turnId || "").trim();
+  const stage = String(raw.stage || "").trim();
+  const status = String(raw.status || "start").trim();
+  if (!turnId || !stage) return null;
+
+  const t = Number(raw.t) || Date.now();
+  const detail = raw.detail && typeof raw.detail === "object" ? raw.detail : {};
+  const source = inferSource(turnId, raw, detail);
+  const event = {
+    turnId,
+    stage,
+    status,
+    t,
+    ms: raw.ms != null ? Number(raw.ms) : undefined,
+    detail,
+    source,
+  };
+
+  const turn = ensureTurn(turnId, source);
+  if (!turn.source) turn.source = source;
+  currentTurnId = turnId;
+  turn.events.push(event);
+
+  if (!turn.stages[stage]) {
+    turn.stages[stage] = {
+      id: stage,
+      status: "pending",
+      startedAt: null,
+      endedAt: null,
+      ms: null,
+      detail: {},
+    };
+  }
+  const st = turn.stages[stage];
+  if (status === "start") {
+    st.status = "active";
+    st.startedAt = t;
+    st.detail = { ...st.detail, ...detail };
+  } else if (status === "end") {
+    st.status = "done";
+    st.endedAt = t;
+    if (st.startedAt != null) st.ms = t - st.startedAt;
+    if (raw.ms != null) st.ms = Number(raw.ms);
+    st.detail = { ...st.detail, ...detail };
+  } else if (status === "error") {
+    st.status = "error";
+    st.endedAt = t;
+    if (st.startedAt != null) st.ms = t - st.startedAt;
+    st.detail = { ...st.detail, ...detail, error: detail.error || true };
+  }
+
+  if (detail.transcript) turn.question = String(detail.transcript);
+  if (detail.question) turn.question = String(detail.question);
+  if (detail.reply) turn.answer = String(detail.reply);
+  if (detail.answer) turn.answer = String(detail.answer);
+  if (detail.hook) turn.question = turn.question || String(detail.hook);
+  if (detail.tool) {
+    turn.question = turn.question
+      ? turn.question
+      : `${detail.hook || "tool"} · ${detail.tool}`;
+  }
+  if (detail.text && (source === "cursor" || source === "speak")) {
+    turn.answer = String(detail.text);
+  }
+  if (detail.line) turn.answer = String(detail.line);
+  if (detail.pose || detail.anim) {
+    const pose = detail.pose || detail.anim;
+    if (!turn.answer) turn.answer = `pose: ${pose}`;
+  }
+  mergeSpend(turn, detail);
+
+  let ledger = null;
+  if (detail.chatgpt || detail.elevenlabs || detail.openai_tts) {
+    ledger = recordSpend({ t, source, turnId, detail });
+  }
+
+  eventLog.push(event);
+  while (eventLog.length > MAX_EVENTS) eventLog.shift();
+
+  broadcast({
+    type: "event",
+    event,
+    turnId,
+    currentTurnId,
+    ledger: ledger || ledgerSummary(),
+  });
+  return event;
+}
+
+function snapshot() {
+  const list = [...turns.values()].sort((a, b) => b.startedAt - a.startedAt);
+  return {
+    currentTurnId,
+    turns: list.slice(0, MAX_TURNS),
+    recentEvents: eventLog.slice(-200),
+    ledger: ledgerSummary(),
+  };
+}
+
+function serveStatic(reqPath, res) {
+  let rel = reqPath === "/" ? "/index.html" : reqPath;
+  rel = rel.replace(/\?.*$/, "");
+  if (rel.includes("..")) {
+    send(res, 400, { error: "bad path" });
+    return;
+  }
+  const file = path.join(PUBLIC, rel);
+  if (!file.startsWith(PUBLIC) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    send(res, 404, { error: "not found" });
+    return;
+  }
+  const ext = path.extname(file).toLowerCase();
+  send(res, 200, fs.readFileSync(file), MIME[ext] || "application/octet-stream");
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
+  const p = url.pathname;
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+    });
+    res.end();
+    return;
+  }
+
+  if (req.method === "POST" && p === "/event") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const event = ingestEvent(raw);
+      if (!event) {
+        send(res, 400, { ok: false, error: "turnId and stage required" });
+        return;
+      }
+      send(res, 200, { ok: true });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/snapshot") {
+    send(res, 200, snapshot());
+    return;
+  }
+
+  if (req.method === "GET" && p === "/events") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.write(`data: ${JSON.stringify({ type: "snapshot", ...snapshot() })}\n\n`);
+    sseClients.add(res);
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+
+  if (req.method === "POST" && p === "/clear") {
+    turns.clear();
+    eventLog.length = 0;
+    currentTurnId = null;
+    broadcast({ type: "snapshot", ...snapshot() });
+    send(res, 200, { ok: true });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/ledger/reset") {
+    resetLedger();
+    broadcast({ type: "ledger", ledger: ledgerSummary() });
+    send(res, 200, { ok: true, ledger: ledgerSummary() });
+    return;
+  }
+
+  if (req.method === "GET" && p === "/ledger") {
+    send(res, 200, ledgerSummary());
+    return;
+  }
+
+  if (req.method === "GET") {
+    serveStatic(p, res);
+    return;
+  }
+
+  send(res, 405, { error: "method not allowed" });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Tiny Engineer debug dashboard http://${HOST}:${PORT}`);
+});

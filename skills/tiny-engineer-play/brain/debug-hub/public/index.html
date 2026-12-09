@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tiny Engineer — Debug</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="top glass">
+        <div class="brand">
+          <span class="mark" aria-hidden="true"></span>
+          <div>
+            <h1>J.A.R.V.I.S. <span class="ver">debug</span></h1>
+            <p class="sub">Tiny Engineer · pipeline command center</p>
+          </div>
+        </div>
+        <div class="top-clock" id="clock">—</div>
+        <div class="top-right">
+          <span class="conn" id="conn">Connecting…</span>
+          <button type="button" id="clearBtn" title="Clear turns">
+            <span class="btn-ico" aria-hidden="true">⌫</span> Clear
+          </button>
+          <button type="button" id="resetSpendBtn" title="Reset today/week totals">
+            <span class="btn-ico" aria-hidden="true">↺</span> Totals
+          </button>
+        </div>
+      </header>
+
+      <div class="bento">
+        <!-- LEFT -->
+        <section class="glass card gauges-card" id="gaugesCard">
+          <h2><span class="ico" aria-hidden="true">◈</span> System overview</h2>
+          <div class="gauges" id="gauges">
+            <div class="gauge" data-gauge="latency">
+              <svg viewBox="0 0 72 72" class="gauge-ring">
+                <circle class="track" cx="36" cy="36" r="28" />
+                <circle class="value" cx="36" cy="36" r="28" />
+              </svg>
+              <div class="gauge-label">
+                <strong id="gaugeLatencyVal">—</strong>
+                <span>Latency</span>
+              </div>
+            </div>
+            <div class="gauge" data-gauge="tokens">
+              <svg viewBox="0 0 72 72" class="gauge-ring">
+                <circle class="track" cx="36" cy="36" r="28" />
+                <circle class="value" cx="36" cy="36" r="28" />
+              </svg>
+              <div class="gauge-label">
+                <strong id="gaugeTokensVal">—</strong>
+                <span>Tokens</span>
+              </div>
+            </div>
+            <div class="gauge" data-gauge="credits">
+              <svg viewBox="0 0 72 72" class="gauge-ring">
+                <circle class="track" cx="36" cy="36" r="28" />
+                <circle class="value" cx="36" cy="36" r="28" />
+              </svg>
+              <div class="gauge-label">
+                <strong id="gaugeCreditsVal">—</strong>
+                <span>Credits</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="glass card source-card">
+          <h2><span class="ico" aria-hidden="true">◎</span> Source</h2>
+          <p id="sourceBadge" class="source-pill">—</p>
+          <div class="qa-mini">
+            <span class="qa-label">Question / hook</span>
+            <p id="question">—</p>
+          </div>
+        </section>
+
+        <section class="glass card totals-card">
+          <h2><span class="ico" aria-hidden="true">▣</span> Totals · today</h2>
+          <div class="spend" id="totalsToday">—</div>
+        </section>
+
+        <section class="glass card week-card">
+          <h2><span class="ico" aria-hidden="true">▤</span> Totals · 7 days</h2>
+          <div class="spend" id="totalsWeek">—</div>
+        </section>
+
+        <!-- CENTER HERO -->
+        <section class="glass card hero" id="hero">
+          <div class="hero-head">
+            <h2 id="flowTitle">Current turn</h2>
+            <span class="hero-status" id="heroStatus">Idle</span>
+          </div>
+          <div class="hero-body">
+            <div class="core" id="core" aria-hidden="true">
+              <div class="core-ring r1"></div>
+              <div class="core-ring r2"></div>
+              <div class="core-ring r3"></div>
+              <div class="core-orb">
+                <span class="core-ico" id="coreIco">◆</span>
+                <span class="core-name" id="coreName">STANDBY</span>
+              </div>
+            </div>
+            <div class="hero-answer">
+              <span class="qa-label">Answer / line</span>
+              <p id="answer">—</p>
+            </div>
+          </div>
+          <div class="flow" id="flow" aria-label="Pipeline stages"></div>
+          <p class="idle-hint" id="idleHint">
+            Waiting… Hey Jarvis, Cursor hooks, or robot speak will light this up.
+          </p>
+        </section>
+
+        <!-- RIGHT -->
+        <section class="glass card timings-card">
+          <h2><span class="ico" aria-hidden="true">▥</span> Stage timings</h2>
+          <div class="timing-bars" id="timingBars"></div>
+          <table class="timings" id="timings">
+            <thead>
+              <tr>
+                <th>Stage</th>
+                <th>Status</th>
+                <th>ms</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </section>
+
+        <section class="glass card spend-card">
+          <h2><span class="ico" aria-hidden="true">◇</span> This turn</h2>
+          <div class="spend" id="spend">
+            <div class="spend-row" id="spendChatgpt">ChatGPT —</div>
+            <div class="spend-row" id="spendEleven">ElevenLabs —</div>
+          </div>
+        </section>
+
+        <section class="glass card log-card">
+          <h2><span class="ico" aria-hidden="true">☰</span> Event log</h2>
+          <div class="log" id="log"></div>
+        </section>
+
+        <section class="glass card spendlog-card">
+          <h2><span class="ico" aria-hidden="true">₤</span> Recent spend</h2>
+          <div class="spend-log" id="spendLog">—</div>
+        </section>
+
+        <!-- BOTTOM -->
+        <section class="glass card wave-card">
+          <h2><span class="ico" aria-hidden="true">∿</span> Activity</h2>
+          <div class="wave" id="wave" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span>
+          </div>
+        </section>
+
+        <section class="glass card history-card">
+          <h2><span class="ico" aria-hidden="true">◷</span> Recent turns</h2>
+          <div class="turn-strip" id="turnStrip"></div>
+        </section>
+      </div>
+    </div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

@@ -8,7 +8,8 @@
 #   global-ptt.ps1 -Hotkey CtrlShiftSpace
 #   global-ptt.ps1 -NoEyes
 #
-# Esc quits. Tray icon: right-click → Quit.
+# Esc quits (when the console is visible). Tray icon (notification area):
+# right-click → Show window / Hide window / Quit. Double-click toggles the console.
 param(
   [ValidateSet("F8", "CtrlShiftSpace")]
   [string]$Hotkey = "F8",
@@ -24,7 +25,10 @@ param(
   [switch]$NoWakeWord,
 
   # Spoken name to listen for. Matches jarvis / jarviis / etc.
-  [string]$WakeWord = "Jarviis"
+  [string]$WakeWord = "Jarviis",
+
+  # Keep the PowerShell console visible (default: hide; restore from tray).
+  [switch]$ShowConsole
 )
 
 $Eyes = -not $NoEyes
@@ -35,6 +39,7 @@ $scriptDir = $PSScriptRoot
 $brainDir = Join-Path (Split-Path -Parent $scriptDir) "brain"
 $chatJs = Join-Path $brainDir "chat.mjs"
 $transcribeJs = Join-Path $brainDir "transcribe.mjs"
+$debugEmitJs = Join-Path $brainDir "debug-emit.mjs"
 $speakScript = Join-Path $scriptDir "speak.ps1"
 $captureScript = Join-Path $scriptDir "capture-frame.ps1"
 $recordScript = Join-Path $scriptDir "record-ptt.ps1"
@@ -52,6 +57,47 @@ public static class TeGlobalKb {
   [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
 }
 "@ -ErrorAction SilentlyContinue | Out-Null
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TeConsoleWin {
+  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  public const int SW_HIDE = 0;
+  public const int SW_SHOW = 5;
+  public const int SW_RESTORE = 9;
+}
+"@ -ErrorAction SilentlyContinue | Out-Null
+
+function Hide-PttConsole {
+  try {
+    $hwnd = [TeConsoleWin]::GetConsoleWindow()
+    if ($hwnd -ne [IntPtr]::Zero) {
+      [void][TeConsoleWin]::ShowWindow($hwnd, [TeConsoleWin]::SW_HIDE)
+    }
+  } catch {}
+  $script:consoleVisible = $false
+  if ($script:showItem) { $script:showItem.Text = "Show window" }
+}
+
+function Show-PttConsole {
+  try {
+    $hwnd = [TeConsoleWin]::GetConsoleWindow()
+    if ($hwnd -ne [IntPtr]::Zero) {
+      [void][TeConsoleWin]::ShowWindow($hwnd, [TeConsoleWin]::SW_RESTORE)
+      [void][TeConsoleWin]::ShowWindow($hwnd, [TeConsoleWin]::SW_SHOW)
+      [void][TeConsoleWin]::SetForegroundWindow($hwnd)
+    }
+  } catch {}
+  $script:consoleVisible = $true
+  if ($script:showItem) { $script:showItem.Text = "Hide window" }
+}
+
+function Toggle-PttConsole {
+  if ($script:consoleVisible) { Hide-PttConsole } else { Show-PttConsole }
+}
 
 function Test-KeyDown([int]$Vk) {
   return (([TeGlobalKb]::GetAsyncKeyState($Vk) -band 0x8000) -ne 0)
@@ -124,6 +170,33 @@ function Write-PttLog([string]$Message) {
   Write-Host $line
   try {
     Add-Content -LiteralPath (Join-Path $env:TEMP "te-global-ptt.log") -Value $line -Encoding UTF8
+  } catch {}
+}
+
+function New-DebugTurnId {
+  return "jarvis-" + ([guid]::NewGuid().ToString("n").Substring(0, 10))
+}
+
+function Invoke-DebugEvent {
+  param(
+    [Parameter(Mandatory = $true)][string]$TurnId,
+    [Parameter(Mandatory = $true)][string]$Stage,
+    [ValidateSet("start", "end", "error")]
+    [string]$Status = "start",
+    [hashtable]$Detail = $null
+  )
+  if (-not (Test-Path -LiteralPath $debugEmitJs)) { return }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return }
+  try {
+    $detailJson = if ($Detail) {
+      ($Detail | ConvertTo-Json -Compress -Depth 4)
+    } else {
+      "{}"
+    }
+    # Fire-and-forget: hub may be offline; never block PTT.
+    Start-Process -FilePath "node.exe" -ArgumentList @(
+      $debugEmitJs, $TurnId, $Stage, $Status, $detailJson
+    ) -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
   } catch {}
 }
 
@@ -380,20 +453,29 @@ function Stop-EyeCaptureAsync($Job) {
 function Invoke-BrainTurn {
   param(
     [string]$Transcript,
-    [string]$ImagePath = ""
+    [string]$ImagePath = "",
+    [string]$TurnId = ""
   )
   Write-Host "  you: $Transcript"
   Set-TrayTip "Tiny Engineer" "Thinking…" 1200
   $jpg = $null
   $ownsJpg = $false
+  $prevTurn = $env:TINY_ENGINEER_DEBUG_TURN
+  if ($TurnId) { $env:TINY_ENGINEER_DEBUG_TURN = $TurnId }
+  $chatArgs = @()
+  if ($TurnId) { $chatArgs += @("--turn", $TurnId) }
   try {
     if ($ImagePath -and (Test-Path -LiteralPath $ImagePath)) {
       $jpg = $ImagePath
       $ownsJpg = $true
       Write-Host "  eyes: ready"
-      & node.exe $script:chatJs --image $jpg $Transcript
+      if ($TurnId) {
+        Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "end" -Detail @{ image = [IO.Path]::GetFileName($jpg) }
+      }
+      & node.exe $script:chatJs @chatArgs --image $jpg $Transcript
     } elseif ($script:Eyes) {
       Set-TrayTip "Tiny Engineer" "Looking…" 1000
+      if ($TurnId) { Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "start" }
       $capErr = Join-Path $env:TEMP ("te-gptt-cap-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
       try {
         if ($script:VideoDevice) {
@@ -410,19 +492,33 @@ function Invoke-BrainTurn {
       }
       if ($jpg -and (Test-Path -LiteralPath $jpg)) {
         Write-Host "  eyes: captured"
-        & node.exe $script:chatJs --image $jpg $Transcript
+        if ($TurnId) {
+          Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "end" -Detail @{ image = [IO.Path]::GetFileName($jpg) }
+        }
+        & node.exe $script:chatJs @chatArgs --image $jpg $Transcript
       } else {
         Write-Warning "Webcam busy/unavailable — asking without eyes."
-        & node.exe $script:chatJs $Transcript
+        if ($TurnId) {
+          Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "error" -Detail @{ error = "webcam unavailable" }
+        }
+        & node.exe $script:chatJs @chatArgs $Transcript
       }
     } else {
-      & node.exe $script:chatJs $Transcript
+      & node.exe $script:chatJs @chatArgs $Transcript
     }
     if ($LASTEXITCODE -ne 0) {
       Write-Warning "brain exited $LASTEXITCODE"
+      if ($TurnId) {
+        Invoke-DebugEvent -TurnId $TurnId -Stage "error" -Status "error" -Detail @{ error = "brain exit $LASTEXITCODE" }
+      }
       Invoke-Speak "Something went wrong with my brain."
     }
   } finally {
+    if ($null -eq $prevTurn) {
+      Remove-Item Env:TINY_ENGINEER_DEBUG_TURN -ErrorAction SilentlyContinue
+    } else {
+      $env:TINY_ENGINEER_DEBUG_TURN = $prevTurn
+    }
     if ($ownsJpg -and $jpg) {
       Remove-Item -LiteralPath $jpg -Force -ErrorAction SilentlyContinue
     }
@@ -437,11 +533,16 @@ function Invoke-RecordedTurn {
     [string]$ExistingWav = ""
   )
 
+  $turnId = New-DebugTurnId
+  Invoke-DebugEvent -TurnId $turnId -Stage "wake" -Status "end" -Detail @{ mode = $Mode }
+
   $code = 0
   if ($ExistingWav -and (Test-Path -LiteralPath $ExistingWav)) {
     $wav = $ExistingWav
+    Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "end" -Detail @{ source = "wake-local" }
   } else {
     $wav = Join-Path $env:TEMP ("te-ptt-{0:yyyyMMdd-HHmmss-fff}.wav" -f (Get-Date))
+    Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "start"
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     $recArgs = @{
@@ -466,26 +567,35 @@ function Invoke-RecordedTurn {
     if ($Mode -eq "Toggle") {
       try { [Console]::Beep(620, 90) } catch {}
     }
+    if ($code -eq 0) {
+      Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "end"
+    } else {
+      Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "error" -Detail @{ code = $code }
+    }
   }
 
   if ($code -eq 2) { return "quit" }
   if ($code -eq 3) {
     Write-PttLog "record too short (exit 3)"
+    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "too short" }
     Invoke-Speak "Too short. Say Jarviis, then ask your question."
     return "ok"
   }
   if ($code -eq 4) {
     Write-PttLog "record empty/short (exit 4)"
+    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "empty recording" }
     Invoke-Speak "That recording was empty. Try again."
     return "ok"
   }
   if ($code -eq 5) {
     Write-PttLog "record silent (exit 5) mic=$($script:audioName)"
+    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "silent" }
     Invoke-Speak "I didn't hear anything. Try again a bit louder."
     return "ok"
   }
   if ($code -ne 0) {
     Write-PttLog "record-ptt exited $code"
+    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "record exit $code" }
     Invoke-Speak "I could not hear the microphone."
     return "ok"
   }
@@ -496,6 +606,7 @@ function Invoke-RecordedTurn {
   }
   if (-not (Test-Path -LiteralPath $wav)) {
     Write-PttLog "No WAV from PTT"
+    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "no wav" }
     Invoke-Speak "I could not save that recording."
     return "ok"
   }
@@ -504,9 +615,11 @@ function Invoke-RecordedTurn {
   try {
     Write-Host "  hearing… ($([int]((Get-Item -LiteralPath $wav).Length / 1KB)) KB)"
     Set-TrayTip "Tiny Engineer" "Hearing…" 1000
+    Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "start"
     # Overlap webcam capture with Whisper when eyes are enabled.
     if ($script:Eyes) {
       $eyeJob = Start-EyeCaptureAsync
+      Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "start"
     }
     $transcript = Invoke-WhisperStt -WavPath $wav
     if ([string]::IsNullOrWhiteSpace($transcript)) {
@@ -514,6 +627,7 @@ function Invoke-RecordedTurn {
       $eyeJob = $null
       Write-PttLog "whisper empty size=$((Get-Item -LiteralPath $wav).Length)"
       Copy-Item -LiteralPath $wav -Destination (Join-Path $env:TEMP "te-last-fail.wav") -Force -ErrorAction SilentlyContinue
+      Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "error" -Detail @{ error = "empty transcript" }
       Invoke-Speak "I didn't catch that. Talk a little longer."
       return "ok"
     }
@@ -522,31 +636,44 @@ function Invoke-RecordedTurn {
     if ([string]::IsNullOrWhiteSpace($transcript)) {
       Stop-EyeCaptureAsync $eyeJob
       $eyeJob = $null
+      Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail @{ transcript = "(wake only)" }
       Invoke-Speak "Yes Boss?"
       return "ok"
     }
+    Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail @{ transcript = $transcript }
+    Invoke-DebugEvent -TurnId $turnId -Stage "command" -Status "end" -Detail @{ transcript = $transcript }
 
     $needEyes = Test-NeedsEyes $transcript
     $jpg = $null
     if ($needEyes) {
       $jpg = Complete-EyeCapture $eyeJob
       $eyeJob = $null
+      if ($jpg) {
+        Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "end" -Detail @{ image = [IO.Path]::GetFileName($jpg) }
+      } else {
+        # Capture was started during STT but produced nothing usable.
+        Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "end" -Detail @{ skipped = $true; reason = "no image" }
+      }
     } else {
-      Stop-EyeCaptureAsync $eyeJob
-      $eyeJob = $null
+      # Eyes overlap STT whenever enabled; cancel cleanly so Snapshot does not stay "active".
+      if ($eyeJob) {
+        Stop-EyeCaptureAsync $eyeJob
+        $eyeJob = $null
+        Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "end" -Detail @{ skipped = $true; reason = "not needed" }
+      }
     }
     # Out-Null: node/brain stdout must not become this function's return value.
     if ($jpg) {
-      Invoke-BrainTurn -Transcript $transcript -ImagePath $jpg | Out-Null
+      Invoke-BrainTurn -Transcript $transcript -ImagePath $jpg -TurnId $turnId | Out-Null
     } elseif ($needEyes) {
       # Keep Eyes on — Invoke-BrainTurn will capture synchronously.
-      Invoke-BrainTurn -Transcript $transcript | Out-Null
+      Invoke-BrainTurn -Transcript $transcript -TurnId $turnId | Out-Null
     } else {
       # Non-visual: skip camera entirely.
       $prevEyes = $script:Eyes
       $script:Eyes = $false
       try {
-        Invoke-BrainTurn -Transcript $transcript | Out-Null
+        Invoke-BrainTurn -Transcript $transcript -TurnId $turnId | Out-Null
       } finally {
         $script:Eyes = $prevEyes
       }
@@ -624,6 +751,7 @@ $script:wakeErr = $null
 $script:useLocalWake = $false
 
 $script:shouldQuit = $false
+$script:consoleVisible = $true
 $script:notify = New-Object System.Windows.Forms.NotifyIcon
 $script:notify.Icon = [System.Drawing.SystemIcons]::Application
 $script:notify.Text = if ($WakeEnabled) { "Tiny Engineer (Hey Jarvis / $holdHint)" } else { "Tiny Engineer PTT ($holdHint)" }
@@ -631,9 +759,14 @@ $script:notify.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $statusItem = $menu.Items.Add("…")
 $statusItem.Enabled = $false
+[void]$menu.Items.Add("-")
+$script:showItem = $menu.Items.Add("Hide window")
+$script:showItem.add_Click({ Toggle-PttConsole })
+[void]$menu.Items.Add("-")
 $quitItem = $menu.Items.Add("Quit")
 $quitItem.add_Click({ $script:shouldQuit = $true })
 $script:notify.ContextMenuStrip = $menu
+$script:notify.add_DoubleClick({ Toggle-PttConsole })
 
 if ($WakeEnabled -and (Test-Path -LiteralPath $wakeLocalPy) -and (Get-PythonExe)) {
   $script:useLocalWake = Start-WakeListener
@@ -665,7 +798,8 @@ if ($WakeEnabled -and $script:useLocalWake) {
 } else {
   Write-Host "Press $holdHint to start talking, press $holdHint again to send."
 }
-Write-Host "Esc or tray → Quit to exit."
+Write-Host "Tray icon (notification area) → Show/Hide window, or Quit."
+Write-Host "Esc quits only while the console window is visible."
 Write-Host ""
 if ($WakeEnabled -and $script:useLocalWake) {
   Set-TrayTip "Tiny Engineer" "Say Hey Jarvis, or press $holdHint" 3500
@@ -678,6 +812,11 @@ if ($WakeEnabled -and $script:useLocalWake) {
   $statusItem.Text = "Press $holdHint · again to send"
 }
 
+if (-not $ShowConsole) {
+  Hide-PttConsole
+  Set-TrayTip "Tiny Engineer" "Running in tray — right-click → Show window" 4000
+}
+
 $VK_ESCAPE = 0x1B
 $wasDown = $false
 $wakeProbePath = Join-Path $env:TEMP "te-wake-probe.wav"
@@ -687,7 +826,8 @@ try {
   while (-not $script:shouldQuit) {
     [System.Windows.Forms.Application]::DoEvents()
 
-    if (Test-KeyDown $VK_ESCAPE) {
+    # Esc only when the console is visible (hidden window should not steal Esc).
+    if ($script:consoleVisible -and (Test-KeyDown $VK_ESCAPE)) {
       Write-Host "Bye."
       break
     }

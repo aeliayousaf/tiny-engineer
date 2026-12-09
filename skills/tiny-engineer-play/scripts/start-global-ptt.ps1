@@ -13,7 +13,11 @@ param(
 
   [string]$WakeWord = "Jarviis",
 
+  # Kept for callers; console is hidden by default and restored from the tray.
   [switch]$Minimized,
+
+  # Show the PowerShell console instead of hiding it.
+  [switch]$ShowConsole,
 
   # Kill any existing global-ptt and start a fresh one (picks up script edits).
   [switch]$Restart
@@ -57,15 +61,18 @@ $argList = @(
 )
 if ($NoEyes) { $argList += "-NoEyes" }
 if ($NoWakeWord) { $argList += "-NoWakeWord" }
+if ($ShowConsole) { $argList += "-ShowConsole" }
 if ($AudioDevice) { $argList += @("-AudioDevice", $AudioDevice) }
 if ($VideoDevice) { $argList += @("-VideoDevice", $VideoDevice) }
 
-$style = if ($Minimized) { "Minimized" } else { "Normal" }
+# Hidden launch — global-ptt hides the console and exposes Show/Hide on the tray icon.
+$style = if ($ShowConsole) { "Normal" } else { "Hidden" }
 Start-Process -FilePath "powershell.exe" -ArgumentList $argList -WindowStyle $style | Out-Null
 $hint = if ($Hotkey -eq "CtrlShiftSpace") { "Ctrl+Shift+Space" } else { "F8" }
 if ($NoWakeWord) {
-  Write-Host "Global PTT started ($style). Press $hint to talk, press again to send."
+  Write-Host "Global PTT started. Press $hint to talk, press again to send."
 } else {
-  Write-Host "Global PTT started ($style). Say '$WakeWord' — or press $hint — then talk."
+  Write-Host "Global PTT started. Say '$WakeWord' — or press $hint — then talk."
 }
-Write-Host "Tray icon → Quit to stop. Laptop: try Fn+$hint if needed, or -Hotkey CtrlShiftSpace."
+Write-Host "Tray icon (notification area) → Show window / Hide window / Quit."
+Write-Host "Laptop: try Fn+$hint if needed, or -Hotkey CtrlShiftSpace."

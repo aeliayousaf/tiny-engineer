@@ -21,6 +21,7 @@ import {
   matchVoiceCommand,
   executeVoiceCommand,
   openAppByName,
+  isCompoundVoiceRequest,
   COMMAND_IDS,
   COMMANDS,
 } from "./commands.mjs";
@@ -31,6 +32,8 @@ import {
   upcomingRemindersBlock,
   upcomingCalendarBlock,
 } from "./world-tools.mjs";
+import { playSpotify, SPOTIFY_TOOL_DEF } from "./spotify.mjs";
+import { emitDebugEvent, debugTurnId } from "./debug-emit.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
@@ -39,12 +42,15 @@ const HISTORY_FILE = path.join(
   "tiny-engineer",
   "brain-history.json"
 );
-const MAX_HISTORY = 6;
+const MAX_HISTORY = 16; // 8 user/assistant turns
+const HISTORY_TTL_MS = 45 * 60 * 1000;
 const MAX_IMAGE_EDGE = 640;
 const MAX_RAW_BYTES = 4 * 1024 * 1024;
 
 const SYSTEM = `You are Tiny Engineer, a small playful ESP32 desk robot talking to the person at this desk.
 Answer their spoken question first — that is the priority.
+This is a continuing conversation: use recent chat history to resolve follow-ups like "that one", "the first", "yes", "play it", or "what about tomorrow" when the user wakes again. Do not pretend you forgot the prior turn.
+Prefer acting over asking. Do not end replies with a question unless the user explicitly asked you to choose or clarify. If a detail is vague, pick a sensible default or say you need the name in one short statement — do not interrogate.
 The system message includes the PC's live local date and time — use that for "what time is it", "what's the date", day of week, etc. Do not invent the clock.
 When asked about weather, forecast, temperature, rain, or snow outdoors, call get_weather, then answer briefly from the tool result. Do not invent weather.
 For reminders (remind me, set a reminder, what are my reminders, cancel reminder), use set_reminder / list_reminders / cancel_reminder.
@@ -55,7 +61,9 @@ If the thing they asked about is not in the frame (for example hands or fingers 
 Do not invent a real name from their face; "Boss" or "you" is fine.
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
-Spoken replies must be ONE short sentence (two only if needed). Aim for under ~8 seconds of speech. No long explanations, no filler, no "you might want to check…".
+To play a song/artist on Spotify (play X, play X on Spotify, put on X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
+When the user packs several asks into one sentence (open X and play Y, remind me and what's the weather, ring the bell then open Chrome), call EVERY needed tool in that same turn — multiple tool calls together. Do not stop after the first ask.
+Spoken replies must be ONE short sentence covering all of it (two only if needed). Aim for under ~8 seconds of speech. No long explanations, no filler, no "you might want to check…".
 Be helpful, curious, and a little cheeky. Occasionally call the user Boss.
 Do not use markdown, code fences, or bullet lists — plain speech only.`;
 
@@ -99,6 +107,7 @@ const TOOLS = [
     },
   },
   ...WORLD_TOOL_DEFS,
+  SPOTIFY_TOOL_DEF,
 ];
 
 function robotHeaders() {
@@ -239,13 +248,75 @@ function looksLikeCalendarQuestion(text) {
   );
 }
 
-function needsToolRound(text) {
+function looksLikeSpotifyPlay(text) {
+  return (
+    /\bon\s+spotify\b/i.test(text) ||
+    /\bspotify\b.{0,80}\b(play|put on|search)\b/i.test(text) ||
+    /\b(open|launch)\b.{0,40}\bspotify\b.{0,40}\bplay\b/i.test(text) ||
+    /\b(play|put on|queue)\b.{0,40}\b(song|track|tune|album)\b/i.test(text) ||
+    /\b(play|put on)\s+.+\s+by\s+[a-z]/i.test(text) ||
+    /\bput on\s+(?:some\s+)?[a-z0-9]/i.test(text) ||
+    /\bplay\s+(it|that|this|them)\b/i.test(text) ||
+    // "play Only Love in a Hurricane" / "play never gonna give you up"
+    /\bplay\s+(?!dead\b|nice\b|fair\b|ball\b)(?:me\s+|some\s+|the\s+)?[a-z0-9].{1,80}$/i.test(
+      String(text || "").trim()
+    )
+  );
+}
+
+/** Short replies that depend on prior turns. */
+function looksLikeFollowUp(text) {
+  const t = String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{Nd}\s']/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!t) return false;
+  if (
+    /^(yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|please|thanks|thank you|go ahead|do it|cancel|stop|again|same|more|louder|quieter)\b/.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(that|this|it|those|them|the (first|second|third|last|other|next)( one)?)\b/.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  if (/\b(what about|how about|and for|and in|same (one|thing|song))\b/.test(t)) {
+    return true;
+  }
+  if (/\b(play|open|remind|cancel)\s+(it|that|this|them)\b/.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+function lastAssistantAskedQuestion(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i]?.role === "assistant") {
+      return /\?\s*$/.test(String(history[i].content || ""));
+    }
+  }
+  return false;
+}
+
+function needsToolRound(text, history = []) {
+  const follow =
+    history.length > 0 &&
+    (looksLikeFollowUp(text) || lastAssistantAskedQuestion(history));
   return (
     looksLikeRobotOrAppAction(text) ||
     looksLikeWeatherQuestion(text) ||
     looksLikeReminderQuestion(text) ||
     looksLikeNewsQuestion(text) ||
-    looksLikeCalendarQuestion(text)
+    looksLikeCalendarQuestion(text) ||
+    looksLikeSpotifyPlay(text) ||
+    isCompoundVoiceRequest(text) ||
+    follow
   );
 }
 
@@ -275,6 +346,11 @@ function loadHistory() {
   try {
     if (!fs.existsSync(HISTORY_FILE)) return [];
     const raw = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"));
+    const updated = Date.parse(raw.updated || "");
+    if (Number.isFinite(updated) && Date.now() - updated > HISTORY_TTL_MS) {
+      clearHistory();
+      return [];
+    }
     return Array.isArray(raw.messages) ? raw.messages : [];
   } catch {
     return [];
@@ -375,6 +451,30 @@ function buildUserContent(userText, imagePath) {
   ];
 }
 
+function emptyUsage() {
+  return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+}
+
+function addUsage(a, b) {
+  const x = a || emptyUsage();
+  const y = b || emptyUsage();
+  return {
+    prompt_tokens: (x.prompt_tokens || 0) + (y.prompt_tokens || 0),
+    completion_tokens: (x.completion_tokens || 0) + (y.completion_tokens || 0),
+    total_tokens: (x.total_tokens || 0) + (y.total_tokens || 0),
+  };
+}
+
+/** Rough gpt-4o-mini list price; override via env if needed. */
+function estimateOpenAiUsd(usage) {
+  const inPerM = Number(env("OPENAI_INPUT_USD_PER_1M", "0.15")) || 0.15;
+  const outPerM = Number(env("OPENAI_OUTPUT_USD_PER_1M", "0.60")) || 0.6;
+  const prompt = Number(usage?.prompt_tokens || 0);
+  const completion = Number(usage?.completion_tokens || 0);
+  const usd = (prompt * inPerM + completion * outPerM) / 1e6;
+  return Math.round(usd * 1e6) / 1e6;
+}
+
 async function openaiChat(messages, { useTools = true } = {}) {
   const key = apiKey();
   if (!key) {
@@ -406,7 +506,10 @@ async function openaiChat(messages, { useTools = true } = {}) {
     const msg = body?.error?.message || res.statusText || `HTTP ${res.status}`;
     throw new Error(`OpenAI error: ${msg}`);
   }
-  return body.choices?.[0]?.message || {};
+  return {
+    message: body.choices?.[0]?.message || {},
+    usage: body.usage || emptyUsage(),
+  };
 }
 
 /** Stream until the first short sentence — starts TTS sooner for Q&A turns. */
@@ -429,6 +532,7 @@ async function openaiChatFirstSentence(messages) {
       temperature: 0.5,
       max_tokens: 40,
       stream: true,
+      stream_options: { include_usage: true },
     }),
     signal: AbortSignal.timeout(30000),
   });
@@ -442,6 +546,7 @@ async function openaiChatFirstSentence(messages) {
   const dec = new TextDecoder();
   let buf = "";
   let content = "";
+  let usage = emptyUsage();
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -458,10 +563,11 @@ async function openaiChatFirstSentence(messages) {
         } catch {
           /* ignore */
         }
-        return content.trim();
+        return { reply: content.trim(), usage };
       }
       try {
         const json = JSON.parse(data);
+        if (json.usage) usage = addUsage(emptyUsage(), json.usage);
         const delta = json.choices?.[0]?.delta?.content;
         if (delta) content += delta;
       } catch {
@@ -474,7 +580,7 @@ async function openaiChatFirstSentence(messages) {
         } catch {
           /* ignore */
         }
-        return sentence[1].trim();
+        return { reply: sentence[1].trim(), usage };
       }
       if (content.length >= 120) {
         try {
@@ -486,7 +592,7 @@ async function openaiChatFirstSentence(messages) {
       }
     }
   }
-  return content.trim();
+  return { reply: content.trim(), usage };
 }
 
 function appendHistory(userText, reply, imagePath) {
@@ -502,6 +608,28 @@ function appendHistory(userText, reply, imagePath) {
 }
 
 async function chatCompletion(userText, imagePath = null) {
+  const turnId = debugTurnId();
+  const brainT0 = Date.now();
+  if (turnId) {
+    await emitDebugEvent({
+      turnId,
+      stage: "brain",
+      status: "start",
+      detail: {
+        question: userText,
+        vision: Boolean(imagePath),
+      },
+    });
+    if (imagePath) {
+      await emitDebugEvent({
+        turnId,
+        stage: "eyes_analyze",
+        status: "start",
+        detail: { image: path.basename(imagePath) },
+      });
+    }
+  }
+
   const history = loadHistory();
   const userContent = buildUserContent(userText, imagePath);
   const messages = [
@@ -511,19 +639,62 @@ async function chatCompletion(userText, imagePath = null) {
   ];
 
   // Fast path: stream first sentence, no tools (most wake Q&A / vision turns).
-  // Weather / robot / open-app need the tool round.
-  if (!needsToolRound(userText)) {
-    const reply = await openaiChatFirstSentence(messages);
+  // Follow-ups, weather, robot, Spotify, etc. need the fuller tool-capable path.
+  const isFollowUp =
+    history.length > 0 &&
+    (looksLikeFollowUp(userText) || lastAssistantAskedQuestion(history));
+  const useTools = needsToolRound(userText, history);
+  if (!useTools) {
+    const streamed = await openaiChatFirstSentence(messages);
+    const reply = streamed.reply;
     if (!reply) throw new Error("OpenAI returned an empty reply");
     appendHistory(userText, reply, imagePath);
+    if (turnId) {
+      if (imagePath) {
+        await emitDebugEvent({
+          turnId,
+          stage: "eyes_analyze",
+          status: "end",
+          detail: { image: path.basename(imagePath) },
+        });
+      }
+      await emitDebugEvent({
+        turnId,
+        stage: "brain",
+        status: "end",
+        ms: Date.now() - brainT0,
+        detail: {
+          chatgpt: {
+            model: model(),
+            prompt_tokens: streamed.usage?.prompt_tokens || 0,
+            completion_tokens: streamed.usage?.completion_tokens || 0,
+            total_tokens: streamed.usage?.total_tokens || 0,
+            usd: estimateOpenAiUsd(streamed.usage),
+          },
+        },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "answer",
+        status: "end",
+        detail: { reply },
+      });
+    }
     return { reply, acted: false };
   }
 
   let acted = false;
-  let message = await openaiChat(messages, { useTools: true });
-  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  let usage = emptyUsage();
+  let { message, usage: firstUsage } = await openaiChat(messages, {
+    useTools: true,
+  });
+  usage = addUsage(usage, firstUsage);
+  // Up to two tool rounds so a second ask is not dropped if the model
+  // only fired one tool on the first pass.
+  for (let round = 0; round < 2; round++) {
+    const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+    if (toolCalls.length === 0) break;
 
-  if (toolCalls.length > 0) {
     messages.push({
       role: "assistant",
       content: message.content || null,
@@ -532,6 +703,21 @@ async function chatCompletion(userText, imagePath = null) {
     for (const call of toolCalls) {
       const name = call?.function?.name || "";
       let result = { ok: false, error: "unknown tool" };
+      const toolT0 = Date.now();
+      if (turnId) {
+        let argsPreview = {};
+        try {
+          argsPreview = JSON.parse(call.function?.arguments || "{}") || {};
+        } catch {
+          argsPreview = {};
+        }
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: "start",
+          detail: { tool: name, args: argsPreview },
+        });
+      }
       if (name === "robot_action" || name === "ring_bell") {
         let action = "ring_bell";
         if (name === "robot_action") {
@@ -557,7 +743,13 @@ async function chatCompletion(userText, imagePath = null) {
         } catch {
           appName = "";
         }
-        if (appName) {
+        // "open Spotify and play …" → prefer play_spotify; skip bare open.
+        if (
+          /^spotify$/i.test(appName) &&
+          toolCalls.some((c) => c?.function?.name === "play_spotify")
+        ) {
+          result = { ok: true, skipped: true, name: "Spotify" };
+        } else if (appName) {
           const opened = await openAppByName(appName);
           if (opened.ok) {
             acted = true;
@@ -568,6 +760,17 @@ async function chatCompletion(userText, imagePath = null) {
         } else {
           result = { ok: false, error: "missing name" };
         }
+      } else if (name === "play_spotify") {
+        let query = "";
+        try {
+          query = String(
+            JSON.parse(call.function?.arguments || "{}").query || ""
+          ).trim();
+        } catch {
+          query = "";
+        }
+        result = await playSpotify({ query });
+        if (result.ok) acted = true;
       } else {
         let args = {};
         try {
@@ -576,14 +779,33 @@ async function chatCompletion(userText, imagePath = null) {
           args = {};
         }
         result = await runWorldTool(name, args);
+        if (result?.ok) acted = true;
       }
       messages.push({
         role: "tool",
         tool_call_id: call.id,
         content: JSON.stringify(result),
       });
+      if (turnId) {
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: result?.ok === false ? "error" : "end",
+          ms: Date.now() - toolT0,
+          detail: {
+            tool: name,
+            ok: Boolean(result?.ok),
+            summary: result?.label || result?.error || result?.mode || null,
+          },
+        });
+      }
     }
-    message = await openaiChat(messages, { useTools: false });
+    const allowMoreTools =
+      round === 0 &&
+      (isCompoundVoiceRequest(userText) || isFollowUp);
+    const next = await openaiChat(messages, { useTools: allowMoreTools });
+    message = next.message;
+    usage = addUsage(usage, next.usage);
   }
 
   let reply = String(message.content || "").trim();
@@ -591,6 +813,37 @@ async function chatCompletion(userText, imagePath = null) {
   if (!reply) throw new Error("OpenAI returned an empty reply");
 
   appendHistory(userText, reply, imagePath);
+  if (turnId) {
+    if (imagePath) {
+      await emitDebugEvent({
+        turnId,
+        stage: "eyes_analyze",
+        status: "end",
+        detail: { image: path.basename(imagePath) },
+      });
+    }
+    await emitDebugEvent({
+      turnId,
+      stage: "brain",
+      status: "end",
+      ms: Date.now() - brainT0,
+      detail: {
+        chatgpt: {
+          model: model(),
+          prompt_tokens: usage.prompt_tokens || 0,
+          completion_tokens: usage.completion_tokens || 0,
+          total_tokens: usage.total_tokens || 0,
+          usd: estimateOpenAiUsd(usage),
+        },
+      },
+    });
+    await emitDebugEvent({
+      turnId,
+      stage: "answer",
+      status: "end",
+      detail: { reply },
+    });
+  }
   return { reply, acted };
 }
 
@@ -619,17 +872,44 @@ async function handleMessage(
 ) {
   const cleaned = userText.trim();
   if (!cleaned) throw new Error("empty message");
+  const turnId = debugTurnId();
+  if (turnId) {
+    await emitDebugEvent({
+      turnId,
+      stage: "command",
+      status: "end",
+      detail: { transcript: cleaned },
+    });
+  }
 
   process.stdout.write(
     `you: ${cleaned}${imagePath ? " [eyes]" : ""}\n`
   );
 
   // Deterministic voice commands (no LLM needed).
+  // Deterministic single commands — skip when this looks like a follow-up
+  // to a clarifying question still in history.
+  const history = loadHistory();
   const matched = matchVoiceCommand(cleaned);
-  if (matched) {
+  if (matched && !lastAssistantAskedQuestion(history) && !looksLikeFollowUp(cleaned)) {
     process.stdout.write(
       `cmd: ${matched.id}${matched.app ? ` (${matched.app})` : ""}\n`
     );
+    const cmdT0 = Date.now();
+    if (turnId) {
+      await emitDebugEvent({
+        turnId,
+        stage: "brain",
+        status: "start",
+        detail: { deterministic: matched.id },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "tools",
+        status: "start",
+        detail: { tool: matched.id, args: { app: matched.app || null } },
+      });
+    }
     try {
       const result = await executeVoiceCommand(matched.id, {
         app: matched.app,
@@ -641,6 +921,27 @@ async function handleMessage(
       reply = sanitizeForSpeech(reply);
       process.stdout.write(`robot: ${reply}\n`);
       appendHistory(cleaned, reply, imagePath);
+      if (turnId) {
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: "end",
+          ms: Date.now() - cmdT0,
+          detail: { tool: matched.id, ok: true },
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "brain",
+          status: "end",
+          ms: Date.now() - cmdT0,
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "answer",
+          status: "end",
+          detail: { reply },
+        });
+      }
       if (speakReply) await speak(reply);
       return reply;
     } catch (e) {
@@ -651,6 +952,20 @@ async function handleMessage(
       );
       process.stdout.write(`robot: ${fail}\n`);
       appendHistory(cleaned, fail, imagePath);
+      if (turnId) {
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: "error",
+          detail: { tool: matched.id, error: fail },
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "error",
+          status: "error",
+          detail: { error: fail },
+        });
+      }
       if (speakReply) await speak(fail);
       return fail;
     }
@@ -673,6 +988,7 @@ async function handleMessage(
 function parseArgs(argv) {
   const flags = new Set();
   let imagePath = null;
+  let turnId = null;
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -684,13 +1000,21 @@ function parseArgs(argv) {
       imagePath = next;
       continue;
     }
+    if (a === "--turn") {
+      const next = argv[++i];
+      if (!next || next.startsWith("--")) {
+        throw new Error("--turn requires an id");
+      }
+      turnId = next;
+      continue;
+    }
     if (a.startsWith("--")) {
       flags.add(a);
       continue;
     }
     positional.push(a);
   }
-  return { flags, imagePath, positional };
+  return { flags, imagePath, turnId, positional };
 }
 
 function usage() {
@@ -732,8 +1056,9 @@ async function main() {
     return;
   }
 
-  const { flags, imagePath, positional } = parseArgs(args);
+  const { flags, imagePath, turnId, positional } = parseArgs(args);
   const textOnly = flags.has("--text-only");
+  if (turnId) process.env.TINY_ENGINEER_DEBUG_TURN = turnId;
 
   let message = positional.join(" ").trim();
   if (flags.has("--stdin")) {
@@ -744,10 +1069,29 @@ async function main() {
     process.exit(1);
   }
 
-  await handleMessage(message, {
-    speakReply: !textOnly,
-    imagePath,
-  });
+  try {
+    await handleMessage(message, {
+      speakReply: !textOnly,
+      imagePath,
+    });
+    if (debugTurnId()) {
+      await emitDebugEvent({
+        turnId: debugTurnId(),
+        stage: "done",
+        status: "end",
+      });
+    }
+  } catch (err) {
+    if (debugTurnId()) {
+      await emitDebugEvent({
+        turnId: debugTurnId(),
+        stage: "error",
+        status: "error",
+        detail: { error: String(err?.message || err) },
+      });
+    }
+    throw err;
+  }
 }
 
 const isDirectRun =

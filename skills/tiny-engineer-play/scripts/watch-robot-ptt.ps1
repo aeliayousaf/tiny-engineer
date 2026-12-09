@@ -87,6 +87,21 @@ function Get-GlobalPttProcesses {
     }
 }
 
+function Start-DebugDashboardWindow {
+  $dash = Join-Path $scriptDir "start-debug-dashboard.ps1"
+  if (-not (Test-Path -LiteralPath $dash)) {
+    Write-WatchLog "debug dashboard script missing: $dash"
+    return
+  }
+  Write-WatchLog "starting borderless debug dashboard"
+  Start-Process -FilePath "powershell.exe" -ArgumentList @(
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-WindowStyle", "Hidden",
+    "-File", $dash
+  ) -WindowStyle Hidden | Out-Null
+}
+
 function Start-GlobalPttMinimized {
   if (-not (Test-Path -LiteralPath $startScript)) {
     Write-WatchLog "start script missing: $startScript"
@@ -99,6 +114,7 @@ function Start-GlobalPttMinimized {
   if ($VideoDevice) { $argLine += " -VideoDevice `"$VideoDevice`"" }
   Write-WatchLog "starting PTT: $argLine"
   Start-Process -FilePath "powershell.exe" -ArgumentList $argLine -WindowStyle Hidden | Out-Null
+  Start-DebugDashboardWindow
 }
 
 function Stop-GlobalPtt {
@@ -110,6 +126,9 @@ function Stop-GlobalPtt {
 $robotUrl = Resolve-RobotUrl
 $offlineSince = $null
 Write-WatchLog "watcher started; robotUrl=$robotUrl hotkey=$Hotkey eyes=$(-not $NoEyes)"
+
+# Bring up the debug hub + borderless window at logon (does not need the robot).
+Start-DebugDashboardWindow
 
 try {
   while ($true) {

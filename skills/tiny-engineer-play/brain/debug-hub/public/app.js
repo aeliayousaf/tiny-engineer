@@ -1,0 +1,814 @@
+const STAGE_ORDER = [
+  "wake",
+  "listening",
+  "stt",
+  "command",
+  "eyes_capture",
+  "eyes_analyze",
+  "brain",
+  "tools",
+  "answer",
+  "cursor",
+  "anim",
+  "speak",
+  "tts",
+  "play",
+  "done",
+  "error",
+];
+
+const STAGE_LABELS = {
+  wake: "Wake",
+  listening: "Listening",
+  stt: "STT",
+  command: "Command",
+  eyes_capture: "Snapshot",
+  eyes_analyze: "Vision",
+  brain: "ChatGPT",
+  tools: "Tools",
+  answer: "Answer",
+  cursor: "Cursor",
+  anim: "Anim",
+  speak: "Speak",
+  tts: "ElevenLabs",
+  play: "Play",
+  done: "Done",
+  error: "Error",
+};
+
+const STAGE_ICONS = {
+  wake: "⚡",
+  listening: "🎙",
+  stt: "〰",
+  command: "💬",
+  eyes_capture: "📷",
+  eyes_analyze: "👁",
+  brain: "◈",
+  tools: "⚙",
+  answer: "✦",
+  cursor: "⌘",
+  anim: "🤸",
+  speak: "🗣",
+  tts: "🔊",
+  play: "▶",
+  done: "✓",
+  error: "!",
+};
+
+const GAUGE_CIRC = 2 * Math.PI * 28;
+
+const JARVIS_CORE = [
+  "wake",
+  "listening",
+  "stt",
+  "command",
+  "brain",
+  "answer",
+  "tts",
+  "play",
+  "done",
+];
+const CURSOR_CORE = ["cursor", "anim", "tts", "play", "done"];
+const SPEAK_CORE = ["speak", "tts", "play", "done"];
+
+function stageLabel(id, stage) {
+  if (id === "tts") {
+    const p = stage?.detail?.provider;
+    if (p === "openai") return "OpenAI TTS";
+    if (p === "elevenlabs" || stage?.detail?.elevenlabs) return "ElevenLabs";
+    return "TTS";
+  }
+  if (id === "anim" && stage?.detail?.pose) {
+    return `Anim · ${stage.detail.pose}`;
+  }
+  return STAGE_LABELS[id] || id;
+}
+
+function turnSource(turn) {
+  const s = String(turn?.source || "").toLowerCase();
+  if (s === "cursor" || s === "speak" || s === "jarvis") return s;
+  const id = String(turn?.id || "");
+  if (id.startsWith("cursor-")) return "cursor";
+  if (id.startsWith("speak-")) return "speak";
+  return "jarvis";
+}
+
+function fmtUsd(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return "—";
+  if (x === 0) return "$0";
+  if (x < 0.0001) return `$${x.toExponential(2)}`;
+  if (x < 0.01) return `$${x.toFixed(5)}`;
+  return `$${x.toFixed(4)}`;
+}
+
+function fmtInt(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return "—";
+  return Math.round(x).toLocaleString();
+}
+
+function emptySpend() {
+  return { chatgpt: null, elevenlabs: null, openai_tts: null };
+}
+
+function mergeSpend(turn, detail) {
+  if (!turn.spend) turn.spend = emptySpend();
+  if (!detail || typeof detail !== "object") return;
+  if (detail.chatgpt && typeof detail.chatgpt === "object") {
+    turn.spend.chatgpt = { ...detail.chatgpt };
+  }
+  if (detail.elevenlabs && typeof detail.elevenlabs === "object") {
+    const prev = turn.spend.elevenlabs || {
+      characters: 0,
+      character_cost: 0,
+      calls: 0,
+    };
+    turn.spend.elevenlabs = {
+      characters: (prev.characters || 0) + (Number(detail.elevenlabs.characters) || 0),
+      character_cost:
+        (prev.character_cost || 0) +
+        (Number(detail.elevenlabs.character_cost) || 0),
+      calls: (prev.calls || 0) + 1,
+      model: detail.elevenlabs.model || prev.model || null,
+      request_id: detail.elevenlabs.request_id || prev.request_id || null,
+    };
+  }
+  if (detail.openai_tts && typeof detail.openai_tts === "object") {
+    const prev = turn.spend.openai_tts || { characters: 0, calls: 0 };
+    turn.spend.openai_tts = {
+      characters:
+        (prev.characters || 0) + (Number(detail.openai_tts.characters) || 0),
+      calls: (prev.calls || 0) + 1,
+      model: detail.openai_tts.model || prev.model || null,
+      voice: detail.openai_tts.voice || prev.voice || null,
+    };
+  }
+}
+
+const OPTIONAL = new Set(["eyes_capture", "eyes_analyze", "tools"]);
+
+/** @type {Map<string, any>} */
+let turns = new Map();
+let currentTurnId = null;
+let selectedTurnId = null;
+/** When true, new turns replace the diagram automatically. */
+let followLive = true;
+let recentEvents = [];
+/** @type {any} */
+let ledger = null;
+
+const el = {
+  conn: document.getElementById("conn"),
+  clock: document.getElementById("clock"),
+  flow: document.getElementById("flow"),
+  flowTitle: document.getElementById("flowTitle"),
+  idleHint: document.getElementById("idleHint"),
+  sourceBadge: document.getElementById("sourceBadge"),
+  question: document.getElementById("question"),
+  answer: document.getElementById("answer"),
+  spendChatgpt: document.getElementById("spendChatgpt"),
+  spendEleven: document.getElementById("spendEleven"),
+  totalsToday: document.getElementById("totalsToday"),
+  totalsWeek: document.getElementById("totalsWeek"),
+  spendLog: document.getElementById("spendLog"),
+  timings: document.querySelector("#timings tbody"),
+  timingBars: document.getElementById("timingBars"),
+  log: document.getElementById("log"),
+  turnStrip: document.getElementById("turnStrip"),
+  clearBtn: document.getElementById("clearBtn"),
+  resetSpendBtn: document.getElementById("resetSpendBtn"),
+  core: document.getElementById("core"),
+  coreIco: document.getElementById("coreIco"),
+  coreName: document.getElementById("coreName"),
+  heroStatus: document.getElementById("heroStatus"),
+  wave: document.getElementById("wave"),
+  gaugeLatencyVal: document.getElementById("gaugeLatencyVal"),
+  gaugeTokensVal: document.getElementById("gaugeTokensVal"),
+  gaugeCreditsVal: document.getElementById("gaugeCreditsVal"),
+};
+
+function setGauge(name, pct, label) {
+  const g = document.querySelector(`.gauge[data-gauge="${name}"] .value`);
+  if (g) {
+    const p = Math.max(0, Math.min(1, pct));
+    g.style.strokeDashoffset = String(GAUGE_CIRC * (1 - p));
+  }
+  if (name === "latency" && el.gaugeLatencyVal) el.gaugeLatencyVal.textContent = label;
+  if (name === "tokens" && el.gaugeTokensVal) el.gaugeTokensVal.textContent = label;
+  if (name === "credits" && el.gaugeCreditsVal) el.gaugeCreditsVal.textContent = label;
+}
+
+function tickClock() {
+  if (!el.clock) return;
+  const d = new Date();
+  el.clock.textContent = d.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+tickClock();
+setInterval(tickClock, 1000);
+
+function applySnapshot(data) {
+  turns = new Map((data.turns || []).map((t) => [t.id, t]));
+  currentTurnId = data.currentTurnId || null;
+  if (followLive || !selectedTurnId || !turns.has(selectedTurnId)) {
+    selectedTurnId = currentTurnId;
+    followLive = true;
+  }
+  recentEvents = data.recentEvents || [];
+  if (data.ledger) ledger = data.ledger;
+  render();
+}
+
+function mergeEvent(msg) {
+  if (msg.event) {
+    recentEvents.push(msg.event);
+    if (recentEvents.length > 300) recentEvents = recentEvents.slice(-200);
+  }
+  const e = msg.event;
+  const incomingId = (e && e.turnId) || msg.turnId || null;
+  if (incomingId) {
+    const isNewTurn = incomingId !== currentTurnId;
+    currentTurnId = incomingId;
+    // New question/turn → always jump the diagram to a fresh pipeline.
+    if (isNewTurn || followLive || !selectedTurnId) {
+      selectedTurnId = incomingId;
+      followLive = true;
+    }
+  }
+  if (msg.ledger) ledger = msg.ledger;
+  if (e) {
+    let turn = turns.get(e.turnId);
+    if (!turn) {
+      turn = {
+        id: e.turnId,
+        source: e.source || e.detail?.source || "jarvis",
+        startedAt: e.t,
+        stages: {},
+        question: null,
+        answer: null,
+        spend: emptySpend(),
+        events: [],
+      };
+      turns.set(e.turnId, turn);
+      // Brand-new turn: show only this empty pipeline (not the previous turn).
+      selectedTurnId = e.turnId;
+      followLive = true;
+    }
+    if (e.source) turn.source = e.source;
+    turn.events.push(e);
+    if (!turn.stages[e.stage]) {
+      turn.stages[e.stage] = {
+        id: e.stage,
+        status: "pending",
+        startedAt: null,
+        endedAt: null,
+        ms: null,
+        detail: {},
+      };
+    }
+    const st = turn.stages[e.stage];
+    if (e.status === "start") {
+      st.status = "active";
+      st.startedAt = e.t;
+      st.detail = { ...st.detail, ...(e.detail || {}) };
+    } else if (e.status === "end") {
+      st.status = "done";
+      st.endedAt = e.t;
+      st.ms = e.ms != null ? e.ms : st.startedAt != null ? e.t - st.startedAt : null;
+      st.detail = { ...st.detail, ...(e.detail || {}) };
+    } else if (e.status === "error") {
+      st.status = "error";
+      st.endedAt = e.t;
+      st.ms = st.startedAt != null ? e.t - st.startedAt : null;
+      st.detail = { ...st.detail, ...(e.detail || {}) };
+    }
+    const d = e.detail || {};
+    if (d.transcript) turn.question = d.transcript;
+    if (d.question) turn.question = d.question;
+    if (d.hook) {
+      turn.question = d.tool ? `${d.hook} · ${d.tool}` : String(d.hook);
+    }
+    if (d.reply) turn.answer = d.reply;
+    if (d.answer) turn.answer = d.answer;
+    if (d.line) turn.answer = d.line;
+    if (d.text && (turnSource(turn) === "cursor" || turnSource(turn) === "speak")) {
+      turn.answer = d.text;
+    }
+    if ((d.pose || d.anim) && !turn.answer) {
+      turn.answer = `pose: ${d.pose || d.anim}`;
+    }
+    mergeSpend(turn, d);
+  }
+  render();
+}
+
+function activeTurn() {
+  return selectedTurnId ? turns.get(selectedTurnId) : null;
+}
+
+function detailPreview(id, stage) {
+  const d = stage?.detail || {};
+  if (id === "brain" && d.chatgpt) {
+    const c = d.chatgpt;
+    return `${fmtInt(c.total_tokens)} tok · ${fmtUsd(c.usd)}`;
+  }
+  if (id === "tts" && d.elevenlabs) {
+    const e = d.elevenlabs;
+    return `${fmtInt(e.characters)} chars · ${fmtInt(e.character_cost)} cr`;
+  }
+  if (id === "tts" && d.openai_tts) {
+    return `${fmtInt(d.openai_tts.characters)} chars · OpenAI`;
+  }
+  // Full-ish copy — stage boxes auto-scroll when it overflows.
+  if (id === "cursor") {
+    const bits = [d.hook, d.tool, d.line, d.note].filter(Boolean);
+    return bits.join(" · ").slice(0, 280);
+  }
+  if (id === "eyes_capture" && d.skipped) {
+    return d.reason ? `skipped · ${d.reason}` : "skipped";
+  }
+  if (id === "eyes_capture" && d.image) return String(d.image);
+  if (id === "anim" && (d.pose || d.anim)) return String(d.pose || d.anim);
+  if (id === "speak" && d.text) return String(d.text).slice(0, 280);
+  if (d.transcript) return String(d.transcript).slice(0, 280);
+  if (d.reply) return String(d.reply).slice(0, 280);
+  if (d.question) return String(d.question).slice(0, 280);
+  if (d.line) return String(d.line).slice(0, 280);
+  if (d.text) return String(d.text).slice(0, 280);
+  if (d.tool) {
+    const summary = d.summary ? ` — ${d.summary}` : "";
+    return String(d.tool + summary).slice(0, 200);
+  }
+  if (d.provider) return String(d.provider);
+  if (d.error) return String(d.error).slice(0, 200);
+  return "";
+}
+
+function enableDetailScroll(detailEl, { force = false } = {}) {
+  const inner = detailEl.querySelector(".stage-detail-scroll");
+  if (!inner) return;
+  if (!force && detailEl.dataset.scrollText === inner.textContent && detailEl.classList.contains("scrolling")) {
+    return;
+  }
+  detailEl.dataset.scrollText = inner.textContent;
+  detailEl.classList.remove("scrolling");
+  detailEl.style.removeProperty("--scroll-dist");
+  detailEl.style.removeProperty("--scroll-dur");
+  // Measure after layout so overflow is real.
+  requestAnimationFrame(() => {
+    const overflow = inner.scrollHeight - detailEl.clientHeight;
+    if (overflow <= 2) return;
+    detailEl.classList.add("scrolling");
+    detailEl.style.setProperty("--scroll-dist", `${overflow}px`);
+    const secs = Math.max(7, Math.min(22, 6 + overflow / 10));
+    detailEl.style.setProperty("--scroll-dur", `${secs}s`);
+  });
+}
+
+function connectorClass(st, next) {
+  let cls = "connector";
+  if (next?.status === "active") cls += " lit";
+  else if (st.status === "active" && (!next || next.status === "pending"))
+    cls += " lit";
+  else if (st.status === "done") cls += " done";
+  return cls;
+}
+
+function visibleStageIds(turn) {
+  const stages = turn.stages || {};
+  const source = turnSource(turn);
+  const core =
+    source === "cursor"
+      ? CURSOR_CORE
+      : source === "speak"
+        ? SPEAK_CORE
+        : JARVIS_CORE;
+  const ids = [];
+  for (const id of STAGE_ORDER) {
+    if (stages[id] || core.includes(id)) {
+      if (id === "error" && !stages.error) continue;
+      if (OPTIONAL.has(id) && !stages[id]) continue;
+      // Keep pipelines focused: don't mix Jarvis wake path into Cursor turns.
+      if (source === "cursor" && JARVIS_CORE.includes(id) && !CURSOR_CORE.includes(id) && !stages[id]) {
+        continue;
+      }
+      if (source === "speak" && !SPEAK_CORE.includes(id) && !stages[id]) continue;
+      if (source === "jarvis" && (id === "cursor" || id === "anim" || id === "speak") && !stages[id]) {
+        continue;
+      }
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function patchStageCard(card, id, st) {
+  const status = st.status || "pending";
+  card.className = `stage ${status}`;
+  card.dataset.stageId = id;
+  const ico = card.querySelector(".stage-ico");
+  const name = card.querySelector(".stage-name");
+  const ms = card.querySelector(".stage-ms");
+  const det = card.querySelector(".stage-detail");
+  const scroll = det?.querySelector(".stage-detail-scroll");
+  if (ico) ico.textContent = STAGE_ICONS[id] || "•";
+  if (name) name.textContent = stageLabel(id, st);
+  if (ms) {
+    ms.textContent =
+      st.ms != null
+        ? `${Math.round(st.ms)} ms`
+        : status === "active"
+          ? "…"
+          : "—";
+  }
+  const text = detailPreview(id, st);
+  if (scroll) {
+    const changed = scroll.textContent !== text;
+    if (changed) scroll.textContent = text;
+    if (text) enableDetailScroll(det, { force: changed });
+  }
+}
+
+function renderFlow(turn) {
+  if (!turn) {
+    el.flow.innerHTML = "";
+    el.flow.dataset.ids = "";
+    el.flow.dataset.turnId = "";
+    el.idleHint.classList.remove("hidden");
+    return;
+  }
+  el.idleHint.classList.add("hidden");
+
+  const stages = turn.stages || {};
+  const ids = visibleStageIds(turn);
+  const idKey = ids.join(",");
+  const sameLayout =
+    el.flow.dataset.turnId === turn.id && el.flow.dataset.ids === idKey;
+
+  if (sameLayout) {
+    const cards = [...el.flow.querySelectorAll(".stage")];
+    const connectors = [...el.flow.querySelectorAll(".connector")];
+    ids.forEach((id, i) => {
+      const st = stages[id] || { status: "pending", ms: null, detail: {} };
+      const card = cards[i];
+      if (card) patchStageCard(card, id, st);
+      if (i < ids.length - 1 && connectors[i]) {
+        const next = stages[ids[i + 1]];
+        connectors[i].className = connectorClass(st, next);
+      }
+    });
+    return;
+  }
+
+  el.flow.innerHTML = "";
+  el.flow.dataset.turnId = turn.id;
+  el.flow.dataset.ids = idKey;
+
+  ids.forEach((id, i) => {
+    const st = stages[id] || { status: "pending", ms: null, detail: {} };
+    const card = document.createElement("div");
+    card.innerHTML = `
+      <span class="stage-ico" aria-hidden="true"></span>
+      <span class="stage-name"></span>
+      <span class="stage-ms"></span>
+      <span class="stage-detail"><span class="stage-detail-scroll"></span></span>
+    `;
+    patchStageCard(card, id, st);
+    el.flow.appendChild(card);
+
+    if (i < ids.length - 1) {
+      const next = stages[ids[i + 1]];
+      const connector = document.createElement("div");
+      connector.className = connectorClass(st, next);
+      connector.innerHTML =
+        '<div class="connector-line"></div><div class="connector-packet" aria-hidden="true"></div><div class="connector-head"></div>';
+      el.flow.appendChild(connector);
+    }
+  });
+}
+
+function renderTimings(turn) {
+  if (el.timings) el.timings.innerHTML = "";
+  if (el.timingBars) el.timingBars.innerHTML = "";
+  if (!turn) return;
+  const rows = [];
+  for (const id of STAGE_ORDER) {
+    const st = turn.stages?.[id];
+    if (!st) continue;
+    rows.push({ id, st });
+  }
+  const maxMs = Math.max(
+    1,
+    ...rows.map((r) => (r.st.ms != null ? Number(r.st.ms) : r.st.status === "active" ? 1 : 0))
+  );
+  for (const { id, st } of rows) {
+    if (el.timings) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${STAGE_ICONS[id] || ""} ${stageLabel(id, st)}</td>
+        <td>${st.status}</td>
+        <td>${st.ms != null ? Math.round(st.ms) : "—"}</td>
+      `;
+      el.timings.appendChild(tr);
+    }
+    if (el.timingBars) {
+      const ms = st.ms != null ? Number(st.ms) : 0;
+      const pct = st.status === "active" ? 55 : Math.round((ms / maxMs) * 100);
+      const bar = document.createElement("div");
+      bar.className = "timing-bar" + (st.status === "active" ? " active" : "");
+      bar.innerHTML = `
+        <span class="name">${escapeHtml(stageLabel(id, st))}</span>
+        <span class="track"><span class="fill" style="width:${pct}%"></span></span>
+        <span class="ms">${st.ms != null ? Math.round(st.ms) : st.status === "active" ? "…" : "—"}</span>
+      `;
+      el.timingBars.appendChild(bar);
+    }
+  }
+}
+
+function renderGauges(turn) {
+  let totalMs = 0;
+  if (turn?.stages) {
+    for (const st of Object.values(turn.stages)) {
+      if (st?.ms != null) totalMs += Number(st.ms) || 0;
+    }
+  }
+  const latPct = Math.min(1, totalMs / 8000);
+  setGauge(
+    "latency",
+    totalMs ? latPct : 0,
+    totalMs ? `${Math.round(totalMs)}ms` : "—"
+  );
+
+  const tok = turn?.spend?.chatgpt?.total_tokens;
+  setGauge(
+    "tokens",
+    tok != null ? Math.min(1, Number(tok) / 4000) : 0,
+    tok != null ? fmtInt(tok) : "—"
+  );
+
+  const crVal =
+    turn?.spend?.elevenlabs?.character_cost != null
+      ? turn.spend.elevenlabs.character_cost
+      : ledger?.today?.elevenlabs?.character_cost;
+  setGauge(
+    "credits",
+    crVal != null ? Math.min(1, Number(crVal) / 200) : 0,
+    crVal != null ? fmtInt(crVal) : "—"
+  );
+}
+
+function renderCore(turn) {
+  if (!el.core) return;
+  let activeId = null;
+  if (turn?.stages) {
+    for (const id of visibleStageIds(turn)) {
+      if (turn.stages[id]?.status === "active") {
+        activeId = id;
+        break;
+      }
+    }
+  }
+  const live = Boolean(activeId);
+  el.core.classList.toggle("live", live);
+  if (el.heroStatus) {
+    el.heroStatus.textContent = live
+      ? stageLabel(activeId, turn.stages[activeId])
+      : turn
+        ? "Ready"
+        : "Idle";
+    el.heroStatus.classList.toggle("live", live);
+  }
+  if (el.coreIco) {
+    el.coreIco.textContent = activeId
+      ? STAGE_ICONS[activeId] || "◆"
+      : turn
+        ? "◆"
+        : "◇";
+  }
+  if (el.coreName) {
+    el.coreName.textContent = activeId
+      ? stageLabel(activeId, turn.stages[activeId])
+      : turn
+        ? "READY"
+        : "STANDBY";
+  }
+  if (el.wave) {
+    el.wave.classList.toggle(
+      "live",
+      live ||
+        ["listening", "stt", "tts", "play", "speak"].includes(activeId || "")
+    );
+    if (!live && turn) {
+      const hot = ["listening", "stt", "tts", "play", "speak"].some(
+        (id) => turn.stages?.[id]?.status === "active"
+      );
+      el.wave.classList.toggle("live", hot);
+    }
+  }
+}
+
+function formatBucketHtml(bucket) {
+  if (!bucket) return "—";
+  const cg = bucket.chatgpt || {};
+  const elb = bucket.elevenlabs || {};
+  const rows = [];
+  rows.push(
+    `<div class="spend-row"><strong>ChatGPT</strong> ${fmtInt(cg.total_tokens || 0)} tok · ${fmtUsd(cg.usd || 0)}</div>`
+  );
+  rows.push(
+    `<div class="spend-row"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr</div>`
+  );
+  return rows.join("");
+}
+
+function renderTotals() {
+  if (!el.totalsToday) return;
+  if (!ledger) {
+    el.totalsToday.textContent = "—";
+    el.totalsWeek.textContent = "—";
+    el.spendLog.textContent = "—";
+    return;
+  }
+  el.totalsToday.innerHTML = formatBucketHtml(ledger.today);
+  el.totalsWeek.innerHTML = formatBucketHtml(ledger.week);
+  const entries = Array.isArray(ledger.entries) ? ledger.entries.slice(0, 8) : [];
+  if (!entries.length) {
+    el.spendLog.textContent = "No spend recorded yet.";
+    return;
+  }
+  el.spendLog.innerHTML = entries
+    .map((e) => {
+      const time = new Date(e.t).toLocaleTimeString();
+      const src = escapeHtml(e.source || "?");
+      const bits = [];
+      if (e.chatgpt) bits.push(`${fmtInt(e.chatgpt.total_tokens)} tok ${fmtUsd(e.chatgpt.usd)}`);
+      if (e.elevenlabs) {
+        bits.push(
+          `${fmtInt(e.elevenlabs.characters)} chars / ${fmtInt(e.elevenlabs.character_cost)} cr`
+        );
+      }
+      return `<div class="entry"><strong>${time}</strong> · ${src} · ${bits.join(" · ") || "—"}</div>`;
+    })
+    .join("");
+}
+
+function renderSpend(turn) {
+  const spend = turn?.spend || emptySpend();
+  const cg = spend.chatgpt;
+  if (cg) {
+    el.spendChatgpt.innerHTML =
+      `<strong>ChatGPT</strong> ${fmtInt(cg.total_tokens)} tokens` +
+      ` (in ${fmtInt(cg.prompt_tokens)} / out ${fmtInt(cg.completion_tokens)})` +
+      ` · ${fmtUsd(cg.usd)}` +
+      (cg.model ? ` · ${escapeHtml(cg.model)}` : "");
+  } else {
+    el.spendChatgpt.textContent = "ChatGPT —";
+  }
+
+  const elSpend = spend.elevenlabs;
+  if (elSpend) {
+    el.spendEleven.innerHTML =
+      `<strong>ElevenLabs</strong> ${fmtInt(elSpend.characters)} chars` +
+      ` · ${fmtInt(elSpend.character_cost)} credits` +
+      (elSpend.model ? ` · ${escapeHtml(elSpend.model)}` : "");
+  } else if (spend.openai_tts) {
+    const o = spend.openai_tts;
+    el.spendEleven.innerHTML =
+      `<strong>OpenAI TTS</strong> ${fmtInt(o.characters)} chars` +
+      (o.model ? ` · ${escapeHtml(o.model)}` : "");
+  } else {
+    el.spendEleven.textContent = "ElevenLabs —";
+  }
+}
+
+function renderLog() {
+  el.log.innerHTML = "";
+  const rows = recentEvents.slice(-80).reverse();
+  for (const e of rows) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const time = new Date(e.t).toLocaleTimeString();
+    const det = e.detail ? JSON.stringify(e.detail).slice(0, 120) : "";
+    row.innerHTML = `<strong>${time}</strong> ${e.stage}:${e.status} ${det}`;
+    el.log.appendChild(row);
+  }
+}
+
+function renderStrip() {
+  el.turnStrip.innerHTML = "";
+  const list = [...turns.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, 12);
+  for (const t of list) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    const src = turnSource(t);
+    chip.className =
+      "turn-chip" +
+      (t.id === selectedTurnId ? " selected" : "") +
+      ` src-${src}`;
+    const q = (t.question || t.answer || t.id).slice(0, 36);
+    chip.innerHTML = `<span class="q">[${escapeHtml(src)}] ${escapeHtml(q)}</span><span>${new Date(t.startedAt).toLocaleTimeString()}</span>`;
+    chip.addEventListener("click", () => {
+      selectedTurnId = t.id;
+      // Pin history until the next live turn starts.
+      followLive = t.id === currentTurnId;
+      render();
+    });
+    el.turnStrip.appendChild(chip);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderSource(turn) {
+  if (!el.sourceBadge) return;
+  if (!turn) {
+    el.sourceBadge.textContent = "—";
+    el.sourceBadge.className = "";
+    if (el.flowTitle) el.flowTitle.textContent = "Current turn";
+    return;
+  }
+  const src = turnSource(turn);
+  el.sourceBadge.textContent =
+    src === "cursor" ? "Cursor" : src === "speak" ? "Robot speak" : "Jarvis";
+  el.sourceBadge.className = src;
+  if (el.flowTitle) {
+    el.flowTitle.textContent =
+      src === "cursor"
+        ? "Cursor activity"
+        : src === "speak"
+          ? "Robot speak"
+          : "Jarvis turn";
+  }
+}
+
+function render() {
+  const turn = activeTurn();
+  el.question.textContent = turn?.question || "—";
+  el.answer.textContent = turn?.answer || "—";
+  renderSource(turn);
+  renderTotals();
+  renderSpend(turn);
+  renderFlow(turn);
+  renderTimings(turn);
+  renderGauges(turn);
+  renderCore(turn);
+  renderLog();
+  renderStrip();
+}
+
+function connect() {
+  const es = new EventSource("/events");
+  es.onopen = () => {
+    el.conn.textContent = "Live";
+    el.conn.className = "conn ok";
+  };
+  es.onerror = () => {
+    el.conn.textContent = "Reconnecting…";
+    el.conn.className = "conn bad";
+  };
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "snapshot") applySnapshot(msg);
+      else if (msg.type === "event") mergeEvent(msg);
+      else if (msg.type === "ledger" && msg.ledger) {
+        ledger = msg.ledger;
+        renderTotals();
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+}
+
+el.clearBtn.addEventListener("click", async () => {
+  await fetch("/clear", { method: "POST" });
+  turns.clear();
+  recentEvents = [];
+  currentTurnId = null;
+  selectedTurnId = null;
+  followLive = true;
+  render();
+});
+
+el.resetSpendBtn?.addEventListener("click", async () => {
+  if (!confirm("Reset today / weekly spend totals?")) return;
+  const res = await fetch("/ledger/reset", { method: "POST" });
+  const body = await res.json().catch(() => ({}));
+  if (body.ledger) ledger = body.ledger;
+  renderTotals();
+});
+
+connect();
+render();

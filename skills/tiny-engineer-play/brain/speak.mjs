@@ -4,6 +4,9 @@
  * Prefers ElevenLabs when ELEVENLABS_API_KEY + ELEVENLABS_VOICE_ID are set;
  * falls back to OpenAI (fable / gpt-4o-mini-tts).
  *
+ * Concurrent speaks share a cross-process lock and retry on robot "busy"
+ * so overlapping /play does not chop the clip.
+ *
  * Usage: node speak.mjs "Hello Boss" [talking]
  */
 import { spawnSync } from "node:child_process";
@@ -11,9 +14,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { emitDebugEvent, debugTurnId, debugSource } from "./debug-emit.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
+const DATA_DIR = path.join(process.env.APPDATA || "", "tiny-engineer");
+const SPEAK_LOCK = path.join(DATA_DIR, "speak.lock");
+const LOCK_WAIT_MS = 90000;
+const LOCK_STALE_MS = 120000;
+const BUSY_RETRIES = 16;
 
 function readEnvFile() {
   const map = {};
@@ -29,6 +38,21 @@ function readEnvFile() {
 function env(name, fallback = "") {
   if (process.env[name]) return process.env[name];
   return readEnvFile()[name] || fallback;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function pidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function findFfmpeg() {
@@ -100,6 +124,62 @@ function preferProvider() {
   return elevenConfigured() ? "elevenlabs" : "openai";
 }
 
+function clearStaleLock() {
+  try {
+    if (!fs.existsSync(SPEAK_LOCK)) return;
+    let meta = {};
+    try {
+      meta = JSON.parse(fs.readFileSync(SPEAK_LOCK, "utf8"));
+    } catch {
+      fs.unlinkSync(SPEAK_LOCK);
+      return;
+    }
+    const age = Date.now() - Number(meta.at || 0);
+    if (age > LOCK_STALE_MS || !pidAlive(meta.pid)) {
+      fs.unlinkSync(SPEAK_LOCK);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Cross-process mutex so only one /play runs at a time. */
+async function withSpeakLock(fn) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    clearStaleLock();
+    let fd = null;
+    try {
+      fd = fs.openSync(SPEAK_LOCK, "wx");
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, at: Date.now() }),
+        "utf8"
+      );
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      await sleep(120);
+      continue;
+    }
+    try {
+      return await fn();
+    } finally {
+      try {
+        if (fd != null) fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.unlinkSync(SPEAK_LOCK);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  throw new Error("speak lock timeout — another clip held the robot too long");
+}
+
 async function synthesizeElevenLabs(text) {
   const key = env("ELEVENLABS_API_KEY", "").trim();
   const voiceId = env("ELEVENLABS_VOICE_ID", "").trim();
@@ -123,7 +203,6 @@ async function synthesizeElevenLabs(text) {
     similarity_boost: similarity,
     use_speaker_boost: true,
   };
-  // Speed is ignored on some models (e.g. eleven_v4); harmless to send.
   if (Math.abs(speed - 1) > 0.01) voiceSettings.speed = speed;
 
   const url =
@@ -148,9 +227,25 @@ async function synthesizeElevenLabs(text) {
     const err = await res.text().catch(() => res.statusText);
     throw new Error(`ElevenLabs TTS HTTP ${res.status}: ${err}`);
   }
+  const spoken = text.slice(0, 2500);
+  const characters = [...spoken].length;
+  const costHeader =
+    res.headers.get("character-cost") ||
+    res.headers.get("x-character-cost") ||
+    "";
+  const characterCost = Number(costHeader);
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length < 64) throw new Error("ElevenLabs returned empty audio");
-  return { buffer: buf, ext: outputFormat.startsWith("wav") ? "wav" : "mp3" };
+  return {
+    buffer: buf,
+    ext: outputFormat.startsWith("wav") ? "wav" : "mp3",
+    elevenlabs: {
+      characters,
+      character_cost: Number.isFinite(characterCost) ? characterCost : characters,
+      request_id: res.headers.get("request-id") || null,
+      model,
+    },
+  };
 }
 
 async function synthesizeOpenAI(text) {
@@ -191,9 +286,18 @@ async function synthesizeOpenAI(text) {
     const err = await ttsRes.text().catch(() => ttsRes.statusText);
     throw new Error(`OpenAI TTS HTTP ${ttsRes.status}: ${err}`);
   }
+  const spoken = text.slice(0, 4096);
   const buf = Buffer.from(await ttsRes.arrayBuffer());
   if (buf.length < 64) throw new Error("OpenAI TTS returned empty audio");
-  return { buffer: buf, ext: "wav" };
+  return {
+    buffer: buf,
+    ext: "wav",
+    openai_tts: {
+      characters: [...spoken].length,
+      model,
+      voice,
+    },
+  };
 }
 
 async function synthesizeSpeech(text) {
@@ -210,11 +314,92 @@ async function synthesizeSpeech(text) {
   return { ...(await synthesizeOpenAI(text)), provider: "openai" };
 }
 
+function looksBusy(status, body) {
+  if (status !== 503) return false;
+  return /busy|speaker failed/i.test(String(body || "")) || !body;
+}
+
+async function postPlayWithRetry(playUrl, headers, clip) {
+  let lastBody = "";
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < BUSY_RETRIES; attempt++) {
+    const playRes = await fetch(playUrl, {
+      method: "POST",
+      headers,
+      body: clip,
+      signal: AbortSignal.timeout(120000),
+    });
+    lastStatus = playRes.status;
+    lastBody = await playRes.text().catch(() => "");
+    if (playRes.ok) return lastBody;
+    if (looksBusy(playRes.status, lastBody)) {
+      await sleep(200 + attempt * 120);
+      continue;
+    }
+    throw new Error(`robot /play HTTP ${playRes.status}: ${lastBody}`);
+  }
+  throw new Error(`robot /play still busy after retries: ${lastStatus} ${lastBody}`);
+}
+
+function resolveSpeakTurn() {
+  const existing = debugTurnId();
+  if (existing) {
+    return {
+      turnId: existing,
+      source: debugSource() || (existing.startsWith("cursor-") ? "cursor" : "jarvis"),
+      owned: false,
+    };
+  }
+  const source = debugSource() || "speak";
+  const turnId = `${source === "cursor" ? "cursor" : "speak"}-${Date.now().toString(36)}`;
+  return { turnId, source, owned: true };
+}
+
 export async function speakToRobot(text, animation = "talking") {
   const cleaned = String(text || "").trim();
   if (!cleaned) throw new Error("empty speak text");
+  const { turnId, source } = resolveSpeakTurn();
+  const ttsT0 = Date.now();
+  if (source === "speak" || source === "cursor") {
+    await emitDebugEvent({
+      turnId,
+      source,
+      stage: source === "cursor" ? "cursor" : "speak",
+      status: "start",
+      detail: { text: cleaned.slice(0, 120), source },
+    });
+  }
+  await emitDebugEvent({
+    turnId,
+    source,
+    stage: "tts",
+    status: "start",
+    detail: { text: cleaned.slice(0, 120), source },
+  });
 
-  const { buffer: rawBuf, ext } = await synthesizeSpeech(cleaned);
+  // TTS outside the lock so queued speaks can prep while another clip plays.
+  let rawBuf;
+  let ext;
+  let provider = "unknown";
+  let elevenlabs = null;
+  let openaiTts = null;
+  try {
+    const synth = await synthesizeSpeech(cleaned);
+    rawBuf = synth.buffer;
+    ext = synth.ext;
+    provider = synth.provider || provider;
+    elevenlabs = synth.elevenlabs || null;
+    openaiTts = synth.openai_tts || null;
+  } catch (err) {
+    await emitDebugEvent({
+      turnId,
+      source,
+      stage: "tts",
+      status: "error",
+      detail: { error: String(err?.message || err), source },
+    });
+    throw err;
+  }
 
   const tmp = path.join(
     os.tmpdir(),
@@ -256,6 +441,20 @@ export async function speakToRobot(text, animation = "talking") {
     throw new Error(`ffmpeg failed: ${ff.stderr || ff.status}`);
   }
 
+  {
+    const detail = { provider, source };
+    if (elevenlabs) detail.elevenlabs = elevenlabs;
+    if (openaiTts) detail.openai_tts = openaiTts;
+    await emitDebugEvent({
+      turnId,
+      source,
+      stage: "tts",
+      status: "end",
+      ms: Date.now() - ttsT0,
+      detail,
+    });
+  }
+
   const anim = animation === "typing" ? "talking" : animation || "talking";
   const base = (
     env("TINY_ENGINEER_URL", "http://tiny-engineer.local") || ""
@@ -272,17 +471,49 @@ export async function speakToRobot(text, animation = "talking") {
     /* ignore */
   }
 
-  const playRes = await fetch(playUrl, {
-    method: "POST",
-    headers,
-    body: clip,
-    signal: AbortSignal.timeout(120000),
+  await emitDebugEvent({
+    turnId,
+    source,
+    stage: "play",
+    status: "start",
+    detail: { anim, source },
   });
-  const bodyText = await playRes.text().catch(() => "");
-  if (!playRes.ok) {
-    throw new Error(`robot /play HTTP ${playRes.status}: ${bodyText}`);
+  try {
+    const bodyText = await withSpeakLock(() =>
+      postPlayWithRetry(playUrl, headers, clip)
+    );
+    let playedMs;
+    try {
+      playedMs = JSON.parse(bodyText || "{}")?.played_ms;
+    } catch {
+      playedMs = undefined;
+    }
+    await emitDebugEvent({
+      turnId,
+      source,
+      stage: "play",
+      status: "end",
+      ms: playedMs,
+      detail: { played_ms: playedMs, source },
+    });
+    await emitDebugEvent({
+      turnId,
+      source,
+      stage: "done",
+      status: "end",
+      detail: { source },
+    });
+    return bodyText;
+  } catch (err) {
+    await emitDebugEvent({
+      turnId,
+      source,
+      stage: "play",
+      status: "error",
+      detail: { error: String(err?.message || err), source },
+    });
+    throw err;
   }
-  return bodyText;
 }
 
 async function main() {
