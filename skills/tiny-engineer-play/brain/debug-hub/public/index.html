@@ -13,6 +13,78 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
+    <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
+      <div class="boot-vignette" aria-hidden="true"></div>
+      <div class="boot-reactor" aria-hidden="true">
+        <svg class="boot-svg" viewBox="0 0 400 400">
+          <defs>
+            <filter id="bootGlow" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur stdDeviation="3.2" result="b" />
+              <feMerge>
+                <feMergeNode in="b" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <filter id="bootBloom" x="-60%" y="-60%" width="220%" height="220%">
+              <feGaussianBlur stdDeviation="6" result="b" />
+              <feMerge>
+                <feMergeNode in="b" />
+                <feMergeNode in="b" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+            <radialGradient id="bootCoreGrad" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#e8fbff" />
+              <stop offset="45%" stop-color="#5ef0ff" />
+              <stop offset="100%" stop-color="#0a4a6a" />
+            </radialGradient>
+          </defs>
+          <g class="boot-spin slow">
+            <circle class="boot-rim" cx="200" cy="200" r="188" />
+            <circle class="boot-ticks-ring" cx="200" cy="200" r="182" pathLength="100"
+              stroke-dasharray="0.4 1.6" />
+          </g>
+          <g class="boot-spin rev">
+            <circle class="boot-seg" cx="200" cy="200" r="170" pathLength="100"
+              stroke-dasharray="4 3 1 3 8 3" />
+            <circle class="boot-seg thin" cx="200" cy="200" r="162" pathLength="100"
+              stroke-dasharray="2 4 10 4" />
+          </g>
+          <circle class="boot-power" cx="200" cy="200" r="148" filter="url(#bootBloom)" />
+          <g class="boot-spin mid">
+            <circle class="boot-hazard" cx="200" cy="200" r="136" pathLength="100"
+              stroke-dasharray="3.5 2.5" />
+          </g>
+          <g class="boot-spin rev slow">
+            <circle class="boot-mid" cx="200" cy="200" r="122" />
+            <circle class="boot-mid-dash" cx="200" cy="200" r="114" pathLength="100"
+              stroke-dasharray="1 2.2" />
+            <circle class="boot-bezel" cx="200" cy="200" r="104" pathLength="100"
+              stroke-dasharray="12 8 4 8 18 8" />
+          </g>
+          <g class="boot-spin">
+            <circle class="boot-inner" cx="200" cy="200" r="88" />
+            <circle class="boot-inner-arc" cx="200" cy="200" r="88" pathLength="100"
+              stroke-dasharray="28 72" stroke-dashoffset="0" filter="url(#bootGlow)" />
+          </g>
+          <circle class="boot-core-ring" cx="200" cy="200" r="58" filter="url(#bootGlow)" />
+          <circle class="boot-core-fill" cx="200" cy="200" r="46" fill="url(#bootCoreGrad)" />
+          <circle class="boot-core-edge" cx="200" cy="200" r="46" />
+        </svg>
+        <div class="boot-core-readout">
+          <span class="boot-pct" id="bootPct">0</span>
+        </div>
+      </div>
+      <div class="boot-copy">
+        <p class="boot-brand">J.A.R.V.I.S.</p>
+        <p class="boot-status" id="bootStatus">INITIALIZING REACTOR…</p>
+        <div class="boot-meter" aria-hidden="true">
+          <span class="boot-meter-fill" id="bootBar"></span>
+        </div>
+        <p class="boot-skip">click to skip</p>
+      </div>
+    </div>
+
     <div class="app">
       <header class="top glass">
         <div class="brand">
@@ -25,6 +97,28 @@
         <div class="top-clock" id="clock">—</div>
         <div class="top-right">
           <span class="conn" id="conn">Connecting…</span>
+          <label class="opacity-ctl" title="Window transparency" id="opacityCtl">
+            <span class="opacity-ico" aria-hidden="true">α</span>
+            <input
+              type="range"
+              id="opacityRange"
+              min="40"
+              max="100"
+              step="1"
+              value="94"
+              aria-label="Window transparency"
+            />
+            <span class="opacity-val" id="opacityVal">94%</span>
+          </label>
+          <button
+            type="button"
+            id="themeBtn"
+            class="theme-btn"
+            title="Toggle color / mono blue glow"
+            aria-pressed="false"
+          >
+            <span class="btn-ico" aria-hidden="true">◈</span> Look
+          </button>
           <button type="button" id="clearBtn" title="Clear turns">
             <span class="btn-ico" aria-hidden="true">⌫</span> Clear
           </button>
@@ -246,7 +340,13 @@
         </section>
 
         <section class="glass card history-card">
-          <h2><span class="ico" aria-hidden="true">◷</span> Recent turns</h2>
+          <div class="history-head">
+            <h2><span class="ico" aria-hidden="true">◷</span> Recent turns</h2>
+            <div class="history-total" id="historyTotal" title="Sum of ChatGPT + ElevenLabs for listed turns">
+              <span class="history-total-label">Total</span>
+              <strong id="historyTotalUsd">—</strong>
+            </div>
+          </div>
           <div class="turn-strip" id="turnStrip"></div>
         </section>
       </div>

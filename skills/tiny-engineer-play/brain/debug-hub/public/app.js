@@ -57,6 +57,69 @@ const STAGE_ICONS = {
 
 const GAUGE_CIRC = 2 * Math.PI * 38;
 
+/** Jarvis-style multi-ring HUD into each `.gauge-ring` (keeps `.value` at r=38). */
+function initHudGauges() {
+  document.querySelectorAll("svg.gauge-ring").forEach((svg, i) => {
+    const glowId = `gglow-${i}`;
+    const ticks = [];
+    for (let a = 0; a < 360; a += 5) {
+      const rad = (a * Math.PI) / 180;
+      const major = a % 30 === 0;
+      const mid = !major && a % 15 === 0;
+      const rOuter = 46.6;
+      const rInner = major ? 42.2 : mid ? 43.4 : 44.6;
+      const x1 = (48 + rInner * Math.cos(rad)).toFixed(2);
+      const y1 = (48 + rInner * Math.sin(rad)).toFixed(2);
+      const x2 = (48 + rOuter * Math.cos(rad)).toFixed(2);
+      const y2 = (48 + rOuter * Math.sin(rad)).toFixed(2);
+      const cls = major ? "hud-tick major" : mid ? "hud-tick mid" : "hud-tick";
+      ticks.push(
+        `<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" />`
+      );
+    }
+    svg.setAttribute("viewBox", "0 0 96 96");
+    svg.innerHTML = `
+      <defs>
+        <filter id="${glowId}" x="-50%" y="-50%" width="200%" height="200%">
+          <feGaussianBlur in="SourceGraphic" stdDeviation="1.4" result="blur" />
+          <feMerge>
+            <feMergeNode in="blur" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+      </defs>
+      <circle class="hud-rim" cx="48" cy="48" r="46.9" />
+      <circle class="hud-rim-soft" cx="48" cy="48" r="45.2" />
+      <g class="hud-ticks">${ticks.join("")}</g>
+      <circle class="hud-dash" cx="48" cy="48" r="43.4" />
+      <circle class="hud-seg" cx="48" cy="48" r="43.4"
+        pathLength="100" stroke-dasharray="22 78" stroke-dashoffset="12" />
+      <circle class="hud-seg thin" cx="48" cy="48" r="41.2"
+        pathLength="100" stroke-dasharray="10 90" stroke-dashoffset="-38" />
+      <circle class="hud-seg thin alt" cx="48" cy="48" r="41.2"
+        pathLength="100" stroke-dasharray="6 94" stroke-dashoffset="-72" />
+      <circle class="track" cx="48" cy="48" r="38" />
+      <circle class="value" cx="48" cy="48" r="38" filter="url(#${glowId})" />
+      <circle class="hud-inner" cx="48" cy="48" r="31.8" />
+      <circle class="hud-inner-dash" cx="48" cy="48" r="28.6" />
+      <circle class="hud-core" cx="48" cy="48" r="22.4" />
+      <circle class="hud-bezel" cx="48" cy="48" r="22.4"
+        pathLength="100" stroke-dasharray="14 86" stroke-dashoffset="8" />
+      <circle class="hud-bezel alt" cx="48" cy="48" r="22.4"
+        pathLength="100" stroke-dasharray="9 91" stroke-dashoffset="-55" />
+      <path class="hud-cap" d="M 70.5 16.8 A 36 36 0 0 1 79.2 26.2" />
+      <path class="hud-cap" d="M 25.5 79.2 A 36 36 0 0 1 16.8 69.8" />
+      <circle class="hud-node" cx="79.2" cy="26.2" r="1.35" />
+      <circle class="hud-node" cx="16.8" cy="69.8" r="1.35" />
+    `;
+    const value = svg.querySelector(".value");
+    if (value) {
+      value.style.strokeDasharray = String(GAUGE_CIRC);
+      value.style.strokeDashoffset = String(GAUGE_CIRC);
+    }
+  });
+}
+
 const JARVIS_CORE = [
   "wake",
   "listening",
@@ -112,6 +175,16 @@ function emptySpend() {
   return { chatgpt: null, elevenlabs: null, openai_tts: null };
 }
 
+/** Rough Creator-plan estimate; matches speak.mjs / ELEVENLABS_USD_PER_1K_CREDITS. */
+const EL_USD_PER_1K_CREDITS = 0.22;
+
+function estimateElevenUsd(el) {
+  if (!el || typeof el !== "object") return 0;
+  if (Number.isFinite(Number(el.usd))) return Number(el.usd);
+  const credits = Number(el.character_cost) || Number(el.characters) || 0;
+  return Math.round((credits / 1000) * EL_USD_PER_1K_CREDITS * 1e6) / 1e6;
+}
+
 function mergeSpend(turn, detail) {
   if (!turn.spend) turn.spend = emptySpend();
   if (!detail || typeof detail !== "object") return;
@@ -122,13 +195,16 @@ function mergeSpend(turn, detail) {
     const prev = turn.spend.elevenlabs || {
       characters: 0,
       character_cost: 0,
+      usd: 0,
       calls: 0,
     };
+    const addUsd = estimateElevenUsd(detail.elevenlabs);
     turn.spend.elevenlabs = {
       characters: (prev.characters || 0) + (Number(detail.elevenlabs.characters) || 0),
       character_cost:
         (prev.character_cost || 0) +
         (Number(detail.elevenlabs.character_cost) || 0),
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
       calls: (prev.calls || 0) + 1,
       model: detail.elevenlabs.model || prev.model || null,
       request_id: detail.elevenlabs.request_id || prev.request_id || null,
@@ -178,8 +254,14 @@ const el = {
   timingBars: document.getElementById("timingBars"),
   log: document.getElementById("log"),
   turnStrip: document.getElementById("turnStrip"),
+  historyTotalUsd: document.getElementById("historyTotalUsd"),
+  historyTotal: document.getElementById("historyTotal"),
   clearBtn: document.getElementById("clearBtn"),
   resetSpendBtn: document.getElementById("resetSpendBtn"),
+  themeBtn: document.getElementById("themeBtn"),
+  opacityCtl: document.getElementById("opacityCtl"),
+  opacityRange: document.getElementById("opacityRange"),
+  opacityVal: document.getElementById("opacityVal"),
   core: document.getElementById("core"),
   coreIco: document.getElementById("coreIco"),
   coreName: document.getElementById("coreName"),
@@ -210,6 +292,7 @@ function setGauge(name, pct, label) {
   const g = document.querySelector(`.gauge[data-gauge="${name}"] .value`);
   if (g) {
     const p = Math.max(0, Math.min(1, pct));
+    g.style.strokeDasharray = String(GAUGE_CIRC);
     g.style.strokeDashoffset = String(GAUGE_CIRC * (1 - p));
   }
   if (name === "latency" && el.gaugeLatencyVal) el.gaugeLatencyVal.textContent = label;
@@ -222,6 +305,7 @@ function setMachineGauge(name, pct, label, { title, heat } = {}) {
   const g = wrap?.querySelector(".value");
   if (g) {
     const p = Math.max(0, Math.min(1, pct));
+    g.style.strokeDasharray = String(GAUGE_CIRC);
     g.style.strokeDashoffset = String(GAUGE_CIRC * (1 - p));
   }
   if (wrap && heat !== undefined) {
@@ -642,10 +726,23 @@ function visibleStageIds(turn) {
   return ids;
 }
 
+function ensureStageHud(card) {
+  if (card.querySelector(".stage-hud")) return;
+  const hud = document.createElement("span");
+  hud.className = "stage-hud";
+  hud.setAttribute("aria-hidden", "true");
+  hud.innerHTML =
+    '<i class="ch tl"></i><i class="ch tr"></i><i class="ch bl"></i><i class="ch br"></i>' +
+    '<span class="stage-hud-rail"></span><span class="stage-hud-ticks"></span>' +
+    '<span class="stage-hud-node"></span>';
+  card.prepend(hud);
+}
+
 function patchStageCard(card, id, st) {
   const status = st.status || "pending";
   card.className = `stage ${status}`;
   card.dataset.stageId = id;
+  ensureStageHud(card);
   const ico = card.querySelector(".stage-ico");
   const name = card.querySelector(".stage-name");
   const ms = card.querySelector(".stage-ms");
@@ -708,6 +805,12 @@ function renderFlow(turn) {
     const st = stages[id] || { status: "pending", ms: null, detail: {} };
     const card = document.createElement("div");
     card.innerHTML = `
+      <span class="stage-hud" aria-hidden="true">
+        <i class="ch tl"></i><i class="ch tr"></i><i class="ch bl"></i><i class="ch br"></i>
+        <span class="stage-hud-rail"></span>
+        <span class="stage-hud-ticks"></span>
+        <span class="stage-hud-node"></span>
+      </span>
       <span class="stage-ico" aria-hidden="true"></span>
       <span class="stage-name"></span>
       <span class="stage-ms"></span>
@@ -1008,7 +1111,7 @@ function formatBucketHtml(bucket) {
     `<div class="spend-row"><strong>ChatGPT</strong> ${fmtInt(cg.total_tokens || 0)} tok · ${fmtUsd(cg.usd || 0)}</div>`
   );
   rows.push(
-    `<div class="spend-row"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr</div>`
+    `<div class="spend-row"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr · ~${fmtUsd(estimateElevenUsd(elb))}</div>`
   );
   return rows.join("");
 }
@@ -1062,6 +1165,7 @@ function renderSpend(turn) {
     el.spendEleven.innerHTML =
       `<strong>ElevenLabs</strong> ${fmtInt(elSpend.characters)} chars` +
       ` · ${fmtInt(elSpend.character_cost)} credits` +
+      ` · ~${fmtUsd(estimateElevenUsd(elSpend))}` +
       (elSpend.model ? ` · ${escapeHtml(elSpend.model)}` : "");
   } else if (spend.openai_tts) {
     const o = spend.openai_tts;
@@ -1086,9 +1190,59 @@ function renderLog() {
   }
 }
 
+function formatTurnCost(turn) {
+  const spend = turn?.spend || emptySpend();
+  const cg = spend.chatgpt;
+  const elb = spend.elevenlabs;
+  const detail = [];
+  const tip = [];
+  const cgUsd = cg ? Number(cg.usd) || 0 : 0;
+  const elUsd = elb ? estimateElevenUsd(elb) : 0;
+  const totalUsd = Math.round((cgUsd + elUsd) * 1e6) / 1e6;
+  const hasSpend = !!(cg || elb || spend.openai_tts);
+
+  if (cg) {
+    const tok = Number(cg.total_tokens) || 0;
+    detail.push(`GPT ${fmtInt(tok)} tok`);
+    tip.push(
+      `ChatGPT ${fmtInt(tok)} tokens` +
+        ` (in ${fmtInt(cg.prompt_tokens)} / out ${fmtInt(cg.completion_tokens)})` +
+        ` · ${fmtUsd(cgUsd)}` +
+        (cg.model ? ` · ${cg.model}` : "")
+    );
+  }
+  if (elb) {
+    const chars = Number(elb.characters) || 0;
+    const cr = Number(elb.character_cost) || 0;
+    detail.push(`EL ${fmtInt(cr)} cr`);
+    tip.push(
+      `ElevenLabs ${fmtInt(chars)} chars · ${fmtInt(cr)} credits · ~${fmtUsd(elUsd)}` +
+        (elb.model ? ` · ${elb.model}` : "")
+    );
+  } else if (spend.openai_tts) {
+    const o = spend.openai_tts;
+    detail.push(`TTS ${fmtInt(o.characters)} ch`);
+    tip.push(`OpenAI TTS ${fmtInt(o.characters)} chars`);
+  }
+  if (hasSpend) {
+    tip.unshift(
+      `Total ${fmtUsd(totalUsd)} (ChatGPT ${fmtUsd(cgUsd)} + ElevenLabs ~${fmtUsd(elUsd)})`
+    );
+  }
+  return {
+    totalUsd,
+    totalText: hasSpend ? fmtUsd(totalUsd) : "—",
+    detail: detail.length ? detail.join(" · ") : "—",
+    title: tip.length ? tip.join("\n") : "No spend recorded for this turn",
+    hasSpend,
+  };
+}
+
 function renderStrip() {
   el.turnStrip.innerHTML = "";
   const list = [...turns.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, 12);
+  let stripTotal = 0;
+  let stripHas = false;
   for (const t of list) {
     const chip = document.createElement("button");
     chip.type = "button";
@@ -1098,7 +1252,21 @@ function renderStrip() {
       (t.id === selectedTurnId ? " selected" : "") +
       ` src-${src}`;
     const q = (t.question || t.answer || t.id).slice(0, 36);
-    chip.innerHTML = `<span class="q">[${escapeHtml(src)}] ${escapeHtml(q)}</span><span>${new Date(t.startedAt).toLocaleTimeString()}</span>`;
+    const cost = formatTurnCost(t);
+    if (cost.hasSpend) {
+      stripHas = true;
+      stripTotal += cost.totalUsd;
+    }
+    chip.title = cost.title;
+    chip.innerHTML =
+      `<span class="chip-row">` +
+      `<span class="q">[${escapeHtml(src)}] ${escapeHtml(q)}</span>` +
+      `<span class="cost-total">${escapeHtml(cost.totalText)}</span>` +
+      `</span>` +
+      `<span class="chip-row meta">` +
+      `<span class="cost-detail">${escapeHtml(cost.detail)}</span>` +
+      `<span class="when">${new Date(t.startedAt).toLocaleTimeString()}</span>` +
+      `</span>`;
     chip.addEventListener("click", () => {
       selectedTurnId = t.id;
       // Pin history until the next live turn starts.
@@ -1106,6 +1274,16 @@ function renderStrip() {
       render();
     });
     el.turnStrip.appendChild(chip);
+  }
+  if (el.historyTotalUsd) {
+    el.historyTotalUsd.textContent = stripHas
+      ? fmtUsd(Math.round(stripTotal * 1e6) / 1e6)
+      : "—";
+  }
+  if (el.historyTotal) {
+    el.historyTotal.title = stripHas
+      ? `Listed turns total (ChatGPT + ElevenLabs est.): ${fmtUsd(Math.round(stripTotal * 1e6) / 1e6)}`
+      : "No spend in listed turns";
   }
 }
 
@@ -1207,5 +1385,151 @@ el.resetSpendBtn?.addEventListener("click", async () => {
   renderTotals();
 });
 
+const THEME_KEY = "te-debug-theme";
+function applyTheme(theme) {
+  const mode = theme === "mono" ? "mono" : "color";
+  if (mode === "mono") document.documentElement.setAttribute("data-theme", "mono");
+  else document.documentElement.removeAttribute("data-theme");
+  if (el.themeBtn) {
+    el.themeBtn.setAttribute("aria-pressed", mode === "mono" ? "true" : "false");
+    el.themeBtn.title =
+      mode === "mono"
+        ? "Switch to colorful look"
+        : "Switch to mono blue glow";
+    const ico = el.themeBtn.querySelector(".btn-ico");
+    if (ico) ico.textContent = mode === "mono" ? "◉" : "◈";
+  }
+  try {
+    localStorage.setItem(THEME_KEY, mode);
+  } catch {
+    /* ignore */
+  }
+}
+applyTheme(
+  (() => {
+    try {
+      return localStorage.getItem(THEME_KEY) || "color";
+    } catch {
+      return "color";
+    }
+  })()
+);
+el.themeBtn?.addEventListener("click", () => {
+  const cur =
+    document.documentElement.getAttribute("data-theme") === "mono"
+      ? "mono"
+      : "color";
+  applyTheme(cur === "mono" ? "color" : "mono");
+});
+
+function postHostMessage(payload) {
+  try {
+    const wv = globalThis.chrome?.webview;
+    if (!wv?.postMessage) return false;
+    wv.postMessage(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applyOpacityUi(pct, { notifyHost = false } = {}) {
+  const n = Math.max(40, Math.min(100, Math.round(Number(pct) || 94)));
+  if (el.opacityRange && Number(el.opacityRange.value) !== n) {
+    el.opacityRange.value = String(n);
+  }
+  if (el.opacityVal) el.opacityVal.textContent = `${n}%`;
+  if (notifyHost) {
+    postHostMessage({ type: "opacity", value: n / 100 });
+  }
+}
+
+window.__teSetOpacity = (pct) => applyOpacityUi(pct, { notifyHost: false });
+
+(() => {
+  const seed =
+    typeof window.__teWindowOpacity === "number"
+      ? window.__teWindowOpacity
+      : Number(el.opacityRange?.value || 94) / 100;
+  applyOpacityUi(Math.round(seed * 100));
+  // Only meaningful inside the borderless WebView host.
+  if (el.opacityCtl && !globalThis.chrome?.webview) {
+    el.opacityCtl.hidden = true;
+  }
+})();
+
+el.opacityRange?.addEventListener("input", () => {
+  applyOpacityUi(el.opacityRange.value, { notifyHost: true });
+});
+el.opacityRange?.addEventListener("change", () => {
+  applyOpacityUi(el.opacityRange.value, { notifyHost: true });
+});
+
+function runBootSequence() {
+  const boot = document.getElementById("boot");
+  if (!boot) return;
+
+  const reduce =
+    typeof matchMedia === "function" &&
+    matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduce) {
+    boot.remove();
+    return;
+  }
+
+  // Robot announces while the reactor boots (hub → speak.mjs → /play).
+  fetch("/boot-speak", { method: "POST" }).catch(() => {});
+
+  const lines = [
+    "INITIALIZING REACTOR…",
+    "CALIBRATING HOST SENSORS…",
+    "LINKING PIPELINE TELEMETRY…",
+    "SPINNING UP COMMAND CORE…",
+    "SYSTEMS ONLINE",
+  ];
+  const status = document.getElementById("bootStatus");
+  const pctEl = document.getElementById("bootPct");
+  const bar = document.getElementById("bootBar");
+  const DUR = 3400;
+  let start = 0;
+  let finished = false;
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (pctEl) pctEl.textContent = "100";
+    if (bar) bar.style.width = "100%";
+    if (status) status.textContent = lines[lines.length - 1];
+    boot.classList.add("boot-out");
+    window.setTimeout(() => boot.remove(), 700);
+  };
+
+  const tick = (now) => {
+    if (finished) return;
+    if (!start) start = now;
+    const p = Math.min(1, (now - start) / DUR);
+    const eased = 1 - (1 - p) ** 2.2;
+    if (pctEl) pctEl.textContent = String(Math.round(eased * 100));
+    if (bar) bar.style.width = `${(eased * 100).toFixed(1)}%`;
+    const step = Math.min(lines.length - 1, Math.floor(p * lines.length));
+    if (status && status.textContent !== lines[step]) {
+      status.textContent = lines[step];
+    }
+    if (p < 1) requestAnimationFrame(tick);
+    else finish();
+  };
+
+  boot.addEventListener(
+    "click",
+    () => {
+      finish();
+    },
+    { once: true }
+  );
+  requestAnimationFrame(tick);
+}
+
+initHudGauges();
+runBootSequence();
 connect();
 render();

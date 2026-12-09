@@ -293,6 +293,12 @@ async function synthesizeElevenLabs(text) {
     res.headers.get("x-character-cost") ||
     "";
   const characterCost = Number(costHeader);
+  const credits = Number.isFinite(characterCost) ? characterCost : characters;
+  // Rough plan cost: Creator ≈ $22 / 100k credits → $0.22 / 1k credits.
+  // Override with ELEVENLABS_USD_PER_1K_CREDITS in env.
+  const per1k =
+    Number(env("ELEVENLABS_USD_PER_1K_CREDITS", "0.22")) || 0.22;
+  const usd = Math.round((credits / 1000) * per1k * 1e6) / 1e6;
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length < 64) throw new Error("ElevenLabs returned empty audio");
   return {
@@ -300,7 +306,8 @@ async function synthesizeElevenLabs(text) {
     ext: outputFormat.startsWith("wav") ? "wav" : "mp3",
     elevenlabs: {
       characters,
-      character_cost: Number.isFinite(characterCost) ? characterCost : characters,
+      character_cost: credits,
+      usd,
       request_id: res.headers.get("request-id") || null,
       model,
     },

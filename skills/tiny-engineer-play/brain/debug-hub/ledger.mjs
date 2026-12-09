@@ -23,7 +23,7 @@ function emptyBucket() {
       usd: 0,
       calls: 0,
     },
-    elevenlabs: { characters: 0, character_cost: 0, calls: 0 },
+    elevenlabs: { characters: 0, character_cost: 0, usd: 0, calls: 0 },
     openai_tts: { characters: 0, calls: 0 },
   };
 }
@@ -36,10 +36,22 @@ function dayKey(ms = Date.now()) {
   return `${y}-${m}-${day}`;
 }
 
+function estimateElevenUsd(el) {
+  const credits =
+    Number(el?.character_cost) || Number(el?.characters) || 0;
+  if (Number.isFinite(Number(el?.usd))) return Number(el.usd);
+  // Match speak.mjs default (Creator ≈ $0.22 / 1k credits).
+  const per1k = Number(process.env.ELEVENLABS_USD_PER_1K_CREDITS) || 0.22;
+  return Math.round((credits / 1000) * per1k * 1e6) / 1e6;
+}
+
 function addEleven(bucket, el) {
   if (!el || typeof el !== "object") return;
   bucket.elevenlabs.characters += Number(el.characters) || 0;
   bucket.elevenlabs.character_cost += Number(el.character_cost) || 0;
+  bucket.elevenlabs.usd =
+    Math.round(((Number(bucket.elevenlabs.usd) || 0) + estimateElevenUsd(el)) * 1e6) /
+    1e6;
   bucket.elevenlabs.calls += 1;
 }
 
@@ -91,6 +103,7 @@ function sumDays(days, keys) {
       merged.elevenlabs.characters += Number(b.elevenlabs.characters) || 0;
       merged.elevenlabs.character_cost +=
         Number(b.elevenlabs.character_cost) || 0;
+      merged.elevenlabs.usd += Number(b.elevenlabs.usd) || 0;
       merged.elevenlabs.calls += Number(b.elevenlabs.calls) || 0;
     }
     if (b.openai_tts) {
@@ -99,6 +112,7 @@ function sumDays(days, keys) {
     }
   }
   merged.chatgpt.usd = Math.round(merged.chatgpt.usd * 1e6) / 1e6;
+  merged.elevenlabs.usd = Math.round(merged.elevenlabs.usd * 1e6) / 1e6;
   return merged;
 }
 

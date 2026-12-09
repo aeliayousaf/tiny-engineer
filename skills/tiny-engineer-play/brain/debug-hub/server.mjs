@@ -6,6 +6,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { recordSpend, summary as ledgerSummary, resetLedger } from "./ledger.mjs";
 import {
@@ -19,10 +20,37 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
+const SPEAK_JS = path.join(__dirname, "..", "speak.mjs");
 const PORT = Number(process.env.TINY_ENGINEER_DEBUG_PORT || 8766);
 const HOST = "127.0.0.1";
 const MAX_TURNS = 40;
 const MAX_EVENTS = 2000;
+const BOOT_SPEAK_COOLDOWN_MS = 8_000;
+const BOOT_SPEAK_TEXT = "Starting system core.";
+let lastBootSpeakAt = 0;
+
+/** Fire-and-forget robot TTS for the dashboard boot reactor. */
+function speakBootLine(text = BOOT_SPEAK_TEXT) {
+  const now = Date.now();
+  if (now - lastBootSpeakAt < BOOT_SPEAK_COOLDOWN_MS) {
+    return { ok: false, skipped: "cooldown" };
+  }
+  if (!fs.existsSync(SPEAK_JS)) {
+    return { ok: false, error: "speak.mjs missing" };
+  }
+  lastBootSpeakAt = now;
+  try {
+    const child = spawn(process.execPath, [SPEAK_JS, text, "talking"], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -92,13 +120,23 @@ function mergeSpend(turn, detail) {
     const prev = turn.spend.elevenlabs || {
       characters: 0,
       character_cost: 0,
+      usd: 0,
       calls: 0,
     };
+    const elUsd =
+      Number.isFinite(Number(detail.elevenlabs.usd))
+        ? Number(detail.elevenlabs.usd)
+        : ((Number(detail.elevenlabs.character_cost) ||
+            Number(detail.elevenlabs.characters) ||
+            0) /
+            1000) *
+          (Number(process.env.ELEVENLABS_USD_PER_1K_CREDITS) || 0.22);
     turn.spend.elevenlabs = {
       characters: (prev.characters || 0) + (Number(detail.elevenlabs.characters) || 0),
       character_cost:
         (prev.character_cost || 0) +
         (Number(detail.elevenlabs.character_cost) || 0),
+      usd: Math.round(((Number(prev.usd) || 0) + elUsd) * 1e6) / 1e6,
       calls: (prev.calls || 0) + 1,
       model: detail.elevenlabs.model || prev.model || null,
       request_id: detail.elevenlabs.request_id || prev.request_id || null,
@@ -321,6 +359,11 @@ const server = http.createServer(async (req, res) => {
     res.write(`data: ${JSON.stringify({ type: "snapshot", ...snapshot() })}\n\n`);
     sseClients.add(res);
     req.on("close", () => sseClients.delete(res));
+    return;
+  }
+
+  if (req.method === "POST" && p === "/boot-speak") {
+    send(res, 200, speakBootLine(BOOT_SPEAK_TEXT));
     return;
   }
 

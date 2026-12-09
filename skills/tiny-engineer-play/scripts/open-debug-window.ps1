@@ -1,6 +1,6 @@
 ﻿# Open the live debug dashboard in a borderless WebView2 window (no browser chrome).
 # Drag from the top bar, resize from edges/corners, right-click → maximize on any monitor.
-# Alpha: title-bar slider / right-click Opacity menu (persisted).
+# Alpha + last monitor (maximized on launch) persist in %APPDATA%\tiny-engineer\debug-window.json.
 param(
   [string]$Url = "http://127.0.0.1:8766",
   [int]$Width = 1280,
@@ -83,11 +83,24 @@ public static class TeDbgWinFind {
   [void][TeDbgWinFind]::EnumWindows($cb, [IntPtr]::Zero)
   if ($script:found -ne [IntPtr]::Zero) {
     Add-Type -AssemblyName System.Windows.Forms
-    $wa = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
-    $w = [Math]::Min(1280, $wa.Width - 80)
-    $h = [Math]::Min(860, $wa.Height - 80)
-    $x = $wa.X + [Math]::Max(0, [int](($wa.Width - $w) / 2))
-    $y = $wa.Y + [Math]::Max(0, [int](($wa.Height - $h) / 2))
+    $raiseSettingsPath = Join-Path $env:APPDATA "tiny-engineer\debug-window.json"
+    $raiseDevice = $null
+    try {
+      if (Test-Path -LiteralPath $raiseSettingsPath) {
+        $rj = Get-Content -LiteralPath $raiseSettingsPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($rj.monitorDevice) { $raiseDevice = [string]$rj.monitorDevice }
+      }
+    } catch {}
+    $raiseScreen = $null
+    if ($raiseDevice) {
+      $raiseScreen = [System.Windows.Forms.Screen]::AllScreens |
+        Where-Object { $_.DeviceName -eq $raiseDevice } |
+        Select-Object -First 1
+    }
+    if (-not $raiseScreen) {
+      $raiseScreen = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
+    }
+    $wa = $raiseScreen.WorkingArea
     Add-Type @"
 using System; using System.Runtime.InteropServices;
 public static class TeDbgWinRaise {
@@ -97,7 +110,12 @@ public static class TeDbgWinRaise {
 }
 "@
     [void][TeDbgWinRaise]::ShowWindow($script:found, 9)
-    [void][TeDbgWinRaise]::SetWindowPos($script:found, [IntPtr]::new(-1), $x, $y, $w, $h, 0x0040)
+    [void][TeDbgWinRaise]::SetWindowPos(
+      $script:found,
+      [IntPtr]::new(-1),
+      $wa.X, $wa.Y, $wa.Width, $wa.Height,
+      0x0040
+    )
     Start-Sleep -Milliseconds 150
     [void][TeDbgWinRaise]::SetWindowPos($script:found, [IntPtr]::new(-2), 0, 0, 0, 0, 0x0003 -bor 0x0040)
     [void][TeDbgWinRaise]::SetForegroundWindow($script:found)
@@ -251,24 +269,101 @@ $script:isCustomMax = $false
 $script:opacitySaveTimer = $null
 
 function Get-DebugWindowSettings {
-  $s = @{ opacity = $script:defaultOpacity }
+  $s = @{
+    opacity = $script:defaultOpacity
+    monitorDevice = $null
+    maximized = $true
+    restoreX = $null
+    restoreY = $null
+    restoreW = $null
+    restoreH = $null
+  }
   try {
     if (Test-Path -LiteralPath $settingsPath) {
       $j = Get-Content -LiteralPath $settingsPath -Raw -ErrorAction Stop | ConvertFrom-Json
       if ($null -ne $j.opacity) { $s.opacity = [double]$j.opacity }
+      if ($j.monitorDevice) { $s.monitorDevice = [string]$j.monitorDevice }
+      if ($null -ne $j.maximized) { $s.maximized = [bool]$j.maximized }
+      if ($null -ne $j.restoreX) { $s.restoreX = [int]$j.restoreX }
+      if ($null -ne $j.restoreY) { $s.restoreY = [int]$j.restoreY }
+      if ($null -ne $j.restoreW) { $s.restoreW = [int]$j.restoreW }
+      if ($null -ne $j.restoreH) { $s.restoreH = [int]$j.restoreH }
     }
   } catch {}
   return $s
 }
 
-function Save-DebugWindowSettings([double]$OpacityValue) {
+function Resolve-DebugScreen {
+  param(
+    [string]$DeviceName,
+    [int]$HintX = [int]::MinValue,
+    [int]$HintY = [int]::MinValue
+  )
+  $screens = [System.Windows.Forms.Screen]::AllScreens
+  if ($DeviceName) {
+    $match = $screens | Where-Object { $_.DeviceName -eq $DeviceName } | Select-Object -First 1
+    if ($match) { return $match }
+  }
+  if ($HintX -ne [int]::MinValue -and $HintY -ne [int]::MinValue) {
+    return [System.Windows.Forms.Screen]::FromPoint(
+      (New-Object System.Drawing.Point $HintX, $HintY)
+    )
+  }
+  return [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
+}
+
+function Save-DebugWindowSettings {
+  param(
+    [double]$OpacityValue = -1,
+    [string]$MonitorDevice = $null,
+    [object]$Maximized = $null,
+    [object]$RestoreBounds = $null
+  )
   try {
+    $cur = Get-DebugWindowSettings
+    if ($OpacityValue -ge 0) { $cur.opacity = [Math]::Round($OpacityValue, 2) }
+    if ($null -ne $MonitorDevice -and $MonitorDevice -ne "") {
+      $cur.monitorDevice = $MonitorDevice
+    }
+    if ($null -ne $Maximized) { $cur.maximized = [bool]$Maximized }
+    if ($RestoreBounds) {
+      $cur.restoreX = [int]$RestoreBounds.X
+      $cur.restoreY = [int]$RestoreBounds.Y
+      $cur.restoreW = [int]$RestoreBounds.Width
+      $cur.restoreH = [int]$RestoreBounds.Height
+    }
     $dir = Split-Path -Parent $settingsPath
     if (-not (Test-Path -LiteralPath $dir)) {
       New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
-    $payload = @{ opacity = [Math]::Round($OpacityValue, 2) } | ConvertTo-Json -Compress
+    $payload = @{
+      opacity = [Math]::Round([double]$cur.opacity, 2)
+      monitorDevice = $cur.monitorDevice
+      maximized = [bool]$cur.maximized
+      restoreX = $cur.restoreX
+      restoreY = $cur.restoreY
+      restoreW = $cur.restoreW
+      restoreH = $cur.restoreH
+    } | ConvertTo-Json -Compress
     Set-Content -LiteralPath $settingsPath -Value $payload -Encoding utf8
+  } catch {}
+}
+
+function Persist-DebugWindowPlacement {
+  try {
+    if (-not $form -or $form.IsDisposed) { return }
+    $screen = [System.Windows.Forms.Screen]::FromControl($form)
+    $rb = $null
+    if ($script:isCustomMax -and $script:restoreBounds) {
+      $rb = $script:restoreBounds
+    } elseif (-not $script:isCustomMax) {
+      $rb = $form.Bounds
+    }
+    Save-DebugWindowSettings `
+      -OpacityValue ([double]$form.Opacity) `
+      -MonitorDevice $screen.DeviceName `
+      -Maximized $script:isCustomMax `
+      -RestoreBounds $rb
   } catch {}
 }
 
@@ -278,25 +373,32 @@ function Clamp-Opacity([double]$v) {
   return $v
 }
 
+function Push-OpacityToWeb([int]$Pct) {
+  try {
+    if ($webview -and $webview.CoreWebView2) {
+      $n = [Math]::Max(40, [Math]::Min(100, $Pct))
+      $js = "window.__teSetOpacity && window.__teSetOpacity($n);"
+      [void]$webview.CoreWebView2.ExecuteScriptAsync($js)
+    }
+  } catch {}
+}
+
 function Set-WindowOpacity {
   param(
     [double]$Value,
-    [switch]$FromTrack,
-    [switch]$Persist
+    [switch]$Persist,
+    [switch]$SyncWeb
   )
   $v = Clamp-Opacity $Value
   $form.Opacity = $v
   $pct = [int][Math]::Round($v * 100)
-  if ($script:opacityLabel) { $script:opacityLabel.Text = "$pct%" }
-  if ($script:opacityTrack -and -not $FromTrack) {
-    $script:opacityTrack.Value = $pct
-  }
+  if ($SyncWeb) { Push-OpacityToWeb $pct }
   if ($Persist) {
     if ($script:opacitySaveTimer) {
       $script:opacitySaveTimer.Stop()
       $script:opacitySaveTimer.Start()
     } else {
-      Save-DebugWindowSettings $v
+      Persist-DebugWindowPlacement
     }
   }
 }
@@ -308,17 +410,41 @@ if ($Opacity -ge 0) {
   $script:windowOpacity = Clamp-Opacity ([double]$saved.opacity)
 }
 
-# Place on the monitor under the cursor (fallback: primary), centered.
-$cursorScreen = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
-$wa = $cursorScreen.WorkingArea
+# Prefer last monitor; fall back to cursor screen. Always launch maximized there.
+$hintX = if ($null -ne $saved.restoreX) { [int]$saved.restoreX } else { [int]::MinValue }
+$hintY = if ($null -ne $saved.restoreY) { [int]$saved.restoreY } else { [int]::MinValue }
+$targetScreen = Resolve-DebugScreen -DeviceName $saved.monitorDevice -HintX $hintX -HintY $hintY
+$wa = $targetScreen.WorkingArea
+$startMaximized = $true
+
 $initW = [Math]::Min($Width, [Math]::Max(720, $wa.Width - 80))
 $initH = [Math]::Min($Height, [Math]::Max(480, $wa.Height - 80))
 $initX = $wa.X + [Math]::Max(0, [int](($wa.Width - $initW) / 2))
 $initY = $wa.Y + [Math]::Max(0, [int](($wa.Height - $initH) / 2))
-# Allow explicit -Left/-Top only when both differ from defaults (manual placement).
+if ($null -ne $saved.restoreW -and $null -ne $saved.restoreH -and
+    $saved.restoreW -ge 720 -and $saved.restoreH -ge 480) {
+  $initW = [Math]::Min([int]$saved.restoreW, $wa.Width)
+  $initH = [Math]::Min([int]$saved.restoreH, $wa.Height)
+  if ($null -ne $saved.restoreX -and $null -ne $saved.restoreY) {
+    $initX = [int]$saved.restoreX
+    $initY = [int]$saved.restoreY
+    # Keep restore rect on the target monitor's working area.
+    if ($initX -lt $wa.X -or $initX -gt ($wa.Right - 80)) {
+      $initX = $wa.X + [Math]::Max(0, [int](($wa.Width - $initW) / 2))
+    }
+    if ($initY -lt $wa.Y -or $initY -gt ($wa.Bottom - 80)) {
+      $initY = $wa.Y + [Math]::Max(0, [int](($wa.Height - $initH) / 2))
+    }
+  } else {
+    $initX = $wa.X + [Math]::Max(0, [int](($wa.Width - $initW) / 2))
+    $initY = $wa.Y + [Math]::Max(0, [int](($wa.Height - $initH) / 2))
+  }
+}
+# Explicit -Left/-Top: place there without forcing maximize.
 if ($PSBoundParameters.ContainsKey("Left") -or $PSBoundParameters.ContainsKey("Top")) {
   $initX = $Left
   $initY = $Top
+  $startMaximized = $false
 }
 
 $form = New-Object System.Windows.Forms.Form
@@ -339,16 +465,29 @@ $form.Add_HandleCreated({
   [TeDbgWin]::EnableFrostedGlass($form.Handle)
 })
 
+$script:startMaximized = $startMaximized
+$script:targetScreen = $targetScreen
+$script:initX = $initX
+$script:initY = $initY
+$script:initW = $initW
+$script:initH = $initH
+
 $form.Add_Shown({
   [TeDbgWin]::EnableFrostedGlass($form.Handle)
   Set-WindowOpacity -Value $script:windowOpacity
   $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+  if ($script:startMaximized) {
+    $script:restoreBounds = New-Object System.Drawing.Rectangle `
+      $script:initX, $script:initY, $script:initW, $script:initH
+    Maximize-OnScreen $script:targetScreen
+  }
   $form.Show()
   $form.Activate()
   $form.BringToFront()
   [void][TeDbgWin]::ShowWindow($form.Handle, 9) # SW_RESTORE
   [void][TeDbgWin]::BringWindowToTop($form.Handle)
   [void][TeDbgWin]::SetForegroundWindow($form.Handle)
+  Persist-DebugWindowPlacement
   # Stay topmost briefly so a hidden-console launch is not buried, then release.
   $script:teTopTimer = New-Object System.Windows.Forms.Timer
   $script:teTopTimer.Interval = 800
@@ -367,8 +506,32 @@ $form.Add_Shown({
   $script:opacitySaveTimer.Interval = 400
   $script:opacitySaveTimer.Add_Tick({
     $script:opacitySaveTimer.Stop()
-    Save-DebugWindowSettings ([double]$form.Opacity)
+    Persist-DebugWindowPlacement
   })
+
+  # Debounced persist after move/resize settles.
+  $script:placeSaveTimer = New-Object System.Windows.Forms.Timer
+  $script:placeSaveTimer.Interval = 500
+  $script:placeSaveTimer.Add_Tick({
+    $script:placeSaveTimer.Stop()
+    Persist-DebugWindowPlacement
+  })
+})
+
+$form.Add_LocationChanged({
+  if ($script:placeSaveTimer) {
+    $script:placeSaveTimer.Stop()
+    $script:placeSaveTimer.Start()
+  }
+})
+$form.Add_SizeChanged({
+  if ($script:placeSaveTimer) {
+    $script:placeSaveTimer.Stop()
+    $script:placeSaveTimer.Start()
+  }
+})
+$form.Add_FormClosing({
+  Persist-DebugWindowPlacement
 })
 
 function Start-HitDrag([int]$ht) {
@@ -384,6 +547,8 @@ function Maximize-OnScreen([System.Windows.Forms.Screen]$screen) {
   $wa = $screen.WorkingArea
   $form.Bounds = $wa
   $script:isCustomMax = $true
+  $script:targetScreen = $screen
+  Persist-DebugWindowPlacement
 }
 
 function Restore-WindowSize {
@@ -393,6 +558,7 @@ function Restore-WindowSize {
     $form.Bounds = New-Object System.Drawing.Rectangle $Left, $Top, $Width, $Height
   }
   $script:isCustomMax = $false
+  Persist-DebugWindowPlacement
 }
 
 function Show-WindowMenu {
@@ -431,7 +597,7 @@ function Show-WindowMenu {
     $item.Tag = $pct
     $item.Add_Click({
       param($sender, $e)
-      Set-WindowOpacity -Value (([double]$sender.Tag) / 100.0) -Persist
+      Set-WindowOpacity -Value (([double]$sender.Tag) / 100.0) -Persist -SyncWeb
     }.GetNewClosure())
     [void]$opacityMenu.DropDownItems.Add($item)
   }
@@ -566,55 +732,6 @@ $btnMax.Add_Click({
 $btnMax.Add_MouseEnter({ $btnMax.BackColor = [System.Drawing.Color]::FromArgb(90, 42, 51, 64) })
 $btnMax.Add_MouseLeave({ $btnMax.BackColor = $chromeBtnBg })
 
-# Alpha transparency slider (40%–100%), saved to %APPDATA%\tiny-engineer\debug-window.json
-$opacityPanel = New-Object System.Windows.Forms.Panel
-$opacityPanel.Width = 168
-$opacityPanel.Dock = [System.Windows.Forms.DockStyle]::Right
-$opacityPanel.BackColor = [System.Drawing.Color]::FromArgb(140, 18, 26, 36)
-$opacityPanel.Cursor = [System.Windows.Forms.Cursors]::Default
-$opacityPanel.Padding = New-Object System.Windows.Forms.Padding 4, 2, 4, 2
-
-$script:opacityLabel = New-Object System.Windows.Forms.Label
-$script:opacityLabel.Text = ("{0}%" -f [int][Math]::Round($script:windowOpacity * 100))
-$script:opacityLabel.Width = 38
-$script:opacityLabel.Dock = [System.Windows.Forms.DockStyle]::Right
-$script:opacityLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
-$script:opacityLabel.ForeColor = [System.Drawing.Color]::FromArgb(180, 200, 220)
-$script:opacityLabel.Font = New-Object System.Drawing.Font "Segoe UI", 8.5
-$script:opacityLabel.Cursor = [System.Windows.Forms.Cursors]::Default
-
-$alphaCaption = New-Object System.Windows.Forms.Label
-$alphaCaption.Text = "α"
-$alphaCaption.Width = 16
-$alphaCaption.Dock = [System.Windows.Forms.DockStyle]::Left
-$alphaCaption.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
-$alphaCaption.ForeColor = [System.Drawing.Color]::FromArgb(139, 155, 176)
-$alphaCaption.Font = New-Object System.Drawing.Font "Segoe UI", 9
-
-$script:opacityTrack = New-Object System.Windows.Forms.TrackBar
-$script:opacityTrack.Minimum = [int]($script:minOpacity * 100)
-$script:opacityTrack.Maximum = [int]($script:maxOpacity * 100)
-$script:opacityTrack.Value = [int][Math]::Round($script:windowOpacity * 100)
-$script:opacityTrack.TickStyle = [System.Windows.Forms.TickStyle]::None
-$script:opacityTrack.AutoSize = $false
-$script:opacityTrack.Height = 28
-$script:opacityTrack.Dock = [System.Windows.Forms.DockStyle]::Fill
-$script:opacityTrack.BackColor = [System.Drawing.Color]::FromArgb(22, 30, 40)
-$script:opacityTrack.Cursor = [System.Windows.Forms.Cursors]::Hand
-$script:opacityTrack.Add_Scroll({
-  Set-WindowOpacity -Value (([double]$script:opacityTrack.Value) / 100.0) -FromTrack -Persist
-})
-$script:opacityTrack.Add_MouseUp({
-  param($s, $e)
-  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-    Set-WindowOpacity -Value (([double]$script:opacityTrack.Value) / 100.0) -FromTrack -Persist
-  }
-})
-
-$opacityPanel.Controls.Add($script:opacityTrack)
-$opacityPanel.Controls.Add($script:opacityLabel)
-$opacityPanel.Controls.Add($alphaCaption)
-
 $dragHandler = {
   param($s, $e)
   if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
@@ -648,7 +765,6 @@ $topBar.Controls.Add($title)
 $topBar.Controls.Add($btnClose)
 $topBar.Controls.Add($btnMax)
 $topBar.Controls.Add($btnMin)
-$topBar.Controls.Add($opacityPanel)
 
 $webview = New-Object Microsoft.Web.WebView2.WinForms.WebView2
 $webview.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -669,7 +785,9 @@ $form.Add_KeyDown({
 })
 
 # Right-click menu + frosted glass page chrome (transparent WebView over acrylic).
-$bootJs = @'
+# Inject saved window opacity so the in-page α slider matches the host.
+$bootOpacity = ([Math]::Round((Clamp-Opacity $script:windowOpacity) * 100) / 100.0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+$bootJs = "window.__teWindowOpacity = $bootOpacity;`n" + @'
 (() => {
   if (window.__teDbgChrome) return;
   window.__teDbgChrome = true;
@@ -693,10 +811,6 @@ $bootJs = @'
       overflow: hidden !important;
       background: transparent !important;
     }
-    body::before {
-      width: 100vw !important;
-      height: 100vh !important;
-    }
     * {
       scrollbar-width: none !important;
       -ms-overflow-style: none !important;
@@ -710,6 +824,8 @@ $bootJs = @'
       content: "";
       position: fixed;
       inset: 0;
+      width: 100% !important;
+      height: 100% !important;
       z-index: -1;
       pointer-events: none;
       background:
@@ -718,7 +834,6 @@ $bootJs = @'
       backdrop-filter: blur(28px) saturate(1.25);
       -webkit-backdrop-filter: blur(28px) saturate(1.25);
     }
-    .app { background: transparent; }
     .glass, .card, .stage, .hero-answer, .turn-chip {
       background: rgba(12, 22, 38, 0.42) !important;
       border-color: rgba(70, 180, 255, 0.28) !important;
@@ -796,6 +911,11 @@ try {
       switch ($obj.type) {
         "contextmenu" { Show-WindowMenu $null }
         "close" { $form.Close() }
+        "opacity" {
+          if ($null -ne $obj.value) {
+            Set-WindowOpacity -Value ([double]$obj.value) -Persist
+          }
+        }
       }
     } catch {}
   })
