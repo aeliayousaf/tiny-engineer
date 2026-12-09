@@ -25,9 +25,13 @@ namespace {
 constexpr size_t kPlayPrefixLen = sizeof("/play/") - 1;
 constexpr uint32_t kChunkedIdleMs = 30000;
 constexpr size_t kChunkReadMax = 512;
-// One eye redraw can take longer than a 256-sample batch (~12 ms). wavStreamUpdate
-// writes ~70 ms before yielding so the I2S DMA does not underrun into silence.
-constexpr size_t kSamplesPerTick = 1536;
+// One eye redraw can take longer than a 256-sample batch (~12 ms). Hold ~140 ms
+// of PCM before yielding so the shallow I2S DMA does not underrun (crackle/jitter).
+constexpr size_t kSamplesPerTick = 3072;
+// Prime ~180 ms into the DMA/write path before the first eye/servo tick so brief
+// Wi-Fi stalls at clip start do not click.
+constexpr size_t kPrebufferSamples = 3969;
+constexpr size_t kPrebufferCap = 8192;
 
 // One POST /play request. loop() is blocked while the body streams, so the
 // session runs tickRobot() between speaker writes.
@@ -36,6 +40,8 @@ public:
   void begin(WebServer& server) {
     parser_.reset();
     started_ = false;
+    primed_ = false;
+    prebufLen_ = 0;
     sinceTick_ = 0;
     heldBusy_ = false;
     preempted_ = false;
@@ -98,6 +104,10 @@ public:
     // partial batch through onPcm and start the animation before the 400.
     if (!refusal_) {
       parser_->finish();
+      // Short clips may never reach kPrebufferSamples — flush what we held.
+      if (!preempted_ && !playAbortRequested() && !primed_ && prebufLen_ > 0) {
+        flushPrebuffer_(millis());
+      }
       // The last batch is delivered inside finish(). A press there sets
       // preempted_ after the check above, and must still answer 409.
       if (preempted_ || playAbortRequested()) {
@@ -181,33 +191,22 @@ public:
       return;
     }
 
-    const uint32_t now = millis();
-
-    if (!started_) {
-      // The format is known good by now, so the robot only moves for clips it can play.
-      started_ = true;
-      previous_ = getAnimation();
-      if (animation_ == AnimationId::Talking) {
-        audioMotionBegin(now);
+    size_t offset = 0;
+    if (!primed_) {
+      while (offset < count && prebufLen_ < kPrebufferSamples && prebufLen_ < kPrebufferCap) {
+        prebuf_[prebufLen_++] = samples[offset++];
       }
-      setAnimationImmediately(animation_);
-      // One bump per clip — not every PCM chunk — so ambient SFX cannot keep
-      // resetting the idle sleep clock for the whole stream.
-      noteActivity(now);
+      if (prebufLen_ >= kPrebufferSamples || prebufLen_ >= kPrebufferCap) {
+        flushPrebuffer_(millis());
+      } else if (offset >= count) {
+        pushButtonPoll();
+        return;
+      }
     }
 
-    if (animation_ == AnimationId::Talking) {
-      audioMotionFeed(samples, count, now);
+    if (offset < count) {
+      writePcm_(samples + offset, count - offset, millis());
     }
-
-    writeMonoToSpeaker(samples, count);
-    pushButtonPoll();
-    sinceTick_ += count;
-    if (sinceTick_ < kSamplesPerTick) {
-      return;
-    }
-    sinceTick_ = 0;
-    tickRobot();
   }
 
 private:
@@ -215,12 +214,59 @@ private:
   AnimationId animation_ = AnimationId::Talking;
   AnimationId previous_ = AnimationId::None;
   bool started_ = false;
+  bool primed_ = false;
+  int16_t prebuf_[kPrebufferCap]{};
+  size_t prebufLen_ = 0;
   size_t sinceTick_ = 0;
   bool heldBusy_ = false;
   bool preempted_ = false;
   bool silent_ = false;
   bool stopClient_ = false;
   std::optional<Refusal> refusal_;
+
+  void ensureStarted_(uint32_t now) {
+    if (started_) {
+      return;
+    }
+    // The format is known good by now, so the robot only moves for clips it can play.
+    started_ = true;
+    previous_ = getAnimation();
+    if (animation_ == AnimationId::Talking) {
+      audioMotionBegin(now);
+    }
+    setAnimationImmediately(animation_);
+    // One bump per clip — not every PCM chunk — so ambient SFX cannot keep
+    // resetting the idle sleep clock for the whole stream.
+    noteActivity(now);
+  }
+
+  void writePcm_(const int16_t* samples, size_t count, uint32_t now) {
+    ensureStarted_(now);
+    if (animation_ == AnimationId::Talking) {
+      audioMotionFeed(samples, count, now);
+    }
+    writeMonoToSpeaker(samples, count);
+    pushButtonPoll();
+    sinceTick_ += count;
+    while (sinceTick_ >= kSamplesPerTick) {
+      sinceTick_ -= kSamplesPerTick;
+      tickRobotPlay();
+      pushButtonPoll();
+      if (preempted_ || playAbortRequested()) {
+        return;
+      }
+    }
+  }
+
+  void flushPrebuffer_(uint32_t now) {
+    if (prebufLen_ == 0) {
+      primed_ = true;
+      return;
+    }
+    primed_ = true;
+    writePcm_(prebuf_, prebufLen_, now);
+    prebufLen_ = 0;
+  }
 
   void releaseBusy_() {
     if (heldBusy_) {
@@ -267,7 +313,7 @@ void PlaySession::readChunked(NetworkClient& client) {
     if (avail <= 0) {
       micPoll();
       pushButtonPoll();
-      tickRobot();
+      tickRobotPlay();
       if (preempted_ || playAbortRequested()) {
         break;
       }
@@ -288,7 +334,7 @@ void PlaySession::readChunked(NetworkClient& client) {
     micPoll();
     pushButtonPoll();
     if (room == 0) {
-      tickRobot();
+      tickRobotPlay();
       if (preempted_ || playAbortRequested()) {
         break;
       }

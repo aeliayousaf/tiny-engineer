@@ -35,3 +35,18 @@ void tickRobot() {
   // for the whole streamed clip, so marquee + backlight fades stall otherwise.
   lcd1602Poll();
 }
+
+void tickRobotPlay() {
+  const uint32_t now = millis();
+  // No pollWifi / provisioning OLED / sleep: Wi-Fi reconnect work mid-clip is a
+  // common cause of intermittent crackle (I2S DMA underrun).
+  oledOverlayPoll(now);
+  eyesUpdateIdleEvil(now);
+  updateAnimation();
+  if (wavStreamIsActive() && !animationDrivesWavStream(getAnimation())) {
+    wavStreamUpdate();
+  }
+  updateRgb(now);
+  pollServoPoseSave();
+  lcd1602Poll();
+}

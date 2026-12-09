@@ -539,7 +539,7 @@ function Get-ChatterStatePath {
 function Read-ChatterState {
   $path = Get-ChatterStatePath
   if (-not (Test-Path -LiteralPath $path)) {
-    return @{ lastSpeakUnix = 0; lastAnim = ""; checkingFilesStep = 0 }
+    return @{ lastSpeakUnix = 0; lastAnim = ""; checkingFilesStep = 0; lastContentKey = "" }
   }
   try {
     $s = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
@@ -547,10 +547,11 @@ function Read-ChatterState {
       lastSpeakUnix = [int64]$s.lastSpeakUnix
       lastAnim = [string]$s.lastAnim
       checkingFilesStep = $(if ($null -ne $s.checkingFilesStep) { [int]$s.checkingFilesStep } else { 0 })
+      lastContentKey = $(if ($null -ne $s.lastContentKey) { [string]$s.lastContentKey } else { "" })
     }
   }
   catch {
-    return @{ lastSpeakUnix = 0; lastAnim = ""; checkingFilesStep = 0 }
+    return @{ lastSpeakUnix = 0; lastAnim = ""; checkingFilesStep = 0; lastContentKey = "" }
   }
 }
 
@@ -565,9 +566,52 @@ function Write-ChatterState([hashtable]$State) {
       lastSpeakUnix = [int64]$State.lastSpeakUnix
       lastAnim = [string]$State.lastAnim
       checkingFilesStep = [int]$State.checkingFilesStep
+      lastContentKey = [string]$State.lastContentKey
     } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding utf8
   }
   catch {}
+}
+
+function Get-ChatterLockPath {
+  return (Join-Path $env:APPDATA "tiny-engineer\chatter.lock")
+}
+
+# Exclusive lock so parallel Cursor hooks cannot both pass the speak gap check.
+function Enter-ChatterLock {
+  $lockPath = Get-ChatterLockPath
+  $dir = Split-Path -Parent $lockPath
+  if (-not (Test-Path -LiteralPath $dir)) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  }
+  for ($i = 0; $i -lt 40; $i++) {
+    try {
+      return [System.IO.File]::Open(
+        $lockPath,
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+      )
+    }
+    catch {
+      Start-Sleep -Milliseconds 25
+    }
+  }
+  return $null
+}
+
+function Get-SpeakContentKey([string]$Text) {
+  if ([string]::IsNullOrWhiteSpace($Text)) { return "" }
+  $norm = ($Text.ToLowerInvariant() -replace '\s+', ' ').Trim()
+  if ($norm.Length -gt 96) { $norm = $norm.Substring(0, 96) }
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($norm)
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hash = $sha.ComputeHash($bytes)
+    return ([System.BitConverter]::ToString($hash)).Replace("-", "").Substring(0, 16)
+  }
+  finally {
+    $sha.Dispose()
+  }
 }
 
 function Mark-ChatterCooldown([string]$Anim) {
@@ -1112,40 +1156,60 @@ function Start-IdleFartSchedule {
   ) | Out-Null
 }
 
-function Should-Chatter([string]$anim, [switch]$Force) {
+function Should-Chatter([string]$anim, [switch]$Force, [string]$ContentKey = "") {
   if (-not $lines.ContainsKey($anim) -and -not $Force) { return $false }
   if (-not $chance.ContainsKey($anim) -and -not $Force) { return $false }
-  $work = Read-AnimState
-  # Brief mute after a typing pose starts so the first clicks land before TTS.
-  if (-not $Force -and $work.lastAnim -eq "typing" -and $anim -ne "typing") {
+
+  $lockStream = Enter-ChatterLock
+  # Fail closed for speak: without the lock, parallel hooks race and double-talk.
+  if ($null -eq $lockStream) { return $false }
+  try {
+    $work = Read-AnimState
+    # Brief mute after a typing pose starts so the first clicks land before TTS.
+    if (-not $Force -and $work.lastAnim -eq "typing" -and $anim -ne "typing") {
+      $nowEarly = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      if (($nowEarly - [int64]$work.lastUnix) -lt 4) { return $false }
+    }
+
+    $state = Read-ChatterState
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    if (($now - [int64]$work.lastUnix) -lt 4) { return $false }
-  }
+    # Thoughts can speak a bit more often than generic chatter.
+    $gap = if ($Force) { [Math]::Max(6, [int]($minGapSec * 0.6)) } else { $minGapSec }
+    if (($now - [int64]$state.lastSpeakUnix) -lt $gap) { return $false }
 
-  $state = Read-ChatterState
-  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  # Thoughts can speak a bit more often than generic chatter.
-  $gap = if ($Force) { [Math]::Max(6, [int]($minGapSec * 0.6)) } else { $minGapSec }
-  if (($now - [int64]$state.lastSpeakUnix) -lt $gap) { return $false }
+    # Same thought / line fingerprint within a short window = Cursor double-fired.
+    if ($ContentKey -and $state.lastContentKey -eq $ContentKey -and
+      (($now - [int64]$state.lastSpeakUnix) -lt [Math]::Max(20, $gap * 2))) {
+      return $false
+    }
 
-  # Mid checking-files sequence: keep going once started (still rate-limited).
-  if ($anim -eq "reading" -and [int]$state.checkingFilesStep -ge 1 -and [int]$state.checkingFilesStep -le 2) {
+    # Mid checking-files sequence: keep going once started (still rate-limited).
+    if ($anim -eq "reading" -and [int]$state.checkingFilesStep -ge 1 -and [int]$state.checkingFilesStep -le 2) {
+      if ($ContentKey) { $state.lastContentKey = $ContentKey }
+      $state.lastSpeakUnix = $now
+      $state.lastAnim = $anim
+      Write-ChatterState $state
+      return $true
+    }
+
+    if (-not $Force) {
+      $roll = Get-Random -Minimum 1 -Maximum 101
+      if ($roll -gt [int]$chance[$anim]) { return $false }
+    }
+
+    $state.lastSpeakUnix = $now
+    $state.lastAnim = $anim
+    if ($ContentKey) { $state.lastContentKey = $ContentKey }
+    if ($anim -ne "reading") {
+      $state.checkingFilesStep = 0
+    }
+    Write-ChatterState $state
+
     return $true
   }
-
-  if (-not $Force) {
-    $roll = Get-Random -Minimum 1 -Maximum 101
-    if ($roll -gt [int]$chance[$anim]) { return $false }
+  finally {
+    $lockStream.Dispose()
   }
-
-  $state.lastSpeakUnix = $now
-  $state.lastAnim = $anim
-  if ($anim -ne "reading") {
-    $state.checkingFilesStep = 0
-  }
-  Write-ChatterState $state
-
-  return $true
 }
 
 # 1) Read hook payload
@@ -1246,7 +1310,8 @@ if ($anim) {
 if ($hookName -eq "afterAgentThought") {
   $thought = Get-ThoughtText $event
   if (-not [string]::IsNullOrWhiteSpace($thought)) {
-    if (Should-Chatter "thinking" -Force) {
+    $thoughtKey = Get-SpeakContentKey $thought
+    if (Should-Chatter "thinking" -Force -ContentKey $thoughtKey) {
       $line = Get-SmartOrCannedLine -Stage "thinking" -Event $event -Tool $toolName
       if ($line) {
         Cancel-IdleFart

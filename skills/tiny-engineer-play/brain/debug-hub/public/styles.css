@@ -691,12 +691,13 @@ button:hover {
     minmax(300px, 1.55fr)
     minmax(180px, 0.9fr);
   grid-template-rows:
-    minmax(0, 1fr)
-    minmax(0, 0.85fr)
-    minmax(0, 0.85fr)
-    minmax(0, 0.95fr)
-    minmax(0, 0.95fr)
-    minmax(0, 0.7fr);
+    /* Tall enough for ~118px gauges + title without clipping */
+    minmax(10.5rem, 1.05fr)
+    minmax(0, 0.62fr)
+    minmax(0, 0.66fr)
+    minmax(0, 0.68fr)
+    minmax(0, 1.1fr)
+    minmax(0, 1.18fr);
   grid-template-areas:
     "machine  gauges   hero     spend"
     "machine  source   hero     spend"
@@ -709,7 +710,20 @@ button:hover {
 }
 
 .machine-card { grid-area: machine; }
-.gauges-card { grid-area: gauges; }
+.gauges-card {
+  grid-area: gauges;
+  gap: 0.28rem;
+  /* Keep title + rings inside the cell; size gauges by height so they don't
+     overflow upward into the heading when the row is short. */
+  overflow: hidden;
+}
+
+.gauges-card h2 {
+  line-height: 1.45;
+  margin-bottom: 0.15rem;
+  padding-top: 0.08rem;
+  flex-shrink: 0;
+}
 .source-card { grid-area: source; }
 .totals-card { grid-area: today; }
 .week-card { grid-area: week; }
@@ -763,6 +777,99 @@ html[data-theme="mono"] .history-total strong {
   text-shadow: 0 0 12px rgba(94, 240, 255, 0.55);
 }
 
+.spend-graph-wrap {
+  flex: 0 0 auto;
+  margin: 0 0 0.55rem;
+  padding: 0.4rem 0.45rem 0.35rem;
+  border-radius: 8px;
+  border: 1px solid rgba(80, 170, 230, 0.22);
+  background: rgba(6, 14, 26, 0.45);
+}
+
+.spend-graph-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.25rem;
+}
+
+.spend-graph-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.58rem;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.spend-graph-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.spend-graph-legend .lg-gpt {
+  background: var(--gauge-tok, #7dd3fc);
+  box-shadow: 0 0 6px rgba(125, 211, 252, 0.5);
+}
+
+.spend-graph-legend .lg-el {
+  background: var(--gauge-el, #5ef0ff);
+  box-shadow: 0 0 6px rgba(94, 240, 255, 0.5);
+}
+
+.spend-graph {
+  display: block;
+  width: 100%;
+  height: 64px;
+  overflow: visible;
+}
+
+.spend-graph .sg-base {
+  stroke: rgba(94, 200, 255, 0.22);
+  stroke-width: 1;
+}
+
+.spend-graph .sg-el {
+  fill: rgba(94, 240, 255, 0.55);
+}
+
+.spend-graph .sg-gpt {
+  fill: rgba(56, 189, 248, 0.75);
+}
+
+.spend-graph .sg-empty {
+  fill: rgba(80, 120, 160, 0.25);
+}
+
+.spend-graph .sg-total {
+  fill: none;
+  stroke: rgba(224, 251, 255, 0.85);
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 3px rgba(94, 240, 255, 0.45));
+}
+
+.spend-graph-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.35rem;
+  margin-top: 0.2rem;
+  font-size: 0.55rem;
+  color: var(--muted);
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+.spend-graph-axis span:nth-child(2) {
+  text-align: center;
+  color: var(--accent);
+  opacity: 0.85;
+}
+
 .bento > * {
   min-width: 0;
   min-height: 0;
@@ -805,13 +912,20 @@ html[data-theme="mono"] .history-total strong {
 .machine-gauges {
   display: flex;
   justify-content: space-evenly;
+  align-items: center;
   gap: 0.35rem;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 118px;
+  overflow: hidden;
 }
 
 .machine-gauges .gauge {
-  max-width: 108px;
-  width: min(108px, 34%);
+  height: min(100%, 108px);
+  width: auto;
+  max-width: min(108px, 32%);
+  aspect-ratio: 1;
+  flex: 0 1 auto;
 }
 
 .machine-gauges .gauge[data-mgauge="cpu"] .value,
@@ -1113,19 +1227,23 @@ html[data-theme="mono"] .history-total strong {
   display: flex;
   justify-content: space-evenly;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.35rem;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 0.25rem 0;
+  max-height: 100%;
+  padding: 0.1rem 0 0.2rem;
+  overflow: hidden;
 }
 
 .gauge {
   position: relative;
-  width: min(118px, 34%);
+  /* Prefer height budget from the card row so rings stay below the title. */
+  height: min(100%, 112px);
+  width: auto;
   aspect-ratio: 1;
-  flex: 1 1 0;
-  max-width: 128px;
-  margin: 0 auto;
+  flex: 0 1 auto;
+  max-width: min(112px, 32%);
+  margin: 0;
 }
 
 .gauge-ring {
@@ -1529,12 +1647,22 @@ html[data-theme="mono"] .gauge-ring .hud-node {
   white-space: nowrap;
 }
 
+.hero-answer-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.45rem;
+  align-items: stretch;
+  min-width: 0;
+  min-height: 0;
+  max-height: 100%;
+}
+
 .hero-answer {
   min-width: 0;
   min-height: 0;
   max-height: 100%;
   overflow: auto;
-  padding: 0.4rem 0.6rem;
+  padding: 0.4rem 0.55rem;
   border-radius: 10px;
   border: 1px solid rgba(80, 180, 255, 0.2);
   background: rgba(8, 18, 32, 0.35);
@@ -1546,6 +1674,39 @@ html[data-theme="mono"] .gauge-ring .hud-node {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.hero-total {
+  flex: 0 0 auto;
+  min-width: 4.6rem;
+  max-width: 5.6rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 10px;
+  border: 1px solid rgba(80, 180, 255, 0.2);
+  background: rgba(8, 18, 32, 0.35);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  text-align: right;
+}
+
+.hero-total .qa-label {
+  margin-bottom: 0.15rem;
+}
+
+.hero-total p {
+  margin: 0;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.hero-total.live p {
+  color: var(--active);
 }
 
 .flow {
@@ -2591,6 +2752,9 @@ html[data-theme="mono"] .turn-chip .cost-total {
   }
   .hero-body {
     grid-template-columns: 72px 1fr;
+  }
+  .hero-total {
+    min-width: 4.2rem;
   }
   .stage {
     max-height: none;

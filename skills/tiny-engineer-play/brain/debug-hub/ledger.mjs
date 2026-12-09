@@ -12,7 +12,8 @@ const LEDGER_PATH = path.join(
   "debug-spend.json"
 );
 
-const MAX_ENTRIES = 120;
+const MAX_ENTRIES = 400;
+const KEEP_DAYS = 90;
 
 function emptyBucket() {
   return {
@@ -28,7 +29,7 @@ function emptyBucket() {
   };
 }
 
-function dayKey(ms = Date.now()) {
+export function dayKey(ms = Date.now()) {
   const d = new Date(ms);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -100,11 +101,11 @@ function sumDays(days, keys) {
       merged.chatgpt.calls += Number(b.chatgpt.calls) || 0;
     }
     if (b.elevenlabs) {
-      merged.elevenlabs.characters += Number(b.elevenlabs.characters) || 0;
-      merged.elevenlabs.character_cost +=
-        Number(b.elevenlabs.character_cost) || 0;
-      merged.elevenlabs.usd += Number(b.elevenlabs.usd) || 0;
-      merged.elevenlabs.calls += Number(b.elevenlabs.calls) || 0;
+      const el = normalizeBucket(b).elevenlabs;
+      merged.elevenlabs.characters += el.characters;
+      merged.elevenlabs.character_cost += el.character_cost;
+      merged.elevenlabs.usd += el.usd;
+      merged.elevenlabs.calls += el.calls;
     }
     if (b.openai_tts) {
       merged.openai_tts.characters += Number(b.openai_tts.characters) || 0;
@@ -162,9 +163,9 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
   });
   while (state.entries.length > MAX_ENTRIES) state.entries.shift();
 
-  // Prune days older than ~60 days
-  const keep = new Set(weekKeys(t));
-  for (let i = 0; i < 60; i++) {
+  // Prune days older than KEEP_DAYS (history kept for spend graph).
+  const keep = new Set();
+  for (let i = 0; i < KEEP_DAYS; i++) {
     const d = new Date(t);
     d.setDate(d.getDate() - i);
     keep.add(dayKey(d.getTime()));
@@ -177,18 +178,80 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
   return summary(t);
 }
 
+function normalizeBucket(raw) {
+  const b = emptyBucket();
+  if (!raw || typeof raw !== "object") return b;
+  if (raw.chatgpt) {
+    b.chatgpt.prompt_tokens = Number(raw.chatgpt.prompt_tokens) || 0;
+    b.chatgpt.completion_tokens = Number(raw.chatgpt.completion_tokens) || 0;
+    b.chatgpt.total_tokens = Number(raw.chatgpt.total_tokens) || 0;
+    b.chatgpt.usd = Number(raw.chatgpt.usd) || 0;
+    b.chatgpt.calls = Number(raw.chatgpt.calls) || 0;
+  }
+  if (raw.elevenlabs) {
+    b.elevenlabs.characters = Number(raw.elevenlabs.characters) || 0;
+    b.elevenlabs.character_cost = Number(raw.elevenlabs.character_cost) || 0;
+    b.elevenlabs.calls = Number(raw.elevenlabs.calls) || 0;
+    const stored = Number(raw.elevenlabs.usd);
+    b.elevenlabs.usd = Number.isFinite(stored) && stored > 0
+      ? stored
+      : estimateElevenUsd(raw.elevenlabs);
+  }
+  if (raw.openai_tts) {
+    b.openai_tts.characters = Number(raw.openai_tts.characters) || 0;
+    b.openai_tts.calls = Number(raw.openai_tts.calls) || 0;
+  }
+  return b;
+}
+
+function bucketTotalUsd(bucket) {
+  const b = normalizeBucket(bucket);
+  return Math.round((b.chatgpt.usd + b.elevenlabs.usd) * 1e6) / 1e6;
+}
+
+/** Oldest → newest daily spend series for graphing (includes $0 days). */
+export function daySeries(days = 30, now = Date.now()) {
+  const n = Math.max(1, Math.min(KEEP_DAYS, Number(days) || 30));
+  const out = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const d = new Date(now);
+    d.setHours(12, 0, 0, 0);
+    d.setDate(d.getDate() - i);
+    const key = dayKey(d.getTime());
+    const bucket = normalizeBucket(state.days[key]);
+    out.push({
+      day: key,
+      label: `${d.getMonth() + 1}/${d.getDate()}`,
+      chatgptUsd: bucket.chatgpt.usd,
+      elevenUsd: bucket.elevenlabs.usd,
+      totalUsd: bucketTotalUsd(bucket),
+      chatgptTokens: bucket.chatgpt.total_tokens,
+      elevenCredits: bucket.elevenlabs.character_cost,
+      calls:
+        (bucket.chatgpt.calls || 0) +
+        (bucket.elevenlabs.calls || 0) +
+        (bucket.openai_tts.calls || 0),
+    });
+  }
+  return out;
+}
+
 export function summary(now = Date.now()) {
   const todayKey = dayKey(now);
-  const today = state.days[todayKey]
-    ? structuredClone(state.days[todayKey])
-    : emptyBucket();
+  const today = normalizeBucket(state.days[todayKey]);
   const week = sumDays(state.days, weekKeys(now));
+  // Backfill EL usd on week merge when old days lack usd.
+  if (!week.elevenlabs.usd && week.elevenlabs.character_cost) {
+    week.elevenlabs.usd = estimateElevenUsd(week.elevenlabs);
+  }
   return {
     path: LEDGER_PATH,
     todayKey,
     today,
     week,
-    entries: state.entries.slice(-40).reverse(),
+    todayUsd: bucketTotalUsd(today),
+    history: daySeries(30, now),
+    entries: state.entries.slice(-80).reverse(),
   };
 }
 

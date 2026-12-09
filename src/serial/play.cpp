@@ -17,8 +17,10 @@
 
 namespace {
 
-// Matches HTTP play: ~70 ms of PCM before an eye redraw, so I2S does not underrun.
-constexpr size_t kSamplesPerTick = 1536;
+// Matches HTTP play: ~140 ms of PCM before an eye redraw, so I2S does not underrun.
+constexpr size_t kSamplesPerTick = 3072;
+constexpr size_t kPrebufferSamples = 3969;
+constexpr size_t kPrebufferCap = 8192;
 
 class SerialPlaySession : public WavStreamParser::Sink {
 public:
@@ -59,6 +61,8 @@ public:
     // One credit window: host waits for a credit grant before the next chunk.
     credits_ = static_cast<uint16_t>(kSerialPlayCreditChunk);
     started_ = false;
+    primed_ = false;
+    prebufLen_ = 0;
     sinceTick_ = 0;
     active_ = true;
     failed_ = false;
@@ -112,6 +116,9 @@ public:
     }
     if (parser_) {
       parser_->finish();
+      if (!failed_ && !primed_ && prebufLen_ > 0) {
+        flushPrebuffer_(millis());
+      }
       if (parser_->failed()) {
         error = parser_->error();
         failed_ = true;
@@ -139,31 +146,62 @@ public:
     if (playWriteDecision() == PlayWrite::Preempt) {
       return;
     }
-    const uint32_t now = millis();
-    if (!started_) {
-      started_ = true;
-      previous_ = getAnimation();
-      if (animation_ == AnimationId::Talking) {
-        audioMotionBegin(now);
+    size_t offset = 0;
+    if (!primed_) {
+      while (offset < count && prebufLen_ < kPrebufferSamples && prebufLen_ < kPrebufferCap) {
+        prebuf_[prebufLen_++] = samples[offset++];
       }
-      setAnimationImmediately(animation_);
-      // One bump per clip — see HTTP play handler.
-      noteActivity(now);
+      if (prebufLen_ >= kPrebufferSamples || prebufLen_ >= kPrebufferCap) {
+        flushPrebuffer_(millis());
+      } else if (offset >= count) {
+        return;
+      }
     }
+    if (offset < count) {
+      writePcm_(samples + offset, count - offset, millis());
+    }
+  }
+
+private:
+  void ensureStarted_(uint32_t now) {
+    if (started_) {
+      return;
+    }
+    started_ = true;
+    previous_ = getAnimation();
+    if (animation_ == AnimationId::Talking) {
+      audioMotionBegin(now);
+    }
+    setAnimationImmediately(animation_);
+    noteActivity(now);
+  }
+
+  void writePcm_(const int16_t* samples, size_t count, uint32_t now) {
+    ensureStarted_(now);
     if (animation_ == AnimationId::Talking) {
       audioMotionFeed(samples, count, now);
     }
     writeMonoToSpeaker(samples, count);
-    // Same cushion as HTTP play: an eye redraw between every parser batch underruns I2S.
     sinceTick_ += count;
-    if (sinceTick_ < kSamplesPerTick) {
-      return;
+    while (sinceTick_ >= kSamplesPerTick) {
+      sinceTick_ -= kSamplesPerTick;
+      tickRobotPlay();
+      if (playAbortRequested() || playWriteDecision() == PlayWrite::Preempt) {
+        return;
+      }
     }
-    sinceTick_ = 0;
-    tickRobot();
   }
 
-private:
+  void flushPrebuffer_(uint32_t now) {
+    if (prebufLen_ == 0) {
+      primed_ = true;
+      return;
+    }
+    primed_ = true;
+    writePcm_(prebuf_, prebufLen_, now);
+    prebufLen_ = 0;
+  }
+
   void restoreAnimIfStarted_() {
     if (!started_) {
       return;
@@ -196,6 +234,9 @@ private:
   uint8_t streamId_ = 0;
   uint16_t credits_ = 0;
   bool started_ = false;
+  bool primed_ = false;
+  int16_t prebuf_[kPrebufferCap]{};
+  size_t prebufLen_ = 0;
   size_t sinceTick_ = 0;
   bool active_ = false;
   bool heldBusy_ = false;

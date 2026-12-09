@@ -274,9 +274,15 @@
                 <span class="core-name" id="coreName">STANDBY</span>
               </div>
             </div>
-            <div class="hero-answer">
-              <span class="qa-label">Answer / line</span>
-              <p id="answer">—</p>
+            <div class="hero-answer-row">
+              <div class="hero-answer">
+                <span class="qa-label">Answer / line</span>
+                <p id="answer">—</p>
+              </div>
+              <div class="hero-total" title="Time until answer is ready (excludes spoken playback)">
+                <span class="qa-label">Total</span>
+                <p id="turnTotal">—</p>
+              </div>
             </div>
           </div>
           <div class="flow" id="flow" aria-label="Pipeline stages"></div>
@@ -341,11 +347,31 @@
 
         <section class="glass card history-card">
           <div class="history-head">
-            <h2><span class="ico" aria-hidden="true">◷</span> Recent turns</h2>
-            <div class="history-total" id="historyTotal" title="Sum of ChatGPT + ElevenLabs for listed turns">
-              <span class="history-total-label">Total</span>
+            <h2><span class="ico" aria-hidden="true">◷</span> Today’s turns</h2>
+            <div
+              class="history-total"
+              id="historyTotal"
+              title="Today’s total spend (ChatGPT + ElevenLabs). Resets daily; history stays in the graph."
+            >
+              <span class="history-total-label">Today</span>
               <strong id="historyTotalUsd">—</strong>
             </div>
+          </div>
+          <div class="spend-graph-wrap">
+            <div class="spend-graph-head">
+              <span class="qa-label">30-day spend</span>
+              <span class="spend-graph-legend">
+                <i class="lg-gpt"></i> GPT <i class="lg-el"></i> ElevenLabs
+              </span>
+            </div>
+            <svg
+              class="spend-graph"
+              id="spendGraph"
+              viewBox="0 0 280 72"
+              preserveAspectRatio="none"
+              aria-label="Daily spend history graph"
+            ></svg>
+            <div class="spend-graph-axis" id="spendGraphAxis"></div>
           </div>
           <div class="turn-strip" id="turnStrip"></div>
         </section>

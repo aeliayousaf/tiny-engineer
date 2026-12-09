@@ -477,6 +477,8 @@ export async function speakToRobot(text, animation = "talking") {
 
   const ffmpeg = findFfmpeg();
   if (!ffmpeg) throw new Error("ffmpeg not found");
+  // High-quality resample + tiny edge fade cuts clicky edges; mid-clip crackle
+  // is usually robot I2S underrun (Wi-Fi stall / heavy tick) and needs firmware.
   const ff = spawnSync(
     ffmpeg,
     [
@@ -488,6 +490,8 @@ export async function speakToRobot(text, animation = "talking") {
       "1",
       "-i",
       rawPath,
+      "-af",
+      "aresample=resampler=soxr:precision=28,afade=t=in:st=0:d=0.008,areverse,afade=t=in:st=0:d=0.012,areverse",
       "-ar",
       "22050",
       "-ac",

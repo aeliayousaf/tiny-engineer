@@ -245,6 +245,8 @@ const el = {
   sourceBadge: document.getElementById("sourceBadge"),
   question: document.getElementById("question"),
   answer: document.getElementById("answer"),
+  turnTotal: document.getElementById("turnTotal"),
+  heroTotal: document.querySelector(".hero-total"),
   spendChatgpt: document.getElementById("spendChatgpt"),
   spendEleven: document.getElementById("spendEleven"),
   totalsToday: document.getElementById("totalsToday"),
@@ -256,6 +258,8 @@ const el = {
   turnStrip: document.getElementById("turnStrip"),
   historyTotalUsd: document.getElementById("historyTotalUsd"),
   historyTotal: document.getElementById("historyTotal"),
+  spendGraph: document.getElementById("spendGraph"),
+  spendGraphAxis: document.getElementById("spendGraphAxis"),
   clearBtn: document.getElementById("clearBtn"),
   resetSpendBtn: document.getElementById("resetSpendBtn"),
   themeBtn: document.getElementById("themeBtn"),
@@ -507,14 +511,66 @@ function renderMachine() {
   }
 }
 
+function fmtDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  if (n < 10_000) return `${(n / 1000).toFixed(1)}s`;
+  return `${(n / 1000).toFixed(n < 60_000 ? 1 : 0)}s`;
+}
+
+/** Stages that are speech only — excluded from response total. */
+const SPEECH_STAGES = new Set(["tts", "play", "done"]);
+
+/** When the answer became ready (excludes TTS / spoken playback). */
+function turnAnsweredAt(turn) {
+  if (!turn) return null;
+  if (turn.answeredAt != null) return Number(turn.answeredAt);
+  const ans = turn.stages?.answer;
+  if (ans?.startedAt != null) return Number(ans.startedAt);
+  if (ans?.endedAt != null) return Number(ans.endedAt);
+  // Reply ready just before speech synthesis begins.
+  const tts = turn.stages?.tts;
+  if (tts?.startedAt != null) return Number(tts.startedAt);
+  return null;
+}
+
+/** Wall-clock ms from turn start until answer ready (not through spoken audio). */
+function turnTotalMs(turn) {
+  if (!turn?.startedAt) return null;
+  const answeredAt = turnAnsweredAt(turn);
+  if (answeredAt != null) return Math.max(0, answeredAt - turn.startedAt);
+  // Still waiting on the answer — tick until it lands.
+  if (turnTotalPending(turn)) return Math.max(0, Date.now() - turn.startedAt);
+  return null;
+}
+
+function turnTotalPending(turn) {
+  if (!turn?.stages) return false;
+  if (turnAnsweredAt(turn) != null) return false;
+  return Object.entries(turn.stages).some(
+    ([id, st]) => st?.status === "active" && !SPEECH_STAGES.has(id)
+  );
+}
+
+function renderTurnTotal(turn) {
+  if (!el.turnTotal) return;
+  const ms = turnTotalMs(turn);
+  el.turnTotal.textContent = ms == null ? "—" : fmtDuration(ms);
+  if (el.heroTotal) el.heroTotal.classList.toggle("live", turnTotalPending(turn));
+}
+
 function tickClock() {
-  if (!el.clock) return;
-  const d = new Date();
-  el.clock.textContent = d.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  if (el.clock) {
+    const d = new Date();
+    el.clock.textContent = d.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+  const turn = activeTurn();
+  if (turnTotalPending(turn)) renderTurnTotal(turn);
 }
 tickClock();
 setInterval(tickClock, 1000);
@@ -562,6 +618,7 @@ function mergeEvent(msg) {
         stages: {},
         question: null,
         answer: null,
+        answeredAt: null,
         spend: emptySpend(),
         events: [],
       };
@@ -604,6 +661,7 @@ function mergeEvent(msg) {
     if (d.hook) {
       turn.question = d.tool ? `${d.hook} · ${d.tool}` : String(d.hook);
     }
+    const hadAnswer = Boolean(turn.answer);
     if (d.reply) turn.answer = d.reply;
     if (d.answer) turn.answer = d.answer;
     if (d.line) turn.answer = d.line;
@@ -612,6 +670,19 @@ function mergeEvent(msg) {
     }
     if ((d.pose || d.anim) && !turn.answer) {
       turn.answer = `pose: ${d.pose || d.anim}`;
+    }
+    // Freeze response total when the answer first appears (before TTS/play).
+    if (!hadAnswer && turn.answer && turn.answeredAt == null) {
+      const ans = turn.stages?.answer;
+      turn.answeredAt =
+        e.stage === "answer" && e.status === "start"
+          ? e.t
+          : ans?.startedAt != null
+            ? ans.startedAt
+            : e.t;
+    }
+    if (e.stage === "answer" && e.status === "start" && turn.answeredAt == null) {
+      turn.answeredAt = e.t;
     }
     mergeSpend(turn, d);
   }
@@ -1129,22 +1200,23 @@ function renderTotals() {
   const entries = Array.isArray(ledger.entries) ? ledger.entries.slice(0, 8) : [];
   if (!entries.length) {
     el.spendLog.textContent = "No spend recorded yet.";
-    return;
+  } else {
+    el.spendLog.innerHTML = entries
+      .map((e) => {
+        const time = new Date(e.t).toLocaleTimeString();
+        const src = escapeHtml(e.source || "?");
+        const bits = [];
+        if (e.chatgpt) bits.push(`${fmtInt(e.chatgpt.total_tokens)} tok ${fmtUsd(e.chatgpt.usd)}`);
+        if (e.elevenlabs) {
+          bits.push(
+            `${fmtInt(e.elevenlabs.characters)} chars / ${fmtInt(e.elevenlabs.character_cost)} cr · ~${fmtUsd(estimateElevenUsd(e.elevenlabs))}`
+          );
+        }
+        return `<div class="entry"><strong>${time}</strong> · ${src} · ${bits.join(" · ") || "—"}</div>`;
+      })
+      .join("");
   }
-  el.spendLog.innerHTML = entries
-    .map((e) => {
-      const time = new Date(e.t).toLocaleTimeString();
-      const src = escapeHtml(e.source || "?");
-      const bits = [];
-      if (e.chatgpt) bits.push(`${fmtInt(e.chatgpt.total_tokens)} tok ${fmtUsd(e.chatgpt.usd)}`);
-      if (e.elevenlabs) {
-        bits.push(
-          `${fmtInt(e.elevenlabs.characters)} chars / ${fmtInt(e.elevenlabs.character_cost)} cr`
-        );
-      }
-      return `<div class="entry"><strong>${time}</strong> · ${src} · ${bits.join(" · ") || "—"}</div>`;
-    })
-    .join("");
+  renderSpendGraph();
 }
 
 function renderSpend(turn) {
@@ -1187,6 +1259,147 @@ function renderLog() {
     const det = e.detail ? JSON.stringify(e.detail).slice(0, 120) : "";
     row.innerHTML = `<strong>${time}</strong> ${e.stage}:${e.status} ${det}`;
     el.log.appendChild(row);
+  }
+}
+
+function localDayKey(ms = Date.now()) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function todaySpendTotalUsd() {
+  if (ledger && Number.isFinite(Number(ledger.todayUsd))) {
+    return Number(ledger.todayUsd);
+  }
+  const today = ledger?.today;
+  if (!today) return 0;
+  const cg = Number(today.chatgpt?.usd) || 0;
+  const el = estimateElevenUsd(today.elevenlabs || {});
+  return Math.round((cg + el) * 1e6) / 1e6;
+}
+
+/** Today-only turn list: live turns overlay ledger spend entries. */
+function buildTodayTurns() {
+  const key = ledger?.todayKey || localDayKey();
+  const map = new Map();
+
+  const entries = Array.isArray(ledger?.entries) ? ledger.entries : [];
+  // entries are newest-first; walk oldest→newest so later merges win timestamps.
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (!e || localDayKey(e.t) !== key) continue;
+    const id = String(e.turnId || `spend-${e.t}`);
+    let t = map.get(id);
+    if (!t) {
+      t = {
+        id,
+        startedAt: e.t,
+        source: e.source || "jarvis",
+        question: e.source || "spend",
+        answer: "",
+        spend: emptySpend(),
+        stages: {},
+      };
+      map.set(id, t);
+    }
+    mergeSpend(t, e);
+    if (e.t > t.startedAt) t.startedAt = e.t;
+    if (e.source) t.source = e.source;
+  }
+
+  for (const t of turns.values()) {
+    if (localDayKey(t.startedAt) !== key) continue;
+    map.set(t.id, t);
+  }
+
+  return [...map.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, 24);
+}
+
+function renderSpendGraph() {
+  const svg = el.spendGraph;
+  if (!svg) return;
+  const series = Array.isArray(ledger?.history) ? ledger.history : [];
+  const W = 280;
+  const H = 72;
+  const padL = 2;
+  const padR = 2;
+  const padT = 6;
+  const padB = 4;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+
+  if (!series.length) {
+    svg.innerHTML = "";
+    if (el.spendGraphAxis) el.spendGraphAxis.textContent = "";
+    return;
+  }
+
+  const max = Math.max(
+    0.0001,
+    ...series.map((d) => Math.max(Number(d.totalUsd) || 0, Number(d.chatgptUsd) || 0, Number(d.elevenUsd) || 0))
+  );
+  const n = series.length;
+  const gap = 1.5;
+  const barW = Math.max(2, (innerW - gap * (n - 1)) / n);
+
+  const parts = [];
+  parts.push(
+    `<line class="sg-base" x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" />`
+  );
+
+  series.forEach((d, i) => {
+    const x = padL + i * (barW + gap);
+    const gpt = Math.max(0, Number(d.chatgptUsd) || 0);
+    const elu = Math.max(0, Number(d.elevenUsd) || 0);
+    const gptH = (gpt / max) * innerH;
+    const elH = (elu / max) * innerH;
+    const yEl = H - padB - elH;
+    const yGpt = yEl - gptH;
+    const title = `${d.day}: total ${fmtUsd(d.totalUsd)} (GPT ${fmtUsd(gpt)} · EL ${fmtUsd(elu)})`;
+    if (elH > 0.3) {
+      parts.push(
+        `<rect class="sg-el" x="${x.toFixed(2)}" y="${yEl.toFixed(2)}" width="${barW.toFixed(2)}" height="${elH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
+      );
+    }
+    if (gptH > 0.3) {
+      parts.push(
+        `<rect class="sg-gpt" x="${x.toFixed(2)}" y="${yGpt.toFixed(2)}" width="${barW.toFixed(2)}" height="${gptH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
+      );
+    }
+    if (gptH + elH < 0.3) {
+      parts.push(
+        `<rect class="sg-empty" x="${x.toFixed(2)}" y="${(H - padB - 1).toFixed(2)}" width="${barW.toFixed(2)}" height="1"><title>${escapeHtml(title)}</title></rect>`
+      );
+    }
+  });
+
+  // Total line
+  const pts = series
+    .map((d, i) => {
+      const x = padL + i * (barW + gap) + barW / 2;
+      const y = H - padB - ((Number(d.totalUsd) || 0) / max) * innerH;
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    })
+    .join(" ");
+  parts.push(`<polyline class="sg-total" points="${pts}" />`);
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = parts.join("");
+
+  if (el.spendGraphAxis) {
+    const first = series[0]?.label || "";
+    const last = series[series.length - 1]?.label || "";
+    const peak = series.reduce(
+      (a, d) => (Number(d.totalUsd) > Number(a.totalUsd) ? d : a),
+      series[0]
+    );
+    el.spendGraphAxis.innerHTML =
+      `<span>${escapeHtml(first)}</span>` +
+      `<span>peak ${escapeHtml(peak?.day || "")} · ${escapeHtml(fmtUsd(peak?.totalUsd || 0))}</span>` +
+      `<span>${escapeHtml(last)}</span>`;
   }
 }
 
@@ -1240,9 +1453,7 @@ function formatTurnCost(turn) {
 
 function renderStrip() {
   el.turnStrip.innerHTML = "";
-  const list = [...turns.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, 12);
-  let stripTotal = 0;
-  let stripHas = false;
+  const list = buildTodayTurns();
   for (const t of list) {
     const chip = document.createElement("button");
     chip.type = "button";
@@ -1253,10 +1464,6 @@ function renderStrip() {
       ` src-${src}`;
     const q = (t.question || t.answer || t.id).slice(0, 36);
     const cost = formatTurnCost(t);
-    if (cost.hasSpend) {
-      stripHas = true;
-      stripTotal += cost.totalUsd;
-    }
     chip.title = cost.title;
     chip.innerHTML =
       `<span class="chip-row">` +
@@ -1275,16 +1482,20 @@ function renderStrip() {
     });
     el.turnStrip.appendChild(chip);
   }
+
+  const todayUsd = todaySpendTotalUsd();
+  const hasToday = todayUsd > 0 || list.some((t) => formatTurnCost(t).hasSpend);
   if (el.historyTotalUsd) {
-    el.historyTotalUsd.textContent = stripHas
-      ? fmtUsd(Math.round(stripTotal * 1e6) / 1e6)
-      : "—";
+    el.historyTotalUsd.textContent = hasToday ? fmtUsd(todayUsd) : "—";
   }
   if (el.historyTotal) {
-    el.historyTotal.title = stripHas
-      ? `Listed turns total (ChatGPT + ElevenLabs est.): ${fmtUsd(Math.round(stripTotal * 1e6) / 1e6)}`
-      : "No spend in listed turns";
+    const cg = Number(ledger?.today?.chatgpt?.usd) || 0;
+    const elu = estimateElevenUsd(ledger?.today?.elevenlabs || {});
+    el.historyTotal.title = hasToday
+      ? `Today ${fmtUsd(todayUsd)} · ChatGPT ${fmtUsd(cg)} + ElevenLabs ~${fmtUsd(elu)} (resets daily; graph keeps history)`
+      : "No spend yet today";
   }
+  renderSpendGraph();
 }
 
 function escapeHtml(s) {
@@ -1321,6 +1532,7 @@ function render() {
   const turn = activeTurn();
   el.question.textContent = turn?.question || "—";
   el.answer.textContent = turn?.answer || "—";
+  renderTurnTotal(turn);
   renderSource(turn);
   renderTotals();
   renderSpend(turn);
@@ -1351,6 +1563,7 @@ function connect() {
       else if (msg.type === "ledger" && msg.ledger) {
         ledger = msg.ledger;
         renderTotals();
+        renderStrip();
         renderGauges(activeTurn());
       } else if (msg.type === "elevenlabsQuota" && msg.elevenlabsQuota) {
         elevenlabsQuota = msg.elevenlabsQuota;

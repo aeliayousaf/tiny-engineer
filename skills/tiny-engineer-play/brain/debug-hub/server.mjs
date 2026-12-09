@@ -8,7 +8,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { recordSpend, summary as ledgerSummary, resetLedger } from "./ledger.mjs";
+import {
+  recordSpend,
+  summary as ledgerSummary,
+  resetLedger,
+  dayKey,
+} from "./ledger.mjs";
 import {
   getElevenQuotaCached,
   refreshElevenQuota,
@@ -285,7 +290,30 @@ function ingestEvent(raw) {
   return event;
 }
 
+/** Drop in-memory turns/events from previous calendar days (ledger history kept). */
+function pruneTurnsToToday(now = Date.now()) {
+  const today = dayKey(now);
+  let removed = 0;
+  for (const [id, turn] of turns) {
+    if (dayKey(turn.startedAt || turn.t || now) !== today) {
+      turns.delete(id);
+      removed += 1;
+    }
+  }
+  for (let i = eventLog.length - 1; i >= 0; i--) {
+    if (dayKey(eventLog[i].t || now) !== today) {
+      eventLog.splice(i, 1);
+      removed += 1;
+    }
+  }
+  if (currentTurnId && !turns.has(currentTurnId)) currentTurnId = null;
+  return removed;
+}
+
+let lastSpendDayKey = dayKey();
+
 function snapshot() {
+  pruneTurnsToToday();
   const list = [...turns.values()].sort((a, b) => b.startedAt - a.startedAt);
   return {
     currentTurnId,
@@ -451,4 +479,14 @@ server.listen(PORT, HOST, () => {
       .catch(() => {});
   pushSystemStats();
   setInterval(pushSystemStats, 2000).unref?.();
+
+  // Calendar-day rollover: clear today's turn strip; keep ledger days for the graph.
+  setInterval(() => {
+    const key = dayKey();
+    if (key === lastSpendDayKey) return;
+    lastSpendDayKey = key;
+    pruneTurnsToToday();
+    broadcast({ type: "snapshot", ...snapshot() });
+    console.log(`debug-hub: new day ${key} — recent turns reset (spend history kept)`);
+  }, 30_000).unref?.();
 });
