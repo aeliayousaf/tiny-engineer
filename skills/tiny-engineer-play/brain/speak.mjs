@@ -14,7 +14,66 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { emitDebugEvent, debugTurnId, debugSource } from "./debug-emit.mjs";
+import {
+  emitDebugEvent,
+  emitTalkAmplitude,
+  emitTalkAmplitudeEnd,
+  debugTurnId,
+  debugSource,
+} from "./debug-emit.mjs";
+
+/** PCM s16le mono WAV → normalized RMS envelope (0..1) at hopMs steps. */
+function wavTalkEnvelope(wavBuf, hopMs = 40) {
+  if (!Buffer.isBuffer(wavBuf) || wavBuf.length < 44) return { levels: [], hopMs };
+  let offset = 12;
+  let sampleRate = 22050;
+  let bits = 16;
+  let channels = 1;
+  let dataStart = 44;
+  let dataSize = wavBuf.length - 44;
+  while (offset + 8 <= wavBuf.length) {
+    const id = wavBuf.toString("ascii", offset, offset + 4);
+    const size = wavBuf.readUInt32LE(offset + 4);
+    if (id === "fmt " && offset + 24 <= wavBuf.length) {
+      channels = wavBuf.readUInt16LE(offset + 10) || 1;
+      sampleRate = wavBuf.readUInt32LE(offset + 12) || sampleRate;
+      bits = wavBuf.readUInt16LE(offset + 22) || 16;
+    } else if (id === "data") {
+      dataStart = offset + 8;
+      dataSize = size;
+      break;
+    }
+    offset += 8 + size + (size % 2);
+  }
+  const bytesPerSample = Math.max(1, (bits / 8) * channels);
+  const hopSamples = Math.max(1, Math.round((sampleRate * hopMs) / 1000));
+  const hopBytes = hopSamples * bytesPerSample;
+  const end = Math.min(wavBuf.length, dataStart + dataSize);
+  const levels = [];
+  let peak = 1e-6;
+  for (let i = dataStart; i + hopBytes <= end; i += hopBytes) {
+    let sum = 0;
+    let n = 0;
+    for (let j = i; j + 2 <= i + hopBytes; j += bytesPerSample) {
+      const s = wavBuf.readInt16LE(j);
+      sum += s * s;
+      n++;
+    }
+    const rms = n ? Math.sqrt(sum / n) / 32768 : 0;
+    if (rms > peak) peak = rms;
+    levels.push(rms);
+  }
+  const out = levels.map((v) => Math.min(1, v / peak));
+  // Cap length so SSE stays small (~25s @ 40ms = 625)
+  const MAX = 800;
+  if (out.length > MAX) {
+    const step = out.length / MAX;
+    const slim = [];
+    for (let i = 0; i < MAX; i++) slim.push(out[Math.floor(i * step)] || 0);
+    return { levels: slim, hopMs: (out.length * hopMs) / MAX };
+  }
+  return { levels: out, hopMs };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
@@ -478,6 +537,18 @@ export async function speakToRobot(text, animation = "talking") {
     status: "start",
     detail: { anim, source },
   });
+  const envelope = wavTalkEnvelope(clip, 40);
+  const ampStartedAt = Date.now();
+  if (envelope.levels.length) {
+    emitTalkAmplitude({
+      turnId,
+      source,
+      levels: envelope.levels,
+      hopMs: envelope.hopMs,
+      playing: true,
+      startedAt: ampStartedAt,
+    }).catch(() => {});
+  }
   try {
     const bodyText = await withSpeakLock(() =>
       postPlayWithRetry(playUrl, headers, clip)
@@ -488,6 +559,7 @@ export async function speakToRobot(text, animation = "talking") {
     } catch {
       playedMs = undefined;
     }
+    emitTalkAmplitudeEnd({ turnId, source }).catch(() => {});
     await emitDebugEvent({
       turnId,
       source,
@@ -505,6 +577,7 @@ export async function speakToRobot(text, animation = "talking") {
     });
     return bodyText;
   } catch (err) {
+    emitTalkAmplitudeEnd({ turnId, source }).catch(() => {});
     await emitDebugEvent({
       turnId,
       source,

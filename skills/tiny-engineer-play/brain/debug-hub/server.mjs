@@ -8,6 +8,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { recordSpend, summary as ledgerSummary, resetLedger } from "./ledger.mjs";
+import {
+  getElevenQuotaCached,
+  refreshElevenQuota,
+} from "./elevenlabs-quota.mjs";
+import {
+  getSystemStatsCached,
+  refreshSystemStats,
+} from "./system-stats.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
@@ -31,6 +39,8 @@ const eventLog = [];
 /** @type {Set<http.ServerResponse>} */
 const sseClients = new Set();
 let currentTurnId = null;
+/** @type {null | { turnId: string|null, levels: number[], hopMs: number, playing: boolean, startedAt: number, source: string|null, t: number }} */
+let talkAmplitude = null;
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
   res.writeHead(status, {
@@ -226,7 +236,14 @@ function ingestEvent(raw) {
     turnId,
     currentTurnId,
     ledger: ledger || ledgerSummary(),
+    elevenlabsQuota: getElevenQuotaCached(),
   });
+
+  if (detail.elevenlabs) {
+    refreshElevenQuota({ force: true })
+      .then((q) => broadcast({ type: "elevenlabsQuota", elevenlabsQuota: q }))
+      .catch(() => {});
+  }
   return event;
 }
 
@@ -237,6 +254,9 @@ function snapshot() {
     turns: list.slice(0, MAX_TURNS),
     recentEvents: eventLog.slice(-200),
     ledger: ledgerSummary(),
+    elevenlabsQuota: getElevenQuotaCached(),
+    systemStats: getSystemStatsCached(),
+    talkAmplitude,
   };
 }
 
@@ -325,6 +345,37 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && p === "/elevenlabs/quota") {
+    const q = await refreshElevenQuota({ force: true });
+    broadcast({ type: "elevenlabsQuota", elevenlabsQuota: q });
+    send(res, 200, q);
+    return;
+  }
+
+  if (req.method === "POST" && p === "/amplitude") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const playing = raw.playing !== false && Array.isArray(raw.levels) && raw.levels.length > 0;
+      talkAmplitude = playing
+        ? {
+            turnId: raw.turnId || null,
+            levels: raw.levels.map((v) => Math.max(0, Math.min(1, Number(v) || 0))).slice(0, 800),
+            hopMs: Math.max(16, Number(raw.hopMs) || 40),
+            playing: true,
+            startedAt: Number(raw.startedAt) || Date.now(),
+            source: raw.source || null,
+            t: Date.now(),
+          }
+        : { turnId: raw.turnId || null, levels: [], hopMs: 40, playing: false, startedAt: Date.now(), source: raw.source || null, t: Date.now() };
+      broadcast({ type: "amplitude", talkAmplitude });
+      send(res, 200, { ok: true });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
   if (req.method === "GET") {
     serveStatic(p, res);
     return;
@@ -335,4 +386,26 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Tiny Engineer debug dashboard http://${HOST}:${PORT}`);
+  refreshElevenQuota({ force: true })
+    .then((q) => {
+      if (q?.ok) {
+        console.log(
+          `ElevenLabs quota ${q.character_remaining}/${q.character_limit} chars left (${q.tier || "tier?"})`
+        );
+      }
+      broadcast({ type: "elevenlabsQuota", elevenlabsQuota: q });
+    })
+    .catch(() => {});
+  setInterval(() => {
+    refreshElevenQuota({ force: true })
+      .then((q) => broadcast({ type: "elevenlabsQuota", elevenlabsQuota: q }))
+      .catch(() => {});
+  }, 120_000).unref?.();
+
+  const pushSystemStats = () =>
+    refreshSystemStats()
+      .then((s) => broadcast({ type: "systemStats", systemStats: s }))
+      .catch(() => {});
+  pushSystemStats();
+  setInterval(pushSystemStats, 2000).unref?.();
 });

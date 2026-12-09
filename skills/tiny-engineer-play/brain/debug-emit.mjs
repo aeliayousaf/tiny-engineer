@@ -9,11 +9,11 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const HUB =
-  (process.env.TINY_ENGINEER_DEBUG_URL || "http://127.0.0.1:8766").replace(
-    /\/$/,
-    ""
-  ) + "/event";
+const HUB_BASE = (
+  process.env.TINY_ENGINEER_DEBUG_URL || "http://127.0.0.1:8766"
+).replace(/\/$/, "");
+const HUB = HUB_BASE + "/event";
+const HUB_AMP = HUB_BASE + "/amplitude";
 
 export function debugTurnId() {
   return (
@@ -84,6 +84,42 @@ export async function emitDebugEvent({
 
 export function emitDebugEventBackground(opts) {
   emitDebugEvent(opts).catch(() => {});
+}
+
+/**
+ * Push a talk amplitude envelope so the dashboard can animate while the robot speaks.
+ * @param {{ turnId?: string, levels: number[], hopMs?: number, playing?: boolean, source?: string }} opts
+ */
+export async function emitTalkAmplitude(opts = {}) {
+  const levels = Array.isArray(opts.levels) ? opts.levels : [];
+  const body = {
+    turnId: String(opts.turnId || debugTurnId() || "").trim() || null,
+    levels,
+    hopMs: Number(opts.hopMs) || 40,
+    playing: opts.playing !== false,
+    startedAt: Number(opts.startedAt) || Date.now(),
+    source: String(opts.source || debugSource() || "").trim() || null,
+    t: Date.now(),
+  };
+  try {
+    const res = await fetch(HUB_AMP, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(1200),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function emitTalkAmplitudeEnd(opts = {}) {
+  return emitTalkAmplitude({
+    ...opts,
+    levels: [],
+    playing: false,
+  });
 }
 
 async function main() {

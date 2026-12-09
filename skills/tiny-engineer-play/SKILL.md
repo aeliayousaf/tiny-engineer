@@ -84,10 +84,14 @@ Quiet typing/reading settles back to `thinking` after ~12s with no new hooks.
 
 ## Automatic chatter (Cursor hooks)
 
-Global Cursor hooks run `scripts/hook-chatter.ps1`, which still drives poses and
+Global Cursor hooks run `scripts/hook-chatter.ps1`, which drives poses and
 **occasionally** speaks short lines while thinking / reading / typing / finishing
-(rate-limited). `$bossChance` controls how often “Boss” is added. Edit the
-`$lines` / `$chance` maps in that script to change wording or how often it talks.
+(rate-limited). `afterAgentThought` prefers a ChatGPT (`gpt-4o-mini`) paraphrase
+of the agent’s thought (e.g. Cursor “Thought: Adding open apps under Network…” →
+robot speaks a matching aside in the thinking pose). Reading/typing use tool +
+file context the same way; canned `$lines` pools are the fallback.
+`$bossChance` controls how often “Boss” is added. Edit `$lines` / `$chance` in
+that script to change wording or how often it talks.
 
 After a completed turn, the bell rings, then the robot speaks a short “Done …”
 summary from the latest `afterAgentResponse` text (falls back to a generic done
@@ -107,6 +111,9 @@ ELEVENLABS_API_KEY=...
 ELEVENLABS_VOICE_ID=...          # from elevenlabs.io → Voices
 # ELEVENLABS_MODEL_ID=eleven_flash_v2_5
 # TTS_PROVIDER=auto               # auto | elevenlabs | openai
+# Debug gauges: enable user_read on the API key, or set:
+# ELEVENLABS_CHARACTER_REMAINING=85000
+# ELEVENLABS_CHARACTER_LIMIT=100000
 
 # Fallback / default without ElevenLabs
 OPENAI_API_KEY=sk-...

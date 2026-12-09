@@ -35,14 +35,87 @@
       </header>
 
       <div class="bento">
-        <!-- LEFT -->
+        <!-- MACHINE COLUMN -->
+        <section class="glass card machine-card" id="machineCard">
+          <h2><span class="ico" aria-hidden="true">▣</span> Host · <span id="hostName">—</span></h2>
+          <div class="machine-gauges">
+            <div class="gauge mg" data-mgauge="cpu">
+              <svg viewBox="0 0 96 96" class="gauge-ring">
+                <circle class="track" cx="48" cy="48" r="38" />
+                <circle class="value" cx="48" cy="48" r="38" />
+              </svg>
+              <div class="gauge-label">
+                <strong id="mCpuVal">—</strong>
+                <span>CPU</span>
+              </div>
+            </div>
+            <div class="gauge mg" data-mgauge="mem">
+              <svg viewBox="0 0 96 96" class="gauge-ring">
+                <circle class="track" cx="48" cy="48" r="38" />
+                <circle class="value" cx="48" cy="48" r="38" />
+              </svg>
+              <div class="gauge-label">
+                <strong id="mMemVal">—</strong>
+                <span>Memory</span>
+              </div>
+            </div>
+            <div class="gauge mg" data-mgauge="gpu">
+              <svg viewBox="0 0 96 96" class="gauge-ring">
+                <circle class="track" cx="48" cy="48" r="38" />
+                <circle class="value" cx="48" cy="48" r="38" />
+              </svg>
+              <div class="gauge-label">
+                <strong id="mGpuVal">—</strong>
+                <span>GPU °C</span>
+              </div>
+            </div>
+          </div>
+          <div class="spark-row">
+            <div class="spark-block">
+              <span class="qa-label">CPU trend</span>
+              <svg class="spark" id="cpuSpark" viewBox="0 0 120 36" preserveAspectRatio="none"></svg>
+            </div>
+            <div class="spark-block">
+              <span class="qa-label">Mem trend</span>
+              <svg class="spark" id="memSpark" viewBox="0 0 120 36" preserveAspectRatio="none"></svg>
+            </div>
+          </div>
+          <div class="machine-section">
+            <span class="qa-label">Storage</span>
+            <div class="disk-list" id="diskList">—</div>
+          </div>
+          <div class="machine-section net-section">
+            <div class="net-head-row">
+              <span class="qa-label">Network traffic</span>
+              <span class="net-live" id="netLive">↓ — · ↑ —</span>
+            </div>
+            <svg
+              class="net-graph"
+              id="netGraph"
+              viewBox="0 0 240 72"
+              preserveAspectRatio="none"
+              aria-label="Network traffic graph"
+            ></svg>
+            <div class="net-legend">
+              <span class="down">↓ download</span>
+              <span class="up">↑ upload</span>
+            </div>
+            <div class="net-list" id="netList">—</div>
+            <div class="apps-block">
+              <span class="qa-label">Open apps <span id="appCount"></span></span>
+              <div class="app-list" id="appList">—</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PIPELINE PULSE -->
         <section class="glass card gauges-card" id="gaugesCard">
-          <h2><span class="ico" aria-hidden="true">◈</span> System overview</h2>
+          <h2><span class="ico" aria-hidden="true">◈</span> Pipeline pulse</h2>
           <div class="gauges" id="gauges">
             <div class="gauge" data-gauge="latency">
-              <svg viewBox="0 0 72 72" class="gauge-ring">
-                <circle class="track" cx="36" cy="36" r="28" />
-                <circle class="value" cx="36" cy="36" r="28" />
+              <svg viewBox="0 0 96 96" class="gauge-ring">
+                <circle class="track" cx="48" cy="48" r="38" />
+                <circle class="value" cx="48" cy="48" r="38" />
               </svg>
               <div class="gauge-label">
                 <strong id="gaugeLatencyVal">—</strong>
@@ -50,23 +123,23 @@
               </div>
             </div>
             <div class="gauge" data-gauge="tokens">
-              <svg viewBox="0 0 72 72" class="gauge-ring">
-                <circle class="track" cx="36" cy="36" r="28" />
-                <circle class="value" cx="36" cy="36" r="28" />
+              <svg viewBox="0 0 96 96" class="gauge-ring">
+                <circle class="track" cx="48" cy="48" r="38" />
+                <circle class="value" cx="48" cy="48" r="38" />
               </svg>
               <div class="gauge-label">
                 <strong id="gaugeTokensVal">—</strong>
-                <span>Tokens</span>
+                <span>GPT tok</span>
               </div>
             </div>
-            <div class="gauge" data-gauge="credits">
-              <svg viewBox="0 0 72 72" class="gauge-ring">
-                <circle class="track" cx="36" cy="36" r="28" />
-                <circle class="value" cx="36" cy="36" r="28" />
+            <div class="gauge" data-gauge="credits" title="ElevenLabs characters remaining this billing period">
+              <svg viewBox="0 0 96 96" class="gauge-ring">
+                <circle class="track" cx="48" cy="48" r="38" />
+                <circle class="value" cx="48" cy="48" r="38" />
               </svg>
               <div class="gauge-label">
                 <strong id="gaugeCreditsVal">—</strong>
-                <span>Credits</span>
+                <span>EL left</span>
               </div>
             </div>
           </div>
@@ -155,12 +228,20 @@
         <!-- BOTTOM -->
         <section class="glass card wave-card">
           <h2><span class="ico" aria-hidden="true">∿</span> Activity</h2>
-          <div class="wave" id="wave" aria-hidden="true">
-            <span></span><span></span><span></span><span></span><span></span>
-            <span></span><span></span><span></span><span></span><span></span>
-            <span></span><span></span><span></span><span></span><span></span>
-            <span></span><span></span><span></span><span></span><span></span>
-            <span></span><span></span><span></span><span></span>
+          <div class="activity-stage idle" id="activityStage" aria-hidden="true">
+            <div class="activity-scan"></div>
+            <div class="activity-orbits">
+              <span class="orb o1"></span>
+              <span class="orb o2"></span>
+              <span class="orb o3"></span>
+              <span class="orb o4"></span>
+              <span class="orb o5"></span>
+              <span class="orb o6"></span>
+            </div>
+            <div class="wave" id="wave"></div>
+            <div class="activity-lanes">
+              <i></i><i></i><i></i>
+            </div>
           </div>
         </section>
 

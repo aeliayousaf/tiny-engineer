@@ -55,7 +55,7 @@ const STAGE_ICONS = {
   error: "!",
 };
 
-const GAUGE_CIRC = 2 * Math.PI * 28;
+const GAUGE_CIRC = 2 * Math.PI * 38;
 
 const JARVIS_CORE = [
   "wake",
@@ -157,6 +157,8 @@ let followLive = true;
 let recentEvents = [];
 /** @type {any} */
 let ledger = null;
+/** @type {any} */
+let elevenlabsQuota = null;
 
 const el = {
   conn: document.getElementById("conn"),
@@ -183,10 +185,26 @@ const el = {
   coreName: document.getElementById("coreName"),
   heroStatus: document.getElementById("heroStatus"),
   wave: document.getElementById("wave"),
+  activityStage: document.getElementById("activityStage"),
   gaugeLatencyVal: document.getElementById("gaugeLatencyVal"),
   gaugeTokensVal: document.getElementById("gaugeTokensVal"),
   gaugeCreditsVal: document.getElementById("gaugeCreditsVal"),
+  hostName: document.getElementById("hostName"),
+  mCpuVal: document.getElementById("mCpuVal"),
+  mMemVal: document.getElementById("mMemVal"),
+  mGpuVal: document.getElementById("mGpuVal"),
+  cpuSpark: document.getElementById("cpuSpark"),
+  memSpark: document.getElementById("memSpark"),
+  diskList: document.getElementById("diskList"),
+  netList: document.getElementById("netList"),
+  netGraph: document.getElementById("netGraph"),
+  netLive: document.getElementById("netLive"),
+  appList: document.getElementById("appList"),
+  appCount: document.getElementById("appCount"),
 };
+
+/** @type {null | object} */
+let systemStats = null;
 
 function setGauge(name, pct, label) {
   const g = document.querySelector(`.gauge[data-gauge="${name}"] .value`);
@@ -197,6 +215,212 @@ function setGauge(name, pct, label) {
   if (name === "latency" && el.gaugeLatencyVal) el.gaugeLatencyVal.textContent = label;
   if (name === "tokens" && el.gaugeTokensVal) el.gaugeTokensVal.textContent = label;
   if (name === "credits" && el.gaugeCreditsVal) el.gaugeCreditsVal.textContent = label;
+}
+
+function setMachineGauge(name, pct, label, { title, heat } = {}) {
+  const wrap = document.querySelector(`.gauge[data-mgauge="${name}"]`);
+  const g = wrap?.querySelector(".value");
+  if (g) {
+    const p = Math.max(0, Math.min(1, pct));
+    g.style.strokeDashoffset = String(GAUGE_CIRC * (1 - p));
+  }
+  if (wrap && heat !== undefined) {
+    wrap.classList.toggle("warm", heat === "warm");
+    wrap.classList.toggle("hot", heat === "hot");
+  }
+  if (name === "cpu" && el.mCpuVal) el.mCpuVal.textContent = label;
+  if (name === "mem" && el.mMemVal) el.mMemVal.textContent = label;
+  if (name === "gpu" && el.mGpuVal) {
+    el.mGpuVal.textContent = label;
+    if (title) el.mGpuVal.title = title;
+  }
+}
+
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${Math.round(v)} B`;
+  if (v < 1024 ** 2) return `${(v / 1024).toFixed(0)} KB`;
+  if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`;
+  return `${(v / 1024 ** 3).toFixed(1)} GB`;
+}
+
+function drawSpark(svg, hist, className) {
+  if (!svg) return;
+  const pts = Array.isArray(hist) ? hist : [];
+  svg.classList.toggle("mem", className === "mem");
+  if (pts.length < 2) {
+    svg.innerHTML = "";
+    return;
+  }
+  const w = 120;
+  const h = 36;
+  const pad = 2;
+  const step = (w - pad * 2) / (pts.length - 1);
+  const coords = pts
+    .map((v, i) => {
+      const x = pad + i * step;
+      const y = h - pad - (Math.max(0, Math.min(100, v)) / 100) * (h - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  svg.innerHTML = `<polyline points="${coords}" />`;
+}
+
+function seriesPath(pts, w, h, pad, max) {
+  const n = pts.length;
+  if (n < 2 || max <= 0) return "";
+  const step = (w - pad * 2) / (n - 1);
+  return pts
+    .map((v, i) => {
+      const x = pad + i * step;
+      const y = h - pad - (Math.max(0, Number(v) || 0) / max) * (h - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+}
+
+function seriesArea(pts, w, h, pad, max) {
+  const line = seriesPath(pts, w, h, pad, max);
+  if (!line) return "";
+  const step = (w - pad * 2) / (pts.length - 1);
+  const x0 = pad;
+  const x1 = pad + (pts.length - 1) * step;
+  const base = h - pad;
+  return `${x0.toFixed(1)},${base} ${line} ${x1.toFixed(1)},${base}`;
+}
+
+function drawNetGraph(svg, recvHist, sentHist) {
+  if (!svg) return;
+  const down = Array.isArray(recvHist) ? recvHist : [];
+  const up = Array.isArray(sentHist) ? sentHist : [];
+  if (down.length < 2 && up.length < 2) {
+    svg.innerHTML = "";
+    return;
+  }
+  const w = 240;
+  const h = 72;
+  const pad = 4;
+  const peak = Math.max(1024, ...down, ...up); // at least 1 KB/s scale
+  const grid = [0.25, 0.5, 0.75]
+    .map((f) => {
+      const y = h - pad - f * (h - pad * 2);
+      return `<line x1="${pad}" x2="${w - pad}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" />`;
+    })
+    .join("");
+  const areaDown = seriesArea(down, w, h, pad, peak);
+  const areaUp = seriesArea(up, w, h, pad, peak);
+  const lineDown = seriesPath(down, w, h, pad, peak);
+  const lineUp = seriesPath(up, w, h, pad, peak);
+  svg.innerHTML = `<g class="grid">${grid}</g>
+    ${areaDown ? `<polygon class="area-down" points="${areaDown}" />` : ""}
+    ${areaUp ? `<polygon class="area-up" points="${areaUp}" />` : ""}
+    ${lineDown ? `<polyline class="line-down" points="${lineDown}" />` : ""}
+    ${lineUp ? `<polyline class="line-up" points="${lineUp}" />` : ""}`;
+}
+
+function renderMachine() {
+  const s = systemStats;
+  if (!s || !s.ok) {
+    if (el.hostName) el.hostName.textContent = "—";
+    setMachineGauge("cpu", 0, "—");
+    setMachineGauge("mem", 0, "—");
+    setMachineGauge("gpu", 0, "—");
+    if (el.diskList) el.diskList.textContent = "Sampling…";
+    if (el.netList) el.netList.textContent = "—";
+    if (el.appList) el.appList.textContent = "—";
+    if (el.appCount) el.appCount.textContent = "";
+    return;
+  }
+  if (el.hostName) el.hostName.textContent = s.hostname || "host";
+  const cpu = Number(s.cpu) || 0;
+  const memPct = Number(s.memPct) || 0;
+  setMachineGauge("cpu", cpu / 100, `${cpu.toFixed(0)}%`);
+  setMachineGauge(
+    "mem",
+    memPct / 100,
+    `${memPct.toFixed(0)}%`
+  );
+  if (el.mMemVal) {
+    el.mMemVal.title = `${fmtBytes(s.memUsed)} / ${fmtBytes(s.memTotal)}`;
+  }
+  if (s.gpuTempC != null && Number.isFinite(Number(s.gpuTempC))) {
+    const tC = Number(s.gpuTempC);
+    const heat = tC >= 80 ? "hot" : tC >= 65 ? "warm" : null;
+    setMachineGauge(
+      "gpu",
+      (Number(s.gpuGaugePct) || 0) / 100,
+      `${Math.round(tC)}°`,
+      { title: s.gpuName || "GPU", heat }
+    );
+  } else {
+    setMachineGauge("gpu", 0, "n/a", { title: "No NVIDIA GPU temp", heat: null });
+  }
+  drawSpark(el.cpuSpark, s.cpuHist, "cpu");
+  drawSpark(el.memSpark, s.memHist, "mem");
+  drawNetGraph(el.netGraph, s.netRecvHist, s.netSentHist);
+  if (el.netLive) {
+    el.netLive.innerHTML = `<span class="down">↓ ${escapeHtml(
+      s.netRecvRateLabel || "0 B/s"
+    )}</span> · <span class="up">↑ ${escapeHtml(s.netSentRateLabel || "0 B/s")}</span>`;
+  }
+
+  if (el.diskList) {
+    const disks = Array.isArray(s.disks) ? s.disks : [];
+    if (!disks.length) {
+      el.diskList.textContent = "No disks";
+    } else {
+      el.diskList.innerHTML = disks
+        .map((d) => {
+          const pct = Math.max(0, Math.min(100, Number(d.usedPct) || 0));
+          const cls = pct >= 90 ? "crit" : pct >= 75 ? "warn" : "";
+          const label = d.label ? `${d.id} ${d.label}` : d.id;
+          return `<div class="disk-row">
+            <div class="disk-head"><span class="name">${escapeHtml(label)}</span><span class="meta">${pct.toFixed(0)}%</span></div>
+            <div class="bar ${cls}"><i style="width:${pct.toFixed(1)}%"></i></div>
+            <div class="meta" style="margin-top:0.2rem;font-size:0.62rem">${fmtBytes(d.free)} free · ${fmtBytes(d.size)}</div>
+          </div>`;
+        })
+        .join("");
+    }
+  }
+
+  if (el.netList) {
+    const nets = Array.isArray(s.nets) ? s.nets : [];
+    if (!nets.length) {
+      el.netList.textContent = "No adapters";
+    } else {
+      el.netList.innerHTML = nets
+        .map(
+          (n) => `<div class="net-row">
+            <div class="net-head"><span class="name">${escapeHtml(n.name)}</span><span class="link">${escapeHtml(n.link || "")}</span></div>
+            <div class="net-rates"><span class="down">↓ ${escapeHtml(n.recvRateLabel || "0 B/s")}</span><span class="up">↑ ${escapeHtml(n.sentRateLabel || "0 B/s")}</span></div>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
+  if (el.appList) {
+    const apps = Array.isArray(s.apps) ? s.apps : [];
+    if (el.appCount) {
+      el.appCount.textContent = apps.length ? `(${apps.length})` : "";
+    }
+    if (!apps.length) {
+      el.appList.textContent = "None detected";
+    } else {
+      el.appList.innerHTML = apps
+        .map((a) => {
+          const label = a.title || a.name;
+          const showName = a.title && a.title !== a.name;
+          return `<div class="app-row" title="${escapeHtml(a.name)} · pid ${a.pid}">
+            <span class="app-name">${escapeHtml(showName ? a.name : label)}</span>
+            <span class="app-mem">${fmtBytes(a.mem)}</span>
+            ${showName ? `<span class="app-title">${escapeHtml(a.title)}</span>` : ""}
+          </div>`;
+        })
+        .join("");
+    }
+  }
 }
 
 function tickClock() {
@@ -220,6 +444,9 @@ function applySnapshot(data) {
   }
   recentEvents = data.recentEvents || [];
   if (data.ledger) ledger = data.ledger;
+  if (data.elevenlabsQuota) elevenlabsQuota = data.elevenlabsQuota;
+  if (data.systemStats) systemStats = data.systemStats;
+  if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
   render();
 }
 
@@ -240,6 +467,7 @@ function mergeEvent(msg) {
     }
   }
   if (msg.ledger) ledger = msg.ledger;
+  if (msg.elevenlabsQuota) elevenlabsQuota = msg.elevenlabsQuota;
   if (e) {
     let turn = turns.get(e.turnId);
     if (!turn) {
@@ -351,21 +579,29 @@ function detailPreview(id, stage) {
 function enableDetailScroll(detailEl, { force = false } = {}) {
   const inner = detailEl.querySelector(".stage-detail-scroll");
   if (!inner) return;
-  if (!force && detailEl.dataset.scrollText === inner.textContent && detailEl.classList.contains("scrolling")) {
+  if (
+    !force &&
+    detailEl.dataset.scrollText === inner.textContent &&
+    detailEl.dataset.scrollSized === "1"
+  ) {
     return;
   }
   detailEl.dataset.scrollText = inner.textContent;
+  detailEl.dataset.scrollSized = "0";
   detailEl.classList.remove("scrolling");
   detailEl.style.removeProperty("--scroll-dist");
   detailEl.style.removeProperty("--scroll-dur");
-  // Measure after layout so overflow is real.
+  // Two frames: wait for flex max-height to settle, then measure overflow.
   requestAnimationFrame(() => {
-    const overflow = inner.scrollHeight - detailEl.clientHeight;
-    if (overflow <= 2) return;
-    detailEl.classList.add("scrolling");
-    detailEl.style.setProperty("--scroll-dist", `${overflow}px`);
-    const secs = Math.max(7, Math.min(22, 6 + overflow / 10));
-    detailEl.style.setProperty("--scroll-dur", `${secs}s`);
+    requestAnimationFrame(() => {
+      const overflow = inner.scrollHeight - detailEl.clientHeight;
+      detailEl.dataset.scrollSized = "1";
+      if (overflow <= 2) return;
+      detailEl.classList.add("scrolling");
+      detailEl.style.setProperty("--scroll-dist", `${overflow}px`);
+      const secs = Math.max(6, Math.min(18, 5 + overflow / 12));
+      detailEl.style.setProperty("--scroll-dur", `${secs}s`);
+    });
   });
 }
 
@@ -495,12 +731,13 @@ function renderTimings(turn) {
   if (el.timings) el.timings.innerHTML = "";
   if (el.timingBars) el.timingBars.innerHTML = "";
   if (!turn) return;
-  const rows = [];
-  for (const id of STAGE_ORDER) {
-    const st = turn.stages?.[id];
-    if (!st) continue;
-    rows.push({ id, st });
-  }
+  // Same stage set as the flow cards — not only stages that already reported.
+  const ids = visibleStageIds(turn);
+  const stages = turn.stages || {};
+  const rows = ids.map((id) => ({
+    id,
+    st: stages[id] || { status: "pending", ms: null, detail: {} },
+  }));
   const maxMs = Math.max(
     1,
     ...rows.map((r) => (r.st.ms != null ? Number(r.st.ms) : r.st.status === "active" ? 1 : 0))
@@ -517,17 +754,52 @@ function renderTimings(turn) {
     }
     if (el.timingBars) {
       const ms = st.ms != null ? Number(st.ms) : 0;
-      const pct = st.status === "active" ? 55 : Math.round((ms / maxMs) * 100);
+      const hasMs = st.ms != null && Number.isFinite(ms) && ms > 0;
+      let pct = 0;
+      if (st.status === "active" && !hasMs) pct = 45;
+      else if (hasMs) pct = Math.max(4, Math.round((ms / maxMs) * 100));
+      else if (st.status === "done") pct = 4;
+      // Color by share of the slowest stage
+      let tone = "tone-low";
+      if (st.status === "active") tone = "active";
+      else if (pct >= 85) tone = "tone-peak";
+      else if (pct >= 55) tone = "tone-high";
+      else if (pct >= 30) tone = "tone-mid";
       const bar = document.createElement("div");
-      bar.className = "timing-bar" + (st.status === "active" ? " active" : "");
-      bar.innerHTML = `
-        <span class="name">${escapeHtml(stageLabel(id, st))}</span>
-        <span class="track"><span class="fill" style="width:${pct}%"></span></span>
-        <span class="ms">${st.ms != null ? Math.round(st.ms) : st.status === "active" ? "…" : "—"}</span>
-      `;
+      bar.className = [
+        "timing-bar",
+        tone,
+        st.status === "pending" ? "pending" : "",
+        st.status === "skipped" ? "skipped" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const fill = document.createElement("span");
+      fill.className = "fill";
+      fill.style.width = `${pct}%`;
+      const track = document.createElement("span");
+      track.className = "track";
+      track.appendChild(fill);
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = stageLabel(id, st);
+      const msEl = document.createElement("span");
+      msEl.className = "ms";
+      msEl.textContent =
+        hasMs ? String(Math.round(ms)) : st.status === "active" ? "…" : "—";
+      bar.append(name, track, msEl);
       el.timingBars.appendChild(bar);
     }
   }
+}
+
+function fmtCompact(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return "—";
+  if (Math.abs(x) >= 1_000_000) return `${(x / 1_000_000).toFixed(1)}M`;
+  if (Math.abs(x) >= 10_000) return `${Math.round(x / 1000)}k`;
+  if (Math.abs(x) >= 1000) return `${(x / 1000).toFixed(1)}k`;
+  return String(Math.round(x));
 }
 
 function renderGauges(turn) {
@@ -544,22 +816,48 @@ function renderGauges(turn) {
     totalMs ? `${Math.round(totalMs)}ms` : "—"
   );
 
-  const tok = turn?.spend?.chatgpt?.total_tokens;
+  const tok =
+    turn?.spend?.chatgpt?.total_tokens ??
+    ledger?.today?.chatgpt?.total_tokens;
   setGauge(
     "tokens",
-    tok != null ? Math.min(1, Number(tok) / 4000) : 0,
-    tok != null ? fmtInt(tok) : "—"
+    tok != null ? Math.min(1, Number(tok) / 8000) : 0,
+    tok != null ? fmtCompact(tok) : "—"
   );
 
-  const crVal =
-    turn?.spend?.elevenlabs?.character_cost != null
-      ? turn.spend.elevenlabs.character_cost
-      : ledger?.today?.elevenlabs?.character_cost;
-  setGauge(
-    "credits",
-    crVal != null ? Math.min(1, Number(crVal) / 200) : 0,
-    crVal != null ? fmtInt(crVal) : "—"
-  );
+  // ElevenLabs subscription: remaining / total this billing period.
+  const q = elevenlabsQuota;
+  const elGauge = document.querySelector('.gauge[data-gauge="credits"]');
+  if (q?.ok && q.character_limit > 0) {
+    const left = Number(q.character_remaining) || 0;
+    const limit = Number(q.character_limit) || 1;
+    const pct = Math.max(0, Math.min(1, left / limit));
+    setGauge("credits", pct, `${fmtCompact(left)}/${fmtCompact(limit)}`);
+    if (elGauge) {
+      elGauge.title = `ElevenLabs ${fmtInt(left)} / ${fmtInt(limit)} characters left` +
+        (q.tier ? ` · ${q.tier}` : "");
+    }
+  } else {
+    const crVal =
+      turn?.spend?.elevenlabs?.character_cost != null
+        ? turn.spend.elevenlabs.character_cost
+        : ledger?.today?.elevenlabs?.character_cost;
+    setGauge(
+      "credits",
+      crVal != null ? Math.min(1, Number(crVal) / 200) : 0,
+      crVal != null ? fmtCompact(crVal) : "—"
+    );
+    if (elGauge) {
+      if (q?.error === "missing_user_read_permission") {
+        elGauge.title =
+          "ElevenLabs API key needs user_read permission (or set ELEVENLABS_CHARACTER_REMAINING in %APPDATA%\\tiny-engineer\\env)";
+      } else if (q?.error) {
+        elGauge.title = `ElevenLabs quota unavailable (${q.error})`;
+      } else {
+        elGauge.title = "ElevenLabs characters remaining (subscription)";
+      }
+    }
+  }
 }
 
 function renderCore(turn) {
@@ -597,19 +895,108 @@ function renderCore(turn) {
         ? "READY"
         : "STANDBY";
   }
-  if (el.wave) {
-    el.wave.classList.toggle(
-      "live",
-      live ||
-        ["listening", "stt", "tts", "play", "speak"].includes(activeId || "")
-    );
-    if (!live && turn) {
-      const hot = ["listening", "stt", "tts", "play", "speak"].some(
-        (id) => turn.stages?.[id]?.status === "active"
-      );
-      el.wave.classList.toggle("live", hot);
-    }
+  // Activity strip is driven by talk amplitude only (see talkAmp*).
+}
+
+/** @type {null | { levels: number[], hopMs: number, startedAt: number, playing: boolean }} */
+let talkAmp = null;
+let talkAmpRaf = 0;
+/** @type {number[]} */
+let barPhase = [];
+
+function desiredBarCount() {
+  const w = el.wave?.clientWidth || 640;
+  return Math.max(48, Math.min(160, Math.round(w / 6)));
+}
+
+function ensureWaveBars() {
+  if (!el.wave) return;
+  const n = desiredBarCount();
+  const cur = el.wave.childElementCount;
+  if (cur === n) return;
+  el.wave.innerHTML = "";
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < n; i++) frag.appendChild(document.createElement("span"));
+  el.wave.appendChild(frag);
+  barPhase = Array.from({ length: n }, (_, i) => (i / n) * Math.PI * 6);
+}
+
+function setBarsFlat() {
+  if (!el.wave) return;
+  for (const span of el.wave.children) {
+    span.style.height = "8%";
   }
+  el.activityStage?.classList.remove("talking", "live");
+  el.activityStage?.classList.add("idle");
+  el.wave.classList.remove("live");
+}
+
+function paintTalkFrame() {
+  talkAmpRaf = 0;
+  if (!talkAmp?.playing || !el.wave) {
+    setBarsFlat();
+    return;
+  }
+  ensureWaveBars();
+  const { levels, hopMs, startedAt } = talkAmp;
+  const elapsed = Date.now() - startedAt;
+  const idx = Math.min(levels.length - 1, Math.max(0, Math.floor(elapsed / hopMs)));
+  if (idx >= levels.length - 1 && elapsed > levels.length * hopMs + 120) {
+    talkAmp = { ...talkAmp, playing: false };
+    setBarsFlat();
+    return;
+  }
+  const amp = levels[idx] || 0;
+  const next = levels[Math.min(levels.length - 1, idx + 1)] || amp;
+  const frac = (elapsed % hopMs) / hopMs;
+  const smooth = amp * (1 - frac) + next * frac;
+  const bars = el.wave.children;
+  const n = bars.length;
+  const t = elapsed / 1000;
+  for (let i = 0; i < n; i++) {
+    const phase = barPhase[i] ?? i;
+    // Spectrum-ish: center-weighted + harmonic ripple from live amp
+    const pos = i / Math.max(1, n - 1);
+    const lobe = Math.sin(pos * Math.PI);
+    const ripple =
+      0.55 +
+      0.45 * Math.sin(phase + t * 14 * (0.4 + smooth)) *
+        Math.sin(phase * 0.37 + t * 9);
+    const h = Math.max(0.06, Math.min(1, smooth * (0.35 + 0.9 * lobe) * ripple));
+    bars[i].style.height = `${(6 + h * 92).toFixed(1)}%`;
+  }
+  el.activityStage?.classList.add("talking", "live");
+  el.activityStage?.classList.remove("idle");
+  el.wave.classList.add("live");
+  talkAmpRaf = requestAnimationFrame(paintTalkFrame);
+}
+
+function startTalkAmplitude(msg) {
+  if (!msg || !msg.playing || !Array.isArray(msg.levels) || !msg.levels.length) {
+    talkAmp = null;
+    if (talkAmpRaf) cancelAnimationFrame(talkAmpRaf);
+    talkAmpRaf = 0;
+    setBarsFlat();
+    return;
+  }
+  talkAmp = {
+    levels: msg.levels,
+    hopMs: Math.max(16, Number(msg.hopMs) || 40),
+    startedAt: Number(msg.startedAt) || Date.now(),
+    playing: true,
+  };
+  if (talkAmpRaf) cancelAnimationFrame(talkAmpRaf);
+  talkAmpRaf = requestAnimationFrame(paintTalkFrame);
+}
+
+ensureWaveBars();
+setBarsFlat();
+if (el.wave && typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(() => {
+    const talking = talkAmp?.playing;
+    ensureWaveBars();
+    if (!talking) setBarsFlat();
+  }).observe(el.wave);
 }
 
 function formatBucketHtml(bucket) {
@@ -762,6 +1149,7 @@ function render() {
   renderFlow(turn);
   renderTimings(turn);
   renderGauges(turn);
+  renderMachine();
   renderCore(turn);
   renderLog();
   renderStrip();
@@ -785,6 +1173,15 @@ function connect() {
       else if (msg.type === "ledger" && msg.ledger) {
         ledger = msg.ledger;
         renderTotals();
+        renderGauges(activeTurn());
+      } else if (msg.type === "elevenlabsQuota" && msg.elevenlabsQuota) {
+        elevenlabsQuota = msg.elevenlabsQuota;
+        renderGauges(activeTurn());
+      } else if (msg.type === "systemStats" && msg.systemStats) {
+        systemStats = msg.systemStats;
+        renderMachine();
+      } else if (msg.type === "amplitude" && msg.talkAmplitude) {
+        startTalkAmplitude(msg.talkAmplitude);
       }
     } catch {
       /* ignore */

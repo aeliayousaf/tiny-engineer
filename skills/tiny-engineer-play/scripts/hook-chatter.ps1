@@ -613,6 +613,143 @@ function Pick-ReadingLine {
   return $picked
 }
 
+function Get-EventFileHint([object]$event) {
+  if ($null -eq $event) { return "" }
+  $input = $event.tool_input
+  if ($null -eq $input) {
+    try {
+      if ($event.file_path) { return [string]$event.file_path }
+    } catch {}
+    return ""
+  }
+  foreach ($key in @("path", "file_path", "filePath", "target_file", "file", "glob", "pattern", "query")) {
+    try {
+      $v = [string]$input.$key
+      if (-not [string]::IsNullOrWhiteSpace($v)) {
+        $leaf = Split-Path -Leaf $v -ErrorAction SilentlyContinue
+        if ($leaf) { return $leaf }
+        return $v.Trim()
+      }
+    } catch {}
+  }
+  return ""
+}
+
+function Get-ThoughtText([object]$event) {
+  if ($null -eq $event) { return "" }
+  try {
+    $t = [string]$event.text
+    if (-not [string]::IsNullOrWhiteSpace($t)) { return $t.Trim() }
+  } catch {}
+  return ""
+}
+
+function ConvertTo-QuickThoughtLine([string]$Text) {
+  # Fast path: first sentence of a short agent thought, cleaned for TTS.
+  if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+  $t = [regex]::Replace($Text, '(?s)```.*?```', ' ')
+  $t = [regex]::Replace($t, '`([^`]*)`', '$1')
+  $t = [regex]::Replace($t, '\[([^\]]*)\]\([^)]*\)', '$1')
+  $t = [regex]::Replace($t, '[*_#>`]+', ' ')
+  $t = [regex]::Replace($t, '\s+', ' ').Trim()
+  if ([string]::IsNullOrWhiteSpace($t)) { return $null }
+  $m = [regex]::Match($t, '^(.{12,160}?[.!?])(\s|$)')
+  if ($m.Success) { $t = $m.Groups[1].Value.Trim() }
+  elseif ($t.Length -gt 140) {
+    $cut = $t.Substring(0, 137)
+    $sp = $cut.LastIndexOf(' ')
+    if ($sp -ge 40) { $cut = $cut.Substring(0, $sp) }
+    $t = $cut.Trim() + "…"
+  }
+  if ($t -notmatch '[.!?…]$') { $t = "$t." }
+  return $t
+}
+
+function Invoke-SmartChatterLine {
+  param(
+    [Parameter(Mandatory = $true)][string]$Stage,
+    [string]$Context = "",
+    [string]$Tool = "",
+    [string]$File = ""
+  )
+  $script = Join-Path $env:USERPROFILE ".cursor\skills\tiny-engineer-play\brain\chatter-line.mjs"
+  if (-not (Test-Path -LiteralPath $script)) { return $null }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $null }
+
+  $payload = @{
+    stage = $Stage
+    context = $Context
+    tool = $Tool
+    file = $File
+  } | ConvertTo-Json -Compress
+
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "node.exe"
+    $psi.Arguments = "`"$script`""
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Write($payload)
+    $p.StandardInput.Close()
+    if (-not $p.WaitForExit(4000)) {
+      try { $p.Kill() } catch {}
+      return $null
+    }
+    $line = ($p.StandardOutput.ReadToEnd() | Out-String).Trim()
+    if ([string]::IsNullOrWhiteSpace($line)) { return $null }
+    if ($line.Length -gt 160) { $line = $line.Substring(0, 157).Trim() + "…" }
+    return $line
+  }
+  catch {
+    return $null
+  }
+}
+
+function Get-SmartOrCannedLine {
+  param(
+    [Parameter(Mandatory = $true)][string]$Stage,
+    [object]$Event = $null,
+    [string]$Tool = ""
+  )
+  $thought = ""
+  $file = ""
+  if ($null -ne $Event) {
+    if ([string]$Event.hook_event_name -eq "afterAgentThought") {
+      $thought = Get-ThoughtText $Event
+    }
+    $file = Get-EventFileHint $Event
+  }
+
+  $context = $thought
+  if (-not $context -and $file) {
+    $context = if ($Tool) { "$Tool · $file" } else { $file }
+  }
+  elseif (-not $context -and $Tool) {
+    $context = $Tool
+  }
+
+  # Prefer GPT when we have real context (especially agent thoughts).
+  if (-not [string]::IsNullOrWhiteSpace($context)) {
+    $smart = Invoke-SmartChatterLine -Stage $Stage -Context $context -Tool $Tool -File $file
+    if ($smart) { return (Add-BossSometimes $smart) }
+    if ($Stage -eq "thinking" -and $thought) {
+      $quick = ConvertTo-QuickThoughtLine $thought
+      if ($quick) { return (Add-BossSometimes $quick) }
+    }
+  }
+
+  if ($Stage -eq "reading") {
+    return (Add-BossSometimes (Pick-ReadingLine))
+  }
+  $pool = $lines[$Stage]
+  if ($null -eq $pool -or $pool.Count -eq 0) { return $null }
+  return (Add-BossSometimes ($pool[(Get-Random -Minimum 0 -Maximum $pool.Count)]))
+}
+
 function Get-ShellReaction([object]$event) {
   $command = Get-ShellCommandText $event
   $kind = Get-ShellKind $command
@@ -975,27 +1112,31 @@ function Start-IdleFartSchedule {
   ) | Out-Null
 }
 
-function Should-Chatter([string]$anim) {
-  if (-not $lines.ContainsKey($anim)) { return $false }
-  if (-not $chance.ContainsKey($anim)) { return $false }
+function Should-Chatter([string]$anim, [switch]$Force) {
+  if (-not $lines.ContainsKey($anim) -and -not $Force) { return $false }
+  if (-not $chance.ContainsKey($anim) -and -not $Force) { return $false }
   $work = Read-AnimState
   # Brief mute after a typing pose starts so the first clicks land before TTS.
-  if ($work.lastAnim -eq "typing" -and $anim -ne "typing") {
+  if (-not $Force -and $work.lastAnim -eq "typing" -and $anim -ne "typing") {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     if (($now - [int64]$work.lastUnix) -lt 4) { return $false }
   }
 
   $state = Read-ChatterState
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  if (($now - [int64]$state.lastSpeakUnix) -lt $minGapSec) { return $false }
+  # Thoughts can speak a bit more often than generic chatter.
+  $gap = if ($Force) { [Math]::Max(6, [int]($minGapSec * 0.6)) } else { $minGapSec }
+  if (($now - [int64]$state.lastSpeakUnix) -lt $gap) { return $false }
 
   # Mid checking-files sequence: keep going once started (still rate-limited).
   if ($anim -eq "reading" -and [int]$state.checkingFilesStep -ge 1 -and [int]$state.checkingFilesStep -le 2) {
     return $true
   }
 
-  $roll = Get-Random -Minimum 1 -Maximum 101
-  if ($roll -gt [int]$chance[$anim]) { return $false }
+  if (-not $Force) {
+    $roll = Get-Random -Minimum 1 -Maximum 101
+    if ($roll -gt [int]$chance[$anim]) { return $false }
+  }
 
   $state.lastSpeakUnix = $now
   $state.lastAnim = $anim
@@ -1078,7 +1219,10 @@ if ($isShellOutcome) {
 }
 
 $anim = Get-AnimFromEvent $event
-$anim = Protect-WorkPose $anim
+# Agent thoughts always keep the thinking pose (don't steal into reading/typing).
+if ($hookName -ne "afterAgentThought") {
+  $anim = Protect-WorkPose $anim
+}
 
 # 2) Drive the pose directly (fast HTTP). Fail open.
 if ($anim) {
@@ -1098,10 +1242,37 @@ if ($anim) {
   }
 }
 
+# Agent thought block → speak a smart first-person aside (GPT, else cleaned thought).
+if ($hookName -eq "afterAgentThought") {
+  $thought = Get-ThoughtText $event
+  if (-not [string]::IsNullOrWhiteSpace($thought)) {
+    if (Should-Chatter "thinking" -Force) {
+      $line = Get-SmartOrCannedLine -Stage "thinking" -Event $event -Tool $toolName
+      if ($line) {
+        Cancel-IdleFart
+        Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "end" -Detail @{
+          hook = $hookName
+          line = $line
+          thought = $thought.Substring(0, [Math]::Min(180, $thought.Length))
+          pose = "thinking"
+        }
+        # Keep thinking pose while speaking the aside.
+        [void](Start-SpeakLine $line "thinking" -TurnId $script:TeDebugTurnId)
+        exit 0
+      }
+    }
+  }
+}
+
 # Ring: bell first (full clip), then done + task summary, then ambient thinking.
 # Immediate TTS was cutting off the bell via /play.
 if ($anim -eq "ring") {
   $line = Get-RingSpeakLine $event
+  # Optional GPT polish when we only have a generic done line.
+  if ($line -match '(?i)^Done\.?$' -or $line -match '(?i)^(All set|Finished|Okay, your turn)\.?$') {
+    $smartRing = Invoke-SmartChatterLine -Stage "ring" -Context (Read-LastAgentResponse $event)
+    if ($smartRing) { $line = Add-BossSometimes $smartRing }
+  }
   $ambientDelay = if ($line -match '(?i)^Done\.') { $ambientAfterSummarySec } else { $ambientAfterRingSec }
   # Mark chatter cooldown so nothing else talks over the bell wait.
   Mark-ChatterCooldown "ring"
@@ -1152,23 +1323,19 @@ if (-not (Should-Chatter $chatterAnim)) {
   exit 0
 }
 
-if ($chatterAnim -eq "reading") {
-  $line = Add-BossSometimes (Pick-ReadingLine)
-}
-else {
-  $pool = $lines[$chatterAnim]
-  if ($null -eq $pool -or $pool.Count -eq 0) {
-    Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "done" -Status "end" -Detail @{ source = "cursor" }
-    exit 0
-  }
-  $line = Add-BossSometimes ($pool[(Get-Random -Minimum 0 -Maximum $pool.Count)])
+$line = Get-SmartOrCannedLine -Stage $chatterAnim -Event $event -Tool $toolName
+if (-not $line) {
+  Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "done" -Status "end" -Detail @{ source = "cursor" }
+  exit 0
 }
 # Always /play/talking — never typing — so TTS does not stack on click samples.
+# Thinking asides keep the thinking pose.
+$speakPose = if ($chatterAnim -eq "thinking") { "thinking" } else { "talking" }
 Emit-TeDebug -TurnId $script:TeDebugTurnId -Stage "cursor" -Status "end" -Detail @{
   hook = $hookName
   line = $line
   pose = $chatterAnim
 }
-[void](Start-SpeakLine $line "talking" -TurnId $script:TeDebugTurnId)
+[void](Start-SpeakLine $line $speakPose -TurnId $script:TeDebugTurnId)
 
 exit 0
