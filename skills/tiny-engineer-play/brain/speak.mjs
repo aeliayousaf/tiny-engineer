@@ -11,6 +11,8 @@
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +23,7 @@ import {
   debugTurnId,
   debugSource,
 } from "./debug-emit.mjs";
+import { isQuietMode } from "./talk-mode.mjs";
 
 /** PCM s16le mono WAV → normalized RMS envelope (0..1) at hopMs steps. */
 function wavTalkEnvelope(wavBuf, hopMs = 40) {
@@ -385,24 +388,80 @@ function looksBusy(status, body) {
   return /busy|speaker failed/i.test(String(body || "")) || !body;
 }
 
+/**
+ * Chunked POST so the robot can drain its PCM jitter buffer during Wi-Fi gaps.
+ * Content-Length uploads block inside WebServer::readBytes and cannot idle-drain.
+ */
+function postPlayChunked(playUrl, headers, clip) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try {
+      u = new URL(playUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const lib = u.protocol === "https:" ? https : http;
+    const reqHeaders = { ...headers, "Transfer-Encoding": "chunked" };
+    delete reqHeaders["Content-Length"];
+    delete reqHeaders["content-length"];
+
+    const req = lib.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: `${u.pathname}${u.search}`,
+        method: "POST",
+        headers: reqHeaders,
+        timeout: 120000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const body = Buffer.concat(chunks).toString("utf8");
+          resolve({ status: res.statusCode || 0, body });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error("robot /play timed out"));
+    });
+
+    const CHUNK = 4096;
+    let offset = 0;
+    const writeMore = () => {
+      while (offset < clip.length) {
+        const end = Math.min(offset + CHUNK, clip.length);
+        const ok = req.write(clip.subarray(offset, end));
+        offset = end;
+        if (!ok) {
+          req.once("drain", writeMore);
+          return;
+        }
+      }
+      req.end();
+    };
+    writeMore();
+  });
+}
+
 async function postPlayWithRetry(playUrl, headers, clip) {
   let lastBody = "";
   let lastStatus = 0;
   for (let attempt = 0; attempt < BUSY_RETRIES; attempt++) {
-    const playRes = await fetch(playUrl, {
-      method: "POST",
-      headers,
-      body: clip,
-      signal: AbortSignal.timeout(120000),
-    });
+    const playRes = await postPlayChunked(playUrl, headers, clip);
     lastStatus = playRes.status;
-    lastBody = await playRes.text().catch(() => "");
-    if (playRes.ok) return lastBody;
-    if (looksBusy(playRes.status, lastBody)) {
+    lastBody = playRes.body || "";
+    if (lastStatus >= 200 && lastStatus < 300) return lastBody;
+    if (looksBusy(lastStatus, lastBody)) {
       await sleep(200 + attempt * 120);
       continue;
     }
-    throw new Error(`robot /play HTTP ${playRes.status}: ${lastBody}`);
+    throw new Error(`robot /play HTTP ${lastStatus}: ${lastBody}`);
   }
   throw new Error(`robot /play still busy after retries: ${lastStatus} ${lastBody}`);
 }
@@ -425,6 +484,10 @@ export async function speakToRobot(text, animation = "talking") {
   const cleaned = String(text || "").trim();
   if (!cleaned) throw new Error("empty speak text");
   const { turnId, source } = resolveSpeakTurn();
+  // Quiet mode only mutes Cursor hook chatter — Hey Jarvis / explicit speak stay on.
+  if (isQuietMode() && source === "cursor") {
+    return JSON.stringify({ ok: true, quiet: true, played_ms: 0 });
+  }
   const ttsT0 = Date.now();
   if (source === "speak" || source === "cursor") {
     await emitDebugEvent({
@@ -479,29 +542,31 @@ export async function speakToRobot(text, animation = "talking") {
   if (!ffmpeg) throw new Error("ffmpeg not found");
   // High-quality resample + tiny edge fade cuts clicky edges; mid-clip crackle
   // is usually robot I2S underrun (Wi-Fi stall / heavy tick) and needs firmware.
-  const ff = spawnSync(
-    ffmpeg,
-    [
-      "-y",
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-threads",
-      "1",
-      "-i",
-      rawPath,
-      "-af",
-      "aresample=resampler=soxr:precision=28,afade=t=in:st=0:d=0.008,areverse,afade=t=in:st=0:d=0.012,areverse",
-      "-ar",
-      "22050",
-      "-ac",
-      "1",
-      "-c:a",
-      "pcm_s16le",
-      clipWav,
-    ],
-    { encoding: "utf8" }
-  );
+  // Do NOT use afade=t=out without an EOF start time: st defaults to 0 and
+  // mutes the whole clip. This ffmpeg also rejects negative st, so fade-out is
+  // "fade-in at the start of the reversed stream".
+  const ffBase = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-threads",
+    "1",
+    "-i",
+    rawPath,
+  ];
+  const ffTail = ["-ar", "22050", "-ac", "1", "-c:a", "pcm_s16le", clipWav];
+  const edgeFade =
+    "afade=t=in:st=0:d=0.008,areverse,afade=t=in:st=0:d=0.012,areverse";
+  const afSoxr = `aresample=resampler=soxr:precision=28,${edgeFade}`;
+  let ff = spawnSync(ffmpeg, [...ffBase, "-af", afSoxr, ...ffTail], {
+    encoding: "utf8",
+  });
+  if (ff.status !== 0 || !fs.existsSync(clipWav)) {
+    ff = spawnSync(ffmpeg, [...ffBase, "-af", edgeFade, ...ffTail], {
+      encoding: "utf8",
+    });
+  }
   try {
     fs.unlinkSync(rawPath);
   } catch {

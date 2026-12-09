@@ -82,6 +82,22 @@ then a short quip — once only (no loop), so the firmware idle sleep timer can
 still reach `sleep_timeout`. It cancels when typing/reading starts again.
 Quiet typing/reading settles back to `thinking` after ~12s with no new hooks.
 
+## Talk mode: chatty vs quiet (Cursor only)
+
+- **Chatty** (default) — Cursor hooks speak asides / done lines as usual.
+- **Quiet** — Cursor poses still run, but hook chatter uses **no** ElevenLabs /
+  ChatGPT. **Hey Jarvis** wake/PTT is unchanged.
+
+Toggle from the Jarvis debug dashboard (**Chatty / Quiet** button), or:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\set-talk-mode.ps1" quiet
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\set-talk-mode.ps1" chatty
+```
+
+Stored in `%APPDATA%\tiny-engineer\talk-mode`. Override with
+`TINY_ENGINEER_TALK_MODE=quiet` in the env file.
+
 ## Automatic chatter (Cursor hooks)
 
 Global Cursor hooks run `scripts/hook-chatter.ps1`, which drives poses and
@@ -91,7 +107,8 @@ of the agent’s thought (e.g. Cursor “Thought: Adding open apps under Network
 robot speaks a matching aside in the thinking pose). Reading/typing use tool +
 file context the same way; canned `$lines` pools are the fallback.
 `$bossChance` controls how often “Boss” is added. Edit `$lines` / `$chance` in
-that script to change wording or how often it talks.
+that script to change wording or how often it talks. Quiet mode disables spoken
+chatter (poses continue).
 
 After a completed turn, the bell rings, then the robot speaks a short “Done …”
 summary from the latest `afterAgentResponse` text (falls back to a generic done

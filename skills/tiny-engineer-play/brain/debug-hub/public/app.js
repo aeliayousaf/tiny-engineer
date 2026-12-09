@@ -263,6 +263,9 @@ const el = {
   clearBtn: document.getElementById("clearBtn"),
   resetSpendBtn: document.getElementById("resetSpendBtn"),
   themeBtn: document.getElementById("themeBtn"),
+  talkModeBtn: document.getElementById("talkModeBtn"),
+  talkModeLabel: document.getElementById("talkModeLabel"),
+  talkModeIco: document.getElementById("talkModeIco"),
   opacityCtl: document.getElementById("opacityCtl"),
   opacityRange: document.getElementById("opacityRange"),
   opacityVal: document.getElementById("opacityVal"),
@@ -575,6 +578,20 @@ function tickClock() {
 tickClock();
 setInterval(tickClock, 1000);
 
+/** @type {"chatty"|"quiet"} */
+let talkMode = "chatty";
+
+function setTalkModeUi(mode) {
+  talkMode = mode === "quiet" ? "quiet" : "chatty";
+  const quiet = talkMode === "quiet";
+  if (el.talkModeLabel) el.talkModeLabel.textContent = quiet ? "Quiet" : "Chatty";
+  if (el.talkModeIco) el.talkModeIco.textContent = quiet ? "🔇" : "🔊";
+  if (el.talkModeBtn) {
+    el.talkModeBtn.classList.toggle("quiet", quiet);
+    el.talkModeBtn.setAttribute("aria-pressed", quiet ? "true" : "false");
+  }
+}
+
 function applySnapshot(data) {
   turns = new Map((data.turns || []).map((t) => [t.id, t]));
   currentTurnId = data.currentTurnId || null;
@@ -587,6 +604,7 @@ function applySnapshot(data) {
   if (data.elevenlabsQuota) elevenlabsQuota = data.elevenlabsQuota;
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
+  if (data.talkMode) setTalkModeUi(data.talkMode);
   render();
 }
 
@@ -1573,12 +1591,29 @@ function connect() {
         renderMachine();
       } else if (msg.type === "amplitude" && msg.talkAmplitude) {
         startTalkAmplitude(msg.talkAmplitude);
+      } else if (msg.type === "talkMode" && msg.talkMode) {
+        setTalkModeUi(msg.talkMode);
       }
     } catch {
       /* ignore */
     }
   };
 }
+
+el.talkModeBtn?.addEventListener("click", async () => {
+  const next = talkMode === "quiet" ? "chatty" : "quiet";
+  try {
+    const res = await fetch("/talk-mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: next }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (body.mode) setTalkModeUi(body.mode);
+  } catch {
+    /* ignore */
+  }
+});
 
 el.clearBtn.addEventListener("click", async () => {
   await fetch("/clear", { method: "POST" });
@@ -1591,11 +1626,18 @@ el.clearBtn.addEventListener("click", async () => {
 });
 
 el.resetSpendBtn?.addEventListener("click", async () => {
-  if (!confirm("Reset today / weekly spend totals?")) return;
+  if (
+    !confirm(
+      "Reset ALL spend history (today, week, and the 30-day graph)? This cannot be undone."
+    )
+  ) {
+    return;
+  }
   const res = await fetch("/ledger/reset", { method: "POST" });
   const body = await res.json().catch(() => ({}));
   if (body.ledger) ledger = body.ledger;
   renderTotals();
+  renderStrip();
 });
 
 const THEME_KEY = "te-debug-theme";

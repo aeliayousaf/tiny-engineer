@@ -546,7 +546,11 @@ async function openaiChatFirstSentence(messages) {
   const dec = new TextDecoder();
   let buf = "";
   let content = "";
+  let reply = "";
+  let locked = false;
   let usage = emptyUsage();
+  // Drain until [DONE] so stream_options.include_usage can land even after
+  // we lock the first spoken sentence.
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -563,36 +567,29 @@ async function openaiChatFirstSentence(messages) {
         } catch {
           /* ignore */
         }
-        return { reply: content.trim(), usage };
+        return { reply: (reply || content).trim(), usage };
       }
       try {
         const json = JSON.parse(data);
         if (json.usage) usage = addUsage(emptyUsage(), json.usage);
         const delta = json.choices?.[0]?.delta?.content;
-        if (delta) content += delta;
+        if (delta && !locked) content += delta;
       } catch {
         /* ignore partial */
       }
-      const sentence = content.match(/^(.+?[.!?])(?:\s|$)/);
-      if (sentence && sentence[1].trim().length >= 8) {
-        try {
-          reader.cancel();
-        } catch {
-          /* ignore */
+      if (!locked) {
+        const sentence = content.match(/^(.+?[.!?])(?:\s|$)/);
+        if (sentence && sentence[1].trim().length >= 8) {
+          reply = sentence[1].trim();
+          locked = true;
+        } else if (content.length >= 120) {
+          reply = content.trim();
+          locked = true;
         }
-        return { reply: sentence[1].trim(), usage };
-      }
-      if (content.length >= 120) {
-        try {
-          reader.cancel();
-        } catch {
-          /* ignore */
-        }
-        break;
       }
     }
   }
-  return { reply: content.trim(), usage };
+  return { reply: (reply || content).trim(), usage };
 }
 
 function appendHistory(userText, reply, imagePath) {

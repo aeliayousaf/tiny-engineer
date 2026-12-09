@@ -2,7 +2,8 @@
 # and open it in a borderless window (no browser chrome).
 param(
   [switch]$NoBrowser,
-  [switch]$Browser  # open default browser instead of borderless window
+  [switch]$Browser,  # open default browser instead of borderless window
+  [switch]$Restart   # kill and relaunch even if the hub is already up
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,23 +25,45 @@ function Test-DebugHubUp {
   }
 }
 
-# Reuse an already-running hub; otherwise (re)start one.
-$running = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.CommandLine -and ($_.CommandLine -match 'debug-hub[\\/]server\.mjs') }
-
-if (-not $running -or -not (Test-DebugHubUp)) {
-  if ($running) {
-    $running | ForEach-Object {
-      try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-    }
-    Start-Sleep -Milliseconds 300
+# Stale hubs (started before a code update) miss new routes like /talk-mode.
+function Test-DebugHubCurrent {
+  try {
+    $code = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/talk-mode"
+    return ($code -eq "200")
+  } catch {
+    return $false
   }
+}
+
+function Get-DebugHubProcesses {
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and ($_.CommandLine -match 'debug-hub[\\/]server\.mjs') }
+}
+
+function Stop-DebugHub {
+  Get-DebugHubProcesses | ForEach-Object {
+    try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  Start-Sleep -Milliseconds 300
+}
+
+function Start-DebugHub {
   Start-Process -FilePath "node.exe" -ArgumentList $hub -WindowStyle Hidden | Out-Null
   $deadline = (Get-Date).AddSeconds(8)
   do {
     Start-Sleep -Milliseconds 250
     if (Test-DebugHubUp) { break }
   } while ((Get-Date) -lt $deadline)
+}
+
+# Reuse a current hub; restart when missing, forced, or stale (old routes).
+$running = @(Get-DebugHubProcesses)
+$up = Test-DebugHubUp
+$current = if ($up) { Test-DebugHubCurrent } else { $false }
+
+if ($Restart -or -not $running -or -not $up -or -not $current) {
+  if ($running) { Stop-DebugHub }
+  Start-DebugHub
 }
 
 $url = "http://127.0.0.1:8766"
@@ -59,9 +82,10 @@ if (Test-Path -LiteralPath $openWin) {
     "-STA",
     "-NoProfile",
     "-ExecutionPolicy", "Bypass",
+    "-WindowStyle", "Hidden",
     "-File", $openWin,
     "-Url", $url
-  ) -WindowStyle Normal | Out-Null
+  ) -WindowStyle Hidden | Out-Null
 } else {
   Start-Process $url | Out-Null
 }

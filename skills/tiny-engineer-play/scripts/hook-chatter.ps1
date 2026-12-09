@@ -1156,7 +1156,37 @@ function Start-IdleFartSchedule {
   ) | Out-Null
 }
 
+function Get-TalkMode {
+  $envMode = [Environment]::GetEnvironmentVariable("TINY_ENGINEER_TALK_MODE")
+  if ([string]::IsNullOrWhiteSpace($envMode)) {
+    $map = Read-UserEnvFile
+    if ($map.ContainsKey("TINY_ENGINEER_TALK_MODE")) {
+      $envMode = [string]$map["TINY_ENGINEER_TALK_MODE"]
+    }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($envMode)) {
+    $m = $envMode.Trim().ToLowerInvariant()
+    if ($m -in @("quiet", "silent", "mute", "off")) { return "quiet" }
+    if ($m -in @("chatty", "loud", "on", "talk")) { return "chatty" }
+  }
+  $path = Join-Path $env:APPDATA "tiny-engineer\talk-mode"
+  if (Test-Path -LiteralPath $path) {
+    try {
+      $raw = (Get-Content -LiteralPath $path -Raw).Trim().ToLowerInvariant()
+      if ($raw -in @("quiet", "silent", "mute", "off")) { return "quiet" }
+      if ($raw -in @("chatty", "loud", "on", "talk")) { return "chatty" }
+    }
+    catch {}
+  }
+  return "chatty"
+}
+
+function Test-QuietMode {
+  return (Get-TalkMode) -eq "quiet"
+}
+
 function Should-Chatter([string]$anim, [switch]$Force, [string]$ContentKey = "") {
+  if (Test-QuietMode) { return $false }
   if (-not $lines.ContainsKey($anim) -and -not $Force) { return $false }
   if (-not $chance.ContainsKey($anim) -and -not $Force) { return $false }
 

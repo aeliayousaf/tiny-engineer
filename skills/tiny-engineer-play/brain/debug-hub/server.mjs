@@ -22,6 +22,7 @@ import {
   getSystemStatsCached,
   refreshSystemStats,
 } from "./system-stats.mjs";
+import { getTalkMode, setTalkMode } from "../talk-mode.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
@@ -323,6 +324,7 @@ function snapshot() {
     elevenlabsQuota: getElevenQuotaCached(),
     systemStats: getSystemStatsCached(),
     talkAmplitude,
+    talkMode: getTalkMode(),
   };
 }
 
@@ -392,6 +394,24 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "POST" && p === "/boot-speak") {
     send(res, 200, speakBootLine(BOOT_SPEAK_TEXT));
+    return;
+  }
+
+  if (req.method === "GET" && p === "/talk-mode") {
+    send(res, 200, { ok: true, mode: getTalkMode() });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/talk-mode") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const mode = setTalkMode(raw.mode || raw.talkMode || "");
+      broadcast({ type: "talkMode", talkMode: mode });
+      send(res, 200, { ok: true, mode });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
     return;
   }
 

@@ -28,6 +28,19 @@ if ($allowed -notcontains $Animation) {
   exit 1
 }
 
+# Quiet mode only mutes Cursor hook chatter (not Hey Jarvis / manual speak).
+$debugSource = [string]$env:TINY_ENGINEER_DEBUG_SOURCE
+if ($debugSource -eq "cursor") {
+  $talkModeJs = Join-Path (Split-Path -Parent $PSScriptRoot) "brain\talk-mode.mjs"
+  if ((Get-Command node -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $talkModeJs)) {
+    $mode = (& node.exe $talkModeJs 2>$null | Select-Object -Last 1)
+    if ([string]$mode -eq "quiet") {
+      Write-Output '{"ok":true,"quiet":true,"played_ms":0}'
+      exit 0
+    }
+  }
+}
+
 $speakJs = Join-Path (Split-Path -Parent $PSScriptRoot) "brain\speak.mjs"
 if ((Get-Command node -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $speakJs)) {
   & node.exe $speakJs $Text $Animation

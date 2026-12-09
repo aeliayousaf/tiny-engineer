@@ -672,6 +672,12 @@ button:hover {
   box-shadow: 0 0 14px rgba(61, 214, 255, 0.2);
 }
 
+button.talk-mode-btn.quiet {
+  border-color: rgba(240, 180, 41, 0.55);
+  color: var(--active, #f0b429);
+  box-shadow: 0 0 14px rgba(240, 180, 41, 0.18);
+}
+
 .btn-ico {
   opacity: 0.8;
 }
@@ -712,15 +718,13 @@ button:hover {
 .machine-card { grid-area: machine; }
 .gauges-card {
   grid-area: gauges;
-  gap: 0.28rem;
-  /* Keep title + rings inside the cell; size gauges by height so they don't
-     overflow upward into the heading when the row is short. */
+  gap: 0.35rem;
   overflow: hidden;
 }
 
 .gauges-card h2 {
   line-height: 1.45;
-  margin-bottom: 0.15rem;
+  margin-bottom: 0.2rem;
   padding-top: 0.08rem;
   flex-shrink: 0;
 }
@@ -912,20 +916,13 @@ html[data-theme="mono"] .history-total strong {
 .machine-gauges {
   display: flex;
   justify-content: space-evenly;
-  align-items: center;
   gap: 0.35rem;
-  flex: 0 1 auto;
-  min-height: 0;
-  max-height: 118px;
-  overflow: hidden;
+  flex: 0 0 auto;
 }
 
 .machine-gauges .gauge {
-  height: min(100%, 108px);
-  width: auto;
-  max-width: min(108px, 32%);
-  aspect-ratio: 1;
-  flex: 0 1 auto;
+  max-width: 108px;
+  width: min(108px, 34%);
 }
 
 .machine-gauges .gauge[data-mgauge="cpu"] .value,
@@ -1227,23 +1224,20 @@ html[data-theme="mono"] .history-total strong {
   display: flex;
   justify-content: space-evenly;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.45rem;
   flex: 1 1 auto;
-  min-height: 0;
-  max-height: 100%;
-  padding: 0.1rem 0 0.2rem;
+  min-height: 118px;
+  padding: 0.15rem 0 0.25rem;
   overflow: hidden;
 }
 
 .gauge {
   position: relative;
-  /* Prefer height budget from the card row so rings stay below the title. */
-  height: min(100%, 112px);
-  width: auto;
+  width: min(118px, 34%);
   aspect-ratio: 1;
-  flex: 0 1 auto;
-  max-width: min(112px, 32%);
-  margin: 0;
+  flex: 1 1 0;
+  max-width: 128px;
+  margin: 0 auto;
 }
 
 .gauge-ring {

@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isQuietMode } from "./talk-mode.mjs";
 
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
 
@@ -126,6 +127,7 @@ async function generateLine({ stage, context, tool, file }) {
 }
 
 async function main() {
+  if (isQuietMode()) return;
   const args = parseArgs(process.argv.slice(2));
   const stdin = await readStdinJson();
   const input = {

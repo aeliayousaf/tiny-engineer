@@ -28,10 +28,12 @@ constexpr size_t kChunkReadMax = 512;
 // One eye redraw can take longer than a 256-sample batch (~12 ms). Hold ~140 ms
 // of PCM before yielding so the shallow I2S DMA does not underrun (crackle/jitter).
 constexpr size_t kSamplesPerTick = 3072;
-// Prime ~180 ms into the DMA/write path before the first eye/servo tick so brief
-// Wi-Fi stalls at clip start do not click.
-constexpr size_t kPrebufferSamples = 3969;
+// Prime ~250 ms before the first eye/servo tick / keep that much in the jitter
+// ring so Wi-Fi stalls up to ~170 ms (measured) do not underrun I2S or freeze servos.
+constexpr size_t kPrebufferSamples = 5513;
+constexpr size_t kJitterKeepSamples = 5513;
 constexpr size_t kPrebufferCap = 8192;
+constexpr size_t kIdleDrainSamples = 512;
 
 // One POST /play request. loop() is blocked while the body streams, so the
 // session runs tickRobot() between speaker writes.
@@ -41,7 +43,9 @@ public:
     parser_.reset();
     started_ = false;
     primed_ = false;
-    prebufLen_ = 0;
+    ringCount_ = 0;
+    ringHead_ = 0;
+    ringTail_ = 0;
     sinceTick_ = 0;
     heldBusy_ = false;
     preempted_ = false;
@@ -104,9 +108,12 @@ public:
     // partial batch through onPcm and start the animation before the 400.
     if (!refusal_) {
       parser_->finish();
-      // Short clips may never reach kPrebufferSamples — flush what we held.
-      if (!preempted_ && !playAbortRequested() && !primed_ && prebufLen_ > 0) {
-        flushPrebuffer_(millis());
+      // Short clips / tail: play whatever remains in the jitter ring.
+      if (!preempted_ && !playAbortRequested()) {
+        if (!primed_ && ringCount_ > 0) {
+          primed_ = true;
+        }
+        drainRing_(/*keep=*/0, millis());
       }
       // The last batch is delivered inside finish(). A press there sets
       // preempted_ after the check above, and must still answer 409.
@@ -191,22 +198,35 @@ public:
       return;
     }
 
-    size_t offset = 0;
+    pushRing_(samples, count);
     if (!primed_) {
-      while (offset < count && prebufLen_ < kPrebufferSamples && prebufLen_ < kPrebufferCap) {
-        prebuf_[prebufLen_++] = samples[offset++];
-      }
-      if (prebufLen_ >= kPrebufferSamples || prebufLen_ >= kPrebufferCap) {
-        flushPrebuffer_(millis());
-      } else if (offset >= count) {
+      if (ringCount_ >= kPrebufferSamples || ringCount_ >= kPrebufferCap) {
+        primed_ = true;
+        drainRing_(kJitterKeepSamples, millis());
+      } else {
         pushButtonPoll();
-        return;
       }
+      return;
     }
+    // Keep ~250 ms queued so a Wi-Fi stall can be absorbed on the idle path.
+    drainRing_(kJitterKeepSamples, millis());
+  }
 
-    if (offset < count) {
-      writePcm_(samples + offset, count - offset, millis());
+  // Play from the jitter ring while the TCP socket has no bytes (chunked idle).
+  void idleDrain_() {
+    micPoll();
+    pushButtonPoll();
+    if (preempted_ || playAbortRequested()) {
+      return;
     }
+    if (primed_ && ringCount_ > 0) {
+      const size_t n = ringCount_ < kIdleDrainSamples ? ringCount_ : kIdleDrainSamples;
+      int16_t tmp[kIdleDrainSamples];
+      popRing_(tmp, n);
+      writePcm_(tmp, n, millis());
+      return;
+    }
+    tickRobotPlay();
   }
 
 private:
@@ -215,8 +235,10 @@ private:
   AnimationId previous_ = AnimationId::None;
   bool started_ = false;
   bool primed_ = false;
-  int16_t prebuf_[kPrebufferCap]{};
-  size_t prebufLen_ = 0;
+  int16_t ring_[kPrebufferCap]{};
+  size_t ringCount_ = 0;
+  size_t ringHead_ = 0;
+  size_t ringTail_ = 0;
   size_t sinceTick_ = 0;
   bool heldBusy_ = false;
   bool preempted_ = false;
@@ -258,14 +280,41 @@ private:
     }
   }
 
-  void flushPrebuffer_(uint32_t now) {
-    if (prebufLen_ == 0) {
-      primed_ = true;
-      return;
+  void pushRing_(const int16_t* samples, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+      if (ringCount_ >= kPrebufferCap) {
+        // Ring full: force a small drain so we do not drop speech samples.
+        int16_t tmp[kIdleDrainSamples];
+        const size_t n =
+          ringCount_ < kIdleDrainSamples ? ringCount_ : kIdleDrainSamples;
+        popRing_(tmp, n);
+        writePcm_(tmp, n, millis());
+        if (preempted_ || playAbortRequested()) {
+          return;
+        }
+      }
+      ring_[ringTail_] = samples[i];
+      ringTail_ = (ringTail_ + 1) % kPrebufferCap;
+      ringCount_++;
     }
-    primed_ = true;
-    writePcm_(prebuf_, prebufLen_, now);
-    prebufLen_ = 0;
+  }
+
+  void popRing_(int16_t* out, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+      out[i] = ring_[ringHead_];
+      ringHead_ = (ringHead_ + 1) % kPrebufferCap;
+      ringCount_--;
+    }
+  }
+
+  void drainRing_(size_t keep, uint32_t now) {
+    while (ringCount_ > keep && !preempted_ && !playAbortRequested()) {
+      const size_t excess = ringCount_ - keep;
+      const size_t n = excess < kIdleDrainSamples ? excess : kIdleDrainSamples;
+      int16_t tmp[kIdleDrainSamples];
+      popRing_(tmp, n);
+      writePcm_(tmp, n, now);
+    }
   }
 
   void releaseBusy_() {
@@ -311,9 +360,7 @@ void PlaySession::readChunked(NetworkClient& client) {
     const size_t room = reader.payloadRemaining();
     const int avail = client.available();
     if (avail <= 0) {
-      micPoll();
-      pushButtonPoll();
-      tickRobotPlay();
+      idleDrain_();
       if (preempted_ || playAbortRequested()) {
         break;
       }
