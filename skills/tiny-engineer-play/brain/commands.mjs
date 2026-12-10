@@ -427,7 +427,7 @@ export function matchOpenAppRequest(text) {
   );
   if (!m) return null;
   let app = String(m[1] || "")
-    .replace(/\b(app|application|program|please)\b/g, " ")
+    .replace(/\b(app|application|program|browser|please)\b/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!app || app.length < 2) return null;

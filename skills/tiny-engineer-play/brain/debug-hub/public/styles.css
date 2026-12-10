@@ -32,6 +32,8 @@
   --crit-b: #f87171;
   --gauge-tok: #8ab4ff;
   --gauge-el: #e6c07b;
+  --gauge-fable: #5eead4;
+  --gauge-dg: #a78bfa;
   --glow: 0 0 24px rgba(40, 140, 220, 0.06);
   --font: "IBM Plex Mono", ui-monospace, monospace;
   --display: Orbitron, Syne, system-ui, sans-serif;
@@ -73,6 +75,8 @@ html[data-theme="mono"] {
   --crit-b: #bae6fd;
   --gauge-tok: #7dd3fc;
   --gauge-el: #5ef0ff;
+  --gauge-fable: #67e8f9;
+  --gauge-dg: #7dd3fc;
   --glow: 0 0 28px rgba(56, 220, 255, 0.22);
   --glass-blur: blur(20px) saturate(1.45);
 }
@@ -684,6 +688,12 @@ button.tts-provider-btn.fable {
   box-shadow: 0 0 14px rgba(94, 234, 212, 0.18);
 }
 
+button.tts-provider-btn.deepgram {
+  border-color: rgba(167, 139, 250, 0.6);
+  color: #c4b5fd;
+  box-shadow: 0 0 14px rgba(167, 139, 250, 0.22);
+}
+
 .btn-ico {
   opacity: 0.8;
 }
@@ -852,6 +862,11 @@ html[data-theme="mono"] .history-total strong {
   box-shadow: 0 0 6px rgba(94, 240, 255, 0.5);
 }
 
+.spend-graph-legend .lg-dg {
+  background: var(--gauge-dg, #a78bfa);
+  box-shadow: 0 0 6px rgba(167, 139, 250, 0.55);
+}
+
 .spend-graph {
   display: block;
   width: 100%;
@@ -866,6 +881,10 @@ html[data-theme="mono"] .history-total strong {
 
 .spend-graph .sg-el {
   fill: rgba(94, 240, 255, 0.55);
+}
+
+.spend-graph .sg-dg {
+  fill: rgba(167, 139, 250, 0.72);
 }
 
 .spend-graph .sg-gpt {
@@ -1400,6 +1419,24 @@ html[data-theme="mono"] .history-total strong {
 .gauge[data-gauge="credits"] .value,
 .gauge[data-gauge="credits"] .hud-seg,
 .gauge[data-gauge="credits"] .hud-bezel {
+  stroke: var(--gauge-el);
+}
+
+.gauge[data-gauge="credits"][data-tts="openai"] .value,
+.gauge[data-gauge="credits"][data-tts="openai"] .hud-seg,
+.gauge[data-gauge="credits"][data-tts="openai"] .hud-bezel {
+  stroke: var(--gauge-fable);
+}
+
+.gauge[data-gauge="credits"][data-tts="deepgram"] .value,
+.gauge[data-gauge="credits"][data-tts="deepgram"] .hud-seg,
+.gauge[data-gauge="credits"][data-tts="deepgram"] .hud-bezel {
+  stroke: var(--gauge-dg);
+}
+
+.gauge[data-gauge="credits"][data-tts="elevenlabs"] .value,
+.gauge[data-gauge="credits"][data-tts="elevenlabs"] .hud-seg,
+.gauge[data-gauge="credits"][data-tts="elevenlabs"] .hud-bezel {
   stroke: var(--gauge-el);
 }
 

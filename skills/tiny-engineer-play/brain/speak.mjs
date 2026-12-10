@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /**
  * Fast in-process TTS → robot /play (no PowerShell spawn).
- * Prefers ElevenLabs when ELEVENLABS_API_KEY + ELEVENLABS_VOICE_ID are set;
- * falls back to OpenAI (fable / gpt-4o-mini-tts).
+ * Voice: ElevenLabs or OpenAI Fable (TTS_PROVIDER). Deepgram is STT-only.
  *
  * Concurrent speaks share a cross-process lock and retry on robot "busy"
  * so overlapping /play does not chop the clip.
@@ -18,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   emitDebugEvent,
+  emitDebugEventReliable,
   emitTalkAmplitude,
   emitTalkAmplitudeEnd,
   debugTurnId,
@@ -182,7 +182,31 @@ function elevenConfigured() {
 /** @returns {"elevenlabs"|"openai"} */
 function preferProvider() {
   const forced = env("TTS_PROVIDER", "auto").trim().toLowerCase();
-  if (forced === "openai" || forced === "elevenlabs") return forced;
+  if (
+    forced === "openai" ||
+    forced === "fable" ||
+    forced === "chatgpt" ||
+    forced === "gpt"
+  ) {
+    return "openai";
+  }
+  if (
+    forced === "elevenlabs" ||
+    forced === "eleven" ||
+    forced === "11labs" ||
+    forced === "el"
+  ) {
+    return "elevenlabs";
+  }
+  // Legacy TTS_PROVIDER=deepgram → ElevenLabs voice (Deepgram stays STT-only).
+  if (
+    forced === "deepgram" ||
+    forced === "dg" ||
+    forced === "aura" ||
+    forced === "deep"
+  ) {
+    return "elevenlabs";
+  }
   return elevenConfigured() ? "elevenlabs" : "openai";
 }
 
@@ -356,15 +380,68 @@ async function synthesizeOpenAI(text) {
     throw new Error(`OpenAI TTS HTTP ${ttsRes.status}: ${err}`);
   }
   const spoken = text.slice(0, 4096);
+  const characters = [...spoken].length;
+  // List price: tts-1 $15 / 1M chars, tts-1-hd $30 / 1M. Override via env.
+  const per1m = /hd/i.test(String(model || ""))
+    ? Number(env("OPENAI_TTS_HD_USD_PER_1M", "30")) || 30
+    : Number(env("OPENAI_TTS_USD_PER_1M", "15")) || 15;
+  const usd = Math.round((characters / 1e6) * per1m * 1e6) / 1e6;
   const buf = Buffer.from(await ttsRes.arrayBuffer());
   if (buf.length < 64) throw new Error("OpenAI TTS returned empty audio");
   return {
     buffer: buf,
     ext: "wav",
     openai_tts: {
-      characters: [...spoken].length,
+      characters,
+      usd,
       model,
       voice,
+    },
+  };
+}
+
+async function synthesizeDeepgram(text) {
+  const key = env("DEEPGRAM_API_KEY", "").trim();
+  if (!key) throw new Error("DEEPGRAM_API_KEY missing");
+
+  // Aura-2 model id includes the voice (e.g. aura-2-thalia-en).
+  const model = env("DEEPGRAM_TTS_MODEL", "aura-2-thalia-en").trim();
+  const spoken = text.slice(0, 2500);
+  const characters = [...spoken].length;
+  // Rough Aura list price ~$0.015 / 1k chars. Override via DEEPGRAM_TTS_USD_PER_1K.
+  const per1k = Number(env("DEEPGRAM_TTS_USD_PER_1K", "0.015")) || 0.015;
+  const usd = Math.round((characters / 1000) * per1k * 1e6) / 1e6;
+
+  const url = new URL("https://api.deepgram.com/v1/speak");
+  url.searchParams.set("model", model);
+  // linear16 + sample rate → easy for ffmpeg → robot WAV.
+  url.searchParams.set("encoding", "linear16");
+  url.searchParams.set("sample_rate", "24000");
+  url.searchParams.set("container", "wav");
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Token ${key}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ text: spoken }),
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => res.statusText);
+    throw new Error(`Deepgram TTS HTTP ${res.status}: ${err}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 64) throw new Error("Deepgram TTS returned empty audio");
+  return {
+    buffer: buf,
+    ext: "wav",
+    deepgram_tts: {
+      characters,
+      usd,
+      model,
+      voice: model,
     },
   };
 }
@@ -512,6 +589,7 @@ export async function speakToRobot(text, animation = "talking") {
   let provider = "unknown";
   let elevenlabs = null;
   let openaiTts = null;
+  let deepgramTts = null;
   try {
     const synth = await synthesizeSpeech(cleaned);
     rawBuf = synth.buffer;
@@ -519,8 +597,9 @@ export async function speakToRobot(text, animation = "talking") {
     provider = synth.provider || provider;
     elevenlabs = synth.elevenlabs || null;
     openaiTts = synth.openai_tts || null;
+    deepgramTts = synth.deepgram_tts || null;
   } catch (err) {
-    await emitDebugEvent({
+    await emitDebugEventReliable({
       turnId,
       source,
       stage: "tts",
@@ -539,7 +618,16 @@ export async function speakToRobot(text, animation = "talking") {
   fs.writeFileSync(rawPath, rawBuf);
 
   const ffmpeg = findFfmpeg();
-  if (!ffmpeg) throw new Error("ffmpeg not found");
+  if (!ffmpeg) {
+    await emitDebugEventReliable({
+      turnId,
+      source,
+      stage: "tts",
+      status: "error",
+      detail: { error: "ffmpeg not found", source },
+    });
+    throw new Error("ffmpeg not found");
+  }
   // High-quality resample + tiny edge fade cuts clicky edges; mid-clip crackle
   // is usually robot I2S underrun (Wi-Fi stall / heavy tick) and needs firmware.
   // Do NOT use afade=t=out without an EOF start time: st defaults to 0 and
@@ -573,14 +661,24 @@ export async function speakToRobot(text, animation = "talking") {
     /* ignore */
   }
   if (ff.status !== 0 || !fs.existsSync(clipWav)) {
-    throw new Error(`ffmpeg failed: ${ff.stderr || ff.status}`);
+    const errMsg = `ffmpeg failed: ${ff.stderr || ff.status}`;
+    await emitDebugEventReliable({
+      turnId,
+      source,
+      stage: "tts",
+      status: "error",
+      detail: { error: errMsg, source },
+    });
+    throw new Error(errMsg);
   }
 
   {
     const detail = { provider, source };
     if (elevenlabs) detail.elevenlabs = elevenlabs;
     if (openaiTts) detail.openai_tts = openaiTts;
-    await emitDebugEvent({
+    if (deepgramTts) detail.deepgram_tts = deepgramTts;
+    // Retry — a dropped tts/end leaves the dashboard card stuck orange.
+    await emitDebugEventReliable({
       turnId,
       source,
       stage: "tts",

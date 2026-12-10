@@ -246,14 +246,14 @@
                 <span>GPT tok</span>
               </div>
             </div>
-            <div class="gauge" data-gauge="credits" title="ElevenLabs characters remaining this billing period">
+            <div class="gauge" data-gauge="credits" data-tts="elevenlabs" title="Voice quota / today’s TTS usage">
               <svg viewBox="0 0 96 96" class="gauge-ring">
                 <circle class="track" cx="48" cy="48" r="38" />
                 <circle class="value" cx="48" cy="48" r="38" />
               </svg>
               <div class="gauge-label">
                 <strong id="gaugeCreditsVal">—</strong>
-                <span>EL left</span>
+                <span id="gaugeCreditsCap">EL left</span>
               </div>
             </div>
           </div>
@@ -393,7 +393,7 @@
             <div
               class="history-total"
               id="historyTotal"
-              title="Today’s total spend (ChatGPT + ElevenLabs). Resets daily; history stays in the graph."
+              title="Today’s total spend (ChatGPT + Deepgram + ElevenLabs + Fable). Resets daily; history stays in the graph."
             >
               <span class="history-total-label">Today</span>
               <strong id="historyTotalUsd">—</strong>
@@ -403,7 +403,9 @@
             <div class="spend-graph-head">
               <span class="qa-label">30-day spend</span>
               <span class="spend-graph-legend">
-                <i class="lg-gpt"></i> GPT <i class="lg-el"></i> ElevenLabs
+                <i class="lg-gpt"></i> GPT
+                <i class="lg-dg"></i> Deepgram
+                <i class="lg-el"></i> ElevenLabs
               </span>
             </div>
             <svg

@@ -42,6 +42,7 @@ export function debugSource() {
  * @param {number} [opts.ms]
  * @param {object} [opts.detail]
  * @param {string} [opts.source] jarvis | cursor | speak
+ * @param {number} [opts.timeoutMs] per-attempt fetch timeout (default 800)
  */
 export async function emitDebugEvent({
   turnId,
@@ -50,6 +51,7 @@ export async function emitDebugEvent({
   ms,
   detail,
   source,
+  timeoutMs = 800,
 } = {}) {
   const id = String(turnId || debugTurnId() || "").trim();
   const st = String(stage || "").trim();
@@ -70,17 +72,37 @@ export async function emitDebugEvent({
         ? { source: src }
         : undefined;
   if (det) body.detail = det;
+  const timeout = Math.max(200, Number(timeoutMs) || 800);
   try {
     const res = await fetch(HUB, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(800),
+      signal: AbortSignal.timeout(timeout),
     });
     return res.ok;
   } catch {
     return false;
   }
+}
+
+/**
+ * Retry a few times for stage ends the dashboard must not miss (e.g. tts/end).
+ * Still never throws — Jarvis keeps going if the hub is down.
+ */
+export async function emitDebugEventReliable(opts = {}, { attempts = 3 } = {}) {
+  const n = Math.max(1, Number(attempts) || 3);
+  for (let i = 0; i < n; i++) {
+    const ok = await emitDebugEvent({
+      ...opts,
+      timeoutMs: opts.timeoutMs ?? 1500,
+    });
+    if (ok) return true;
+    if (i + 1 < n) {
+      await new Promise((r) => setTimeout(r, 60 * (i + 1)));
+    }
+  }
+  return false;
 }
 
 export function emitDebugEventBackground(opts) {

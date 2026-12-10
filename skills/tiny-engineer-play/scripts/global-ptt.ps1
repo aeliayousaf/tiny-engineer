@@ -138,6 +138,16 @@ function Ensure-OpenAiKey {
   throw "OPENAI_API_KEY not set. Add it to %APPDATA%\tiny-engineer\env"
 }
 
+function Read-LastSttSpend {
+  $path = Join-Path $env:TEMP "te-last-stt-spend.json"
+  if (-not (Test-Path -LiteralPath $path)) { return $null }
+  try {
+    return Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
+  } catch {
+    return $null
+  }
+}
+
 function Invoke-WhisperStt([string]$WavPath) {
   if (-not (Test-Path -LiteralPath $transcribeJs)) { return $null }
   # Command turns must not inherit a Jarvis-biased prompt (echoes as the
@@ -675,7 +685,15 @@ function Invoke-RecordedTurn {
       Invoke-Speak "Yes Boss?"
       return "ok"
     }
-    Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail @{ transcript = $transcript }
+    $sttDetail = @{ transcript = $transcript }
+    $sttSpend = Read-LastSttSpend
+    if ($sttSpend -and $sttSpend.deepgram_stt) {
+      $sttDetail.deepgram_stt = $sttSpend.deepgram_stt
+    }
+    if ($sttSpend -and $sttSpend.openai_stt) {
+      $sttDetail.openai_stt = $sttSpend.openai_stt
+    }
+    Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail $sttDetail
     Invoke-DebugEvent -TurnId $turnId -Stage "command" -Status "end" -Detail @{ transcript = $transcript }
 
     $needEyes = Test-NeedsEyes $transcript

@@ -11,10 +11,16 @@ const execFileAsync = promisify(execFile);
 const PS = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 $cpu = 0
+$cpuName = ''
+$cpuCores = 0
 try {
-  $cpu = [math]::Round((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average, 1)
+  $procs = @(Get-CimInstance Win32_Processor)
+  $cpu = [math]::Round(($procs | Measure-Object -Property LoadPercentage -Average).Average, 1)
+  $cpuName = [string]($procs[0].Name)
+  $cpuCores = [int](($procs | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum)
 } catch {}
 $os = Get-CimInstance Win32_OperatingSystem
+$osName = [string]$os.Caption
 $memTotal = [int64]$os.TotalVisibleMemorySize * 1024
 $memFree = [int64]$os.FreePhysicalMemory * 1024
 $disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
@@ -58,6 +64,9 @@ try {
 } catch {}
 [ordered]@{
   cpu = $cpu
+  cpuName = $cpuName
+  cpuCores = $cpuCores
+  osName = $osName
   memTotal = $memTotal
   memFree = $memFree
   disks = $disks
@@ -253,7 +262,10 @@ export async function refreshSystemStats() {
     ok: true,
     hostname: String(raw.hostname || os.hostname()),
     platform: os.platform(),
+    osName: String(raw.osName || ""),
     cpu,
+    cpuName: String(raw.cpuName || "").trim() || null,
+    cpuCores: Number(raw.cpuCores) || os.cpus()?.length || null,
     memTotal,
     memFree,
     memUsed,

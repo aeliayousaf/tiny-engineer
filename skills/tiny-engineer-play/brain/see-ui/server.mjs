@@ -14,7 +14,8 @@ import {
   apiKey,
   loadHistory,
 } from "../chat.mjs";
-import { transcribeFile } from "../transcribe.mjs";
+import { transcribeFileDetailed } from "../transcribe.mjs";
+import { emitDebugEvent, debugTurnId } from "../debug-emit.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
@@ -92,7 +93,22 @@ async function handleTurn(payload) {
     if (audioBase64) {
       const audioBuf = Buffer.from(audioBase64, "base64");
       audioPath = writeTemp("te-ui-audio", extForMime(audioMime), audioBuf);
-      transcript = await transcribeFile(audioPath);
+      const stt = await transcribeFileDetailed(audioPath);
+      transcript = stt.text;
+      if (stt.deepgram_stt) {
+        const turnId =
+          debugTurnId() || `jarvis-see-${Date.now().toString(36)}`;
+        emitDebugEvent({
+          turnId,
+          source: "jarvis",
+          stage: "stt",
+          status: "end",
+          detail: {
+            transcript,
+            deepgram_stt: stt.deepgram_stt,
+          },
+        }).catch(() => {});
+      }
     }
 
     if (!transcript) {

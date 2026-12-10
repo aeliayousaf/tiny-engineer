@@ -123,6 +123,8 @@ function emptySpend() {
     chatgpt: null,
     elevenlabs: null,
     openai_tts: null,
+    deepgram_tts: null,
+    deepgram_stt: null,
   };
 }
 
@@ -158,13 +160,54 @@ function mergeSpend(turn, detail) {
     };
   }
   if (detail.openai_tts && typeof detail.openai_tts === "object") {
-    const prev = turn.spend.openai_tts || { characters: 0, calls: 0 };
+    const prev = turn.spend.openai_tts || { characters: 0, usd: 0, calls: 0 };
+    const per1m = /hd/i.test(String(detail.openai_tts.model || prev.model || ""))
+      ? Number(process.env.OPENAI_TTS_HD_USD_PER_1M) || 30
+      : Number(process.env.OPENAI_TTS_USD_PER_1M) || 15;
+    const chars = Number(detail.openai_tts.characters) || 0;
+    const addUsd = Number.isFinite(Number(detail.openai_tts.usd))
+      ? Number(detail.openai_tts.usd)
+      : Math.round((chars / 1e6) * per1m * 1e6) / 1e6;
     turn.spend.openai_tts = {
-      characters:
-        (prev.characters || 0) + (Number(detail.openai_tts.characters) || 0),
+      characters: (prev.characters || 0) + chars,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
       calls: (prev.calls || 0) + 1,
       model: detail.openai_tts.model || prev.model || null,
       voice: detail.openai_tts.voice || prev.voice || null,
+    };
+  }
+  if (detail.deepgram_tts && typeof detail.deepgram_tts === "object") {
+    const prev = turn.spend.deepgram_tts || { characters: 0, usd: 0, calls: 0 };
+    const chars = Number(detail.deepgram_tts.characters) || 0;
+    const per1k = Number(process.env.DEEPGRAM_TTS_USD_PER_1K) || 0.015;
+    const addUsd = Number.isFinite(Number(detail.deepgram_tts.usd))
+      ? Number(detail.deepgram_tts.usd)
+      : Math.round((chars / 1000) * per1k * 1e6) / 1e6;
+    turn.spend.deepgram_tts = {
+      characters: (prev.characters || 0) + chars,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
+      calls: (prev.calls || 0) + 1,
+      model: detail.deepgram_tts.model || prev.model || null,
+      voice: detail.deepgram_tts.voice || prev.voice || null,
+    };
+  }
+  if (detail.deepgram_stt && typeof detail.deepgram_stt === "object") {
+    const prev = turn.spend.deepgram_stt || {
+      duration_sec: 0,
+      usd: 0,
+      calls: 0,
+    };
+    const sec = Number(detail.deepgram_stt.duration_sec) || 0;
+    const perMin = Number(process.env.DEEPGRAM_STT_USD_PER_MIN) || 0.0077;
+    const addUsd = Number.isFinite(Number(detail.deepgram_stt.usd))
+      ? Number(detail.deepgram_stt.usd)
+      : Math.round((sec / 60) * perMin * 1e6) / 1e6;
+    turn.spend.deepgram_stt = {
+      duration_sec:
+        Math.round(((Number(prev.duration_sec) || 0) + sec) * 1000) / 1000,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
+      calls: (prev.calls || 0) + 1,
+      model: detail.deepgram_stt.model || prev.model || null,
     };
   }
 }
@@ -201,6 +244,40 @@ function ensureTurn(turnId, source = "jarvis") {
     }
   }
   return turns.get(turnId);
+}
+
+/** Mark a still-active stage done when a later stage proves it finished. */
+function closeLingeringStage(turn, id, t, closedBy) {
+  const st = turn?.stages?.[id];
+  if (!st || st.status !== "active") return false;
+  st.status = "done";
+  st.endedAt = t;
+  if (st.ms == null && st.startedAt != null) {
+    st.ms = Math.max(0, t - st.startedAt);
+  }
+  st.detail = { ...st.detail, closed_by: closedBy };
+  return true;
+}
+
+function stagePastStart(st) {
+  return st && st.status && st.status !== "pending";
+}
+
+/** Heal turns where tts/end was dropped but play/done already advanced. */
+function healSpeechStages(turn) {
+  if (!turn?.stages) return;
+  const t =
+    turn.stages.done?.endedAt ||
+    turn.stages.done?.startedAt ||
+    turn.stages.play?.endedAt ||
+    turn.stages.play?.startedAt ||
+    Date.now();
+  if (stagePastStart(turn.stages.play) || stagePastStart(turn.stages.done)) {
+    closeLingeringStage(turn, "tts", t, "heal");
+  }
+  if (stagePastStart(turn.stages.done)) {
+    closeLingeringStage(turn, "play", t, "heal");
+  }
 }
 
 function ingestEvent(raw) {
@@ -255,6 +332,17 @@ function ingestEvent(raw) {
     st.detail = { ...st.detail, ...detail, error: detail.error || true };
   }
 
+  // Safety: a dropped tts/end must not leave the card stuck "active" after play/done.
+  if (
+    (stage === "play" && (status === "start" || status === "end")) ||
+    (stage === "done" && (status === "end" || status === "start"))
+  ) {
+    closeLingeringStage(turn, "tts", t, stage);
+  }
+  if (stage === "done" && (status === "end" || status === "start")) {
+    closeLingeringStage(turn, "play", t, "done");
+  }
+
   if (detail.transcript) turn.question = String(detail.transcript);
   if (detail.question) turn.question = String(detail.question);
   if (detail.reply) turn.answer = String(detail.reply);
@@ -276,7 +364,13 @@ function ingestEvent(raw) {
   mergeSpend(turn, detail);
 
   let ledger = null;
-  if (detail.chatgpt || detail.elevenlabs || detail.openai_tts) {
+  if (
+    detail.chatgpt ||
+    detail.elevenlabs ||
+    detail.openai_tts ||
+    detail.deepgram_tts ||
+    detail.deepgram_stt
+  ) {
     ledger = recordSpend({ t, source, turnId, detail });
   }
 
@@ -324,6 +418,7 @@ let lastSpendDayKey = dayKey();
 
 function snapshot() {
   pruneTurnsToToday();
+  for (const turn of turns.values()) healSpeechStages(turn);
   const list = [...turns.values()].sort((a, b) => b.startedAt - a.startedAt);
   return {
     currentTurnId,
@@ -517,6 +612,18 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "GET" && p === "/ledger") {
     send(res, 200, ledgerSummary());
+    return;
+  }
+
+  if (req.method === "GET" && p === "/system-stats") {
+    const cached = getSystemStatsCached();
+    // Prefer a recent sample; refresh if hub just started or cache is empty.
+    if (cached?.ok && cached.t && Date.now() - cached.t < 4000) {
+      send(res, 200, cached);
+      return;
+    }
+    const fresh = await refreshSystemStats();
+    send(res, 200, fresh);
     return;
   }
 

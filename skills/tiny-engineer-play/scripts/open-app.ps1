@@ -23,13 +23,58 @@ function Write-Opened([string]$Label) {
   Write-Output ("opened:" + $Label)
 }
 
-# Common spoken nicknames → Start-Process / Start Menu friendly targets.
+function Resolve-AppPathExe([string]$ExeName) {
+  # Registry App Paths (works even when PATH is empty / App Execution Alias is off).
+  $keys = @(
+    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$ExeName",
+    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\$ExeName",
+    "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$ExeName"
+  )
+  foreach ($k in $keys) {
+    if (-not (Test-Path -LiteralPath $k)) { continue }
+    try {
+      $def = (Get-ItemProperty -LiteralPath $k -ErrorAction Stop).'(default)'
+      if ($def -and (Test-Path -LiteralPath $def)) { return [string]$def }
+    } catch {}
+  }
+  return $null
+}
+
+# Common spoken nicknames → Start-Process / Start Menu / absolute exe targets.
+$chromeExe = Resolve-AppPathExe "chrome.exe"
+if (-not $chromeExe) {
+  foreach ($p in @(
+      "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+      "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+      "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+    )) {
+    if (Test-Path -LiteralPath $p) { $chromeExe = $p; break }
+  }
+}
+$edgeExe = Resolve-AppPathExe "msedge.exe"
+if (-not $edgeExe) {
+  foreach ($p in @(
+      "$env:ProgramFiles (x86)\Microsoft\Edge\Application\msedge.exe",
+      "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+    )) {
+    if (Test-Path -LiteralPath $p) { $edgeExe = $p; break }
+  }
+}
+$firefoxExe = Resolve-AppPathExe "firefox.exe"
+$chromeTargets = @($chromeExe, "chrome", "Google Chrome") | Where-Object { $_ }
+$edgeTargets = @($edgeExe, "msedge", "Microsoft Edge") | Where-Object { $_ }
+$firefoxTargets = @($firefoxExe, "firefox", "Firefox") | Where-Object { $_ }
+
 $aliases = @{
-  "chrome" = @("chrome", "Google Chrome")
-  "google chrome" = @("chrome", "Google Chrome")
-  "edge" = @("msedge", "Microsoft Edge")
-  "microsoft edge" = @("msedge", "Microsoft Edge")
-  "firefox" = @("firefox", "Firefox")
+  "chrome" = $chromeTargets
+  "google chrome" = $chromeTargets
+  "chrome browser" = $chromeTargets
+  "google chrome browser" = $chromeTargets
+  "edge" = $edgeTargets
+  "microsoft edge" = $edgeTargets
+  "edge browser" = $edgeTargets
+  "firefox" = $firefoxTargets
+  "firefox browser" = $firefoxTargets
   "spotify" = @("spotify", "Spotify")
   "discord" = @("discord", "Discord")
   "slack" = @("slack", "Slack")
@@ -134,12 +179,32 @@ function Try-StartMenu([string]$Query) {
   return $null
 }
 
+# Spoken fluff: "chrome browser" / "the Spotify app" → core name for aliases.
+$normalized = ($n -replace '\b(app|application|program|browser)\b', ' ').Trim()
+$normalized = ($normalized -replace '\s+', ' ').ToLowerInvariant()
 $key = $n.ToLowerInvariant()
 $candidates = @()
 if ($aliases.ContainsKey($key)) {
   $candidates += $aliases[$key]
 }
+if ($normalized -and $normalized -ne $key -and $aliases.ContainsKey($normalized)) {
+  $candidates += $aliases[$normalized]
+}
 $candidates += $n
+if ($normalized -and $normalized -ne $key) {
+  $candidates += $normalized
+}
+# De-dupe while preserving order.
+$seen = @{}
+$candidates = @(
+  foreach ($c in $candidates) {
+    if ([string]::IsNullOrWhiteSpace($c)) { continue }
+    $ck = [string]$c
+    if ($seen.ContainsKey($ck)) { continue }
+    $seen[$ck] = $true
+    $ck
+  }
+)
 
 foreach ($c in $candidates) {
   if (Try-Start $c) {
@@ -149,6 +214,9 @@ foreach ($c in $candidates) {
 }
 
 $menu = Try-StartMenu $n
+if (-not $menu -and $normalized -and $normalized -ne $key) {
+  $menu = Try-StartMenu $normalized
+}
 if ($menu) {
   Write-Opened $menu
   exit 0

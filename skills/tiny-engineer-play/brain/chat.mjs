@@ -35,6 +35,18 @@ import {
 } from "./world-tools.mjs";
 import { playSpotify, SPOTIFY_TOOL_DEF } from "./spotify.mjs";
 import {
+  playYouTube,
+  YOUTUBE_TOOL_DEF,
+  looksLikeYouTubePlay,
+} from "./youtube.mjs";
+import { PC_STATS_TOOL_DEF, runPcStatsTool } from "./pc-stats.mjs";
+import {
+  DASHBOARD_STATS_TOOL_DEF,
+  fetchDashboardStats,
+  formatDashboardStats,
+  runDashboardStatsTool,
+} from "./dashboard-stats.mjs";
+import {
   emitDebugEvent,
   debugTurnId,
   emitEyesFrameBackground,
@@ -70,6 +82,8 @@ Answer their spoken question first — that is the priority.
 This is a continuing conversation: use recent chat history to resolve follow-ups like "that one", "the first", "yes", "play it", or "what about tomorrow" when the user wakes again. Do not pretend you forgot the prior turn.
 Prefer acting over asking. Do not end replies with a question unless the user explicitly asked you to choose or clarify. If a detail is vague, pick a sensible default or say you need the name in one short statement — do not interrogate.
 The system message includes the PC's live local date and time — use that for "what time is it", "what's the date", day of week, etc. Do not invent the clock.
+When asked about this PC's RAM, memory, CPU, GPU, disk space, free space, or specs, use the live dashboard/PC stats provided in this turn (or call get_dashboard_stats / get_pc_stats). Answer with the real numbers — never say you cannot see the machine. Round RAM to whole gigabytes when speaking.
+When asked about the debug dashboard, spend, cost, dollars, ChatGPT tokens, ElevenLabs credits/characters/quota, OpenAI TTS usage, which stage was slowest/longest, latency, or turn timings — use the live dashboard stats in this turn (or call get_dashboard_stats). You can see the same numbers as the dashboard. Never say you cannot check spend or timings.
 When asked about weather, forecast, temperature, rain, or snow outdoors, use the live weather data provided in this turn (or call get_weather). Never reuse temperatures or conditions from earlier chat history — those go stale.
 For reminders (remind me, set a reminder, what are my reminders, cancel reminder), use set_reminder / list_reminders / cancel_reminder.
 For news or headlines, call get_news (optional topic).
@@ -80,8 +94,9 @@ If the thing they asked about is not in the frame (for example hands or fingers 
 Do not invent a real name from their face; "Boss" or "you" is fine.
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
-To play a song/artist on Spotify (play X, play X on Spotify, put on X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
-When the user packs several asks into one sentence (open X and play Y, remind me and what's the weather, ring the bell then open Chrome), call EVERY needed tool in that same turn — multiple tool calls together. Do not stop after the first ask.
+To play a song/artist on Spotify (play X on Spotify, put on X, play the song X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
+To play or search a video/trailer/teaser/clip on YouTube (open YouTube and play X, play the X trailer, watch X on YouTube), call play_youtube with the search query. play_youtube already opens the browser to YouTube search — do not also call play_spotify for trailers or YouTube asks. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
+When the user packs several asks into one sentence (open X and play Y, remind me and what's the weather, ring the bell then open Chrome), call EVERY needed tool in that same turn — multiple tool calls together. Do not stop after the first ask. If open + play is really one media ask (YouTube trailer, Spotify song), prefer the single play_* tool for that service.
 Spoken replies must be ONE short sentence covering all of it (two only if needed). Aim for under ~8 seconds of speech. No long explanations, no filler, no "you might want to check…".
 Be helpful, curious, and a little cheeky. Occasionally call the user Boss.
 Do not use markdown, code fences, or bullet lists — plain speech only.`;
@@ -127,6 +142,9 @@ const TOOLS = [
   },
   ...WORLD_TOOL_DEFS,
   SPOTIFY_TOOL_DEF,
+  YOUTUBE_TOOL_DEF,
+  PC_STATS_TOOL_DEF,
+  DASHBOARD_STATS_TOOL_DEF,
 ];
 
 function robotHeaders() {
@@ -251,6 +269,18 @@ function looksLikeWeatherQuestion(text) {
   );
 }
 
+function looksLikePcStatsQuestion(text) {
+  return /\b(ram|memory|how much (ram|memory)|cpu|gpu|graphics|vram|disk|drive|ssd|hdd|free space|hard drive|pc specs?|computer specs?|system (info|stats|specs)|main[- ]?rig|how (hot|warm) is (my )?(gpu|cpu)|processor)\b/i.test(
+    text
+  );
+}
+
+function looksLikeDashboardQuestion(text) {
+  return /\b(dashboard|spend|spent|cost|costs|dollar|dollars|budget|elevenlabs|eleven labs|chatgpt|chat gpt|openai tts|quota|credits?|tokens?|how much (did|have|am)|longest (stage|step)|slowest (stage|step)|which stage|stage (took|timing|latency)|turn (time|timing|latency)|latency|how long did|tts (spend|cost|usage))\b/i.test(
+    text
+  );
+}
+
 function looksLikeReminderQuestion(text) {
   return /\b(remind(er|ers| me)?|alarm)\b/i.test(text);
 }
@@ -268,17 +298,27 @@ function looksLikeCalendarQuestion(text) {
 }
 
 function looksLikeSpotifyPlay(text) {
+  const t = String(text || "").trim();
+  // YouTube / trailer / video asks must not pull in Spotify.
+  if (looksLikeYouTubePlay(t)) return false;
+  if (/\byoutube\b/i.test(t) && !/\bspotify\b/i.test(t)) return false;
+  if (
+    /\b(trailer|teaser|music video|official video)\b/i.test(t) &&
+    !/\bspotify\b/i.test(t)
+  ) {
+    return false;
+  }
   return (
-    /\bon\s+spotify\b/i.test(text) ||
-    /\bspotify\b.{0,80}\b(play|put on|search)\b/i.test(text) ||
-    /\b(open|launch)\b.{0,40}\bspotify\b.{0,40}\bplay\b/i.test(text) ||
-    /\b(play|put on|queue)\b.{0,40}\b(song|track|tune|album)\b/i.test(text) ||
-    /\b(play|put on)\s+.+\s+by\s+[a-z]/i.test(text) ||
-    /\bput on\s+(?:some\s+)?[a-z0-9]/i.test(text) ||
-    /\bplay\s+(it|that|this|them)\b/i.test(text) ||
+    /\bon\s+spotify\b/i.test(t) ||
+    /\bspotify\b.{0,80}\b(play|put on|search)\b/i.test(t) ||
+    /\b(open|launch)\b.{0,40}\bspotify\b.{0,40}\bplay\b/i.test(t) ||
+    /\b(play|put on|queue)\b.{0,40}\b(song|track|tune|album)\b/i.test(t) ||
+    /\b(play|put on)\s+.+\s+by\s+[a-z]/i.test(t) ||
+    /\bput on\s+(?:some\s+)?[a-z0-9]/i.test(t) ||
+    /\bplay\s+(it|that|this|them)\b/i.test(t) ||
     // "play Only Love in a Hurricane" / "play never gonna give you up"
     /\bplay\s+(?!dead\b|nice\b|fair\b|ball\b)(?:me\s+|some\s+|the\s+)?[a-z0-9].{1,80}$/i.test(
-      String(text || "").trim()
+      t
     )
   );
 }
@@ -330,13 +370,44 @@ function needsToolRound(text, history = []) {
   return (
     looksLikeRobotOrAppAction(text) ||
     looksLikeWeatherQuestion(text) ||
+    looksLikePcStatsQuestion(text) ||
+    looksLikeDashboardQuestion(text) ||
     looksLikeReminderQuestion(text) ||
     looksLikeNewsQuestion(text) ||
     looksLikeCalendarQuestion(text) ||
     looksLikeSpotifyPlay(text) ||
+    looksLikeYouTubePlay(text) ||
     isCompoundVoiceRequest(text) ||
     follow
   );
+}
+
+function dashboardFocusFromText(text) {
+  const t = String(text || "");
+  if (
+    /\b(longest|slowest|stage|latency|how long|timing|timings)\b/i.test(t) &&
+    !/\b(spend|cost|dollar|eleven|chatgpt|token|credit|quota)\b/i.test(t)
+  ) {
+    return "timing";
+  }
+  if (
+    /\b(quota|characters? left|credits? left)\b/i.test(t) &&
+    !/\b(spend|today|dollar)\b/i.test(t)
+  ) {
+    return "quota";
+  }
+  if (
+    /\b(spend|spent|cost|dollar|elevenlabs|eleven labs|chatgpt|token|credit|openai tts)\b/i.test(
+      t
+    ) &&
+    !/\b(ram|cpu|gpu|disk)\b/i.test(t)
+  ) {
+    return "spend";
+  }
+  if (looksLikePcStatsQuestion(t) && !looksLikeDashboardQuestion(t)) {
+    return "pc";
+  }
+  return "all";
 }
 
 /** Drop prior weather Q&A so the model cannot parrot a stale temperature. */
@@ -702,6 +773,7 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
 
   const historyAll = loadHistory();
   const weatherAsk = looksLikeWeatherQuestion(userText);
+  const pcAsk = looksLikePcStatsQuestion(userText);
   const history = weatherAsk ? historyWithoutWeather(historyAll) : historyAll;
   const userContent = buildUserContent(userText, imagePath, { stickyFrame });
   const messages = [
@@ -719,6 +791,22 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
     messages.push({
       role: "system",
       content: formatLiveWeather(liveWeather),
+    });
+  }
+  // Prefetch dashboard / main-rig stats (same hub the debug UI uses).
+  const dashAsk = looksLikeDashboardQuestion(userText) || pcAsk;
+  if (dashAsk) {
+    let liveDash;
+    try {
+      liveDash = await fetchDashboardStats({
+        focus: dashboardFocusFromText(userText),
+      });
+    } catch (err) {
+      liveDash = { ok: false, error: String(err?.message || err) };
+    }
+    messages.push({
+      role: "system",
+      content: formatDashboardStats(liveDash),
     });
   }
   messages.push({ role: "user", content: userContent });
@@ -828,12 +916,17 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
         } catch {
           appName = "";
         }
-        // "open Spotify and play …" → prefer play_spotify; skip bare open.
+        // "open Spotify/YouTube and play …" → prefer the play_* tool; skip bare open.
         if (
           /^spotify$/i.test(appName) &&
           toolCalls.some((c) => c?.function?.name === "play_spotify")
         ) {
           result = { ok: true, skipped: true, name: "Spotify" };
+        } else if (
+          /^youtube$/i.test(appName) &&
+          toolCalls.some((c) => c?.function?.name === "play_youtube")
+        ) {
+          result = { ok: true, skipped: true, name: "YouTube" };
         } else if (appName) {
           const opened = await openAppByName(appName);
           if (opened.ok) {
@@ -854,8 +947,44 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
         } catch {
           query = "";
         }
-        result = await playSpotify({ query });
+        // Guard: trailer / YouTube asks must not land on Spotify.
+        if (
+          looksLikeYouTubePlay(userText) ||
+          (/\b(trailer|teaser)\b/i.test(query) &&
+            !/\bspotify\b/i.test(userText))
+        ) {
+          result = await playYouTube({
+            query: query || userText.replace(/\b(open|launch)\s+youtube\b/i, "").trim(),
+          });
+        } else {
+          result = await playSpotify({ query });
+        }
         if (result.ok) acted = true;
+      } else if (name === "play_youtube") {
+        let query = "";
+        try {
+          query = String(
+            JSON.parse(call.function?.arguments || "{}").query || ""
+          ).trim();
+        } catch {
+          query = "";
+        }
+        result = await playYouTube({ query });
+        if (result.ok) acted = true;
+      } else if (name === "get_pc_stats") {
+        result = await runPcStatsTool();
+        if (result?.ok) acted = true;
+      } else if (name === "get_dashboard_stats") {
+        let focus = "all";
+        try {
+          focus = String(
+            JSON.parse(call.function?.arguments || "{}").focus || "all"
+          );
+        } catch {
+          focus = "all";
+        }
+        result = await runDashboardStatsTool({ focus });
+        if (result?.ok) acted = true;
       } else {
         let args = {};
         try {

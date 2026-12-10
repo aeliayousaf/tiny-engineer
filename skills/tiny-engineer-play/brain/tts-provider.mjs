@@ -2,6 +2,8 @@
 /**
  * Voice / TTS provider for speak.mjs: elevenlabs | openai (fable).
  *
+ * Deepgram is STT-only (see transcribe.mjs / STT_PROVIDER) — not a voice.
+ *
  * Writes TTS_PROVIDER into %APPDATA%\tiny-engineer\env so every speak
  * process picks it up. Optional OPENAI_TTS_VOICE stays fable by default.
  *
@@ -74,6 +76,15 @@ export function normalizeProvider(value) {
     return "openai";
   }
   if (v === "eleven" || v === "11labs" || v === "el") return "elevenlabs";
+  // Legacy: Deepgram was briefly a TTS option — map to ElevenLabs voice.
+  if (
+    v === "deepgram" ||
+    v === "dg" ||
+    v === "aura" ||
+    v === "deep"
+  ) {
+    return "elevenlabs";
+  }
   if (PROVIDERS.has(v)) return v;
   if (v === "auto") return "auto";
   return null;
@@ -92,7 +103,14 @@ export function getTtsProvider() {
 
 /** Label for UI. */
 export function ttsProviderLabel(provider = getTtsProvider()) {
-  return provider === "openai" ? "Fable" : "ElevenLabs";
+  if (provider === "openai") return "Fable";
+  return "ElevenLabs";
+}
+
+/** Cycle elevenlabs ↔ openai (Fable). */
+export function nextTtsProvider(current = getTtsProvider()) {
+  const cur = normalizeProvider(current) || getTtsProvider();
+  return cur === "elevenlabs" ? "openai" : "elevenlabs";
 }
 
 /**
@@ -102,7 +120,9 @@ export function ttsProviderLabel(provider = getTtsProvider()) {
 export function setTtsProvider(provider) {
   const next = normalizeProvider(provider);
   if (next !== "elevenlabs" && next !== "openai") {
-    throw new Error('TTS provider must be "elevenlabs" or "openai" (fable)');
+    throw new Error(
+      'TTS provider must be "elevenlabs" or "openai" (fable). Deepgram is STT-only.'
+    );
   }
   writeEnvKey("TTS_PROVIDER", next);
   if (next === "openai") {
@@ -119,7 +139,9 @@ function main() {
   const arg = process.argv[2];
   if (!arg || arg === "-h" || arg === "--help") {
     if (arg === "-h" || arg === "--help") {
-      console.log("Usage: node tts-provider.mjs [elevenlabs|openai|fable]");
+      console.log(
+        "Usage: node tts-provider.mjs [elevenlabs|openai|fable]"
+      );
       process.exit(0);
     }
     console.log(getTtsProvider());

@@ -137,6 +137,7 @@ const SPEAK_CORE = ["speak", "tts", "play", "done"];
 function stageLabel(id, stage) {
   if (id === "tts") {
     const p = stage?.detail?.provider;
+    if (p === "deepgram" || stage?.detail?.deepgram_tts) return "Deepgram TTS";
     if (p === "openai") return "OpenAI TTS";
     if (p === "elevenlabs" || stage?.detail?.elevenlabs) return "ElevenLabs";
     return "TTS";
@@ -172,17 +173,55 @@ function fmtInt(n) {
 }
 
 function emptySpend() {
-  return { chatgpt: null, elevenlabs: null, openai_tts: null };
+  return {
+    chatgpt: null,
+    elevenlabs: null,
+    openai_tts: null,
+    deepgram_tts: null,
+    deepgram_stt: null,
+  };
 }
 
 /** Rough Creator-plan estimate; matches speak.mjs / ELEVENLABS_USD_PER_1K_CREDITS. */
 const EL_USD_PER_1K_CREDITS = 0.22;
+/** OpenAI TTS list price; matches speak.mjs / OPENAI_TTS_USD_PER_1M. */
+const OPENAI_TTS_USD_PER_1M = 15;
+const OPENAI_TTS_HD_USD_PER_1M = 30;
+/** Deepgram Aura ~$0.015 / 1k chars. */
+const DEEPGRAM_TTS_USD_PER_1K = 0.015;
 
 function estimateElevenUsd(el) {
   if (!el || typeof el !== "object") return 0;
   if (Number.isFinite(Number(el.usd))) return Number(el.usd);
   const credits = Number(el.character_cost) || Number(el.characters) || 0;
   return Math.round((credits / 1000) * EL_USD_PER_1K_CREDITS * 1e6) / 1e6;
+}
+
+function estimateOpenAiTtsUsd(o) {
+  if (!o || typeof o !== "object") return 0;
+  if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
+  const chars = Number(o.characters) || 0;
+  const per1m = /hd/i.test(String(o.model || ""))
+    ? OPENAI_TTS_HD_USD_PER_1M
+    : OPENAI_TTS_USD_PER_1M;
+  return Math.round((chars / 1e6) * per1m * 1e6) / 1e6;
+}
+
+function estimateDeepgramTtsUsd(o) {
+  if (!o || typeof o !== "object") return 0;
+  if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
+  const chars = Number(o.characters) || 0;
+  return Math.round((chars / 1000) * DEEPGRAM_TTS_USD_PER_1K * 1e6) / 1e6;
+}
+
+/** Deepgram nova ~$0.0077 / min. */
+const DEEPGRAM_STT_USD_PER_MIN = 0.0077;
+
+function estimateDeepgramSttUsd(o) {
+  if (!o || typeof o !== "object") return 0;
+  if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
+  const sec = Number(o.duration_sec) || 0;
+  return Math.round((sec / 60) * DEEPGRAM_STT_USD_PER_MIN * 1e6) / 1e6;
 }
 
 function mergeSpend(turn, detail) {
@@ -211,13 +250,43 @@ function mergeSpend(turn, detail) {
     };
   }
   if (detail.openai_tts && typeof detail.openai_tts === "object") {
-    const prev = turn.spend.openai_tts || { characters: 0, calls: 0 };
+    const prev = turn.spend.openai_tts || { characters: 0, usd: 0, calls: 0 };
+    const chars = Number(detail.openai_tts.characters) || 0;
+    const addUsd = estimateOpenAiTtsUsd(detail.openai_tts);
     turn.spend.openai_tts = {
-      characters:
-        (prev.characters || 0) + (Number(detail.openai_tts.characters) || 0),
+      characters: (prev.characters || 0) + chars,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
       calls: (prev.calls || 0) + 1,
       model: detail.openai_tts.model || prev.model || null,
       voice: detail.openai_tts.voice || prev.voice || null,
+    };
+  }
+  if (detail.deepgram_tts && typeof detail.deepgram_tts === "object") {
+    const prev = turn.spend.deepgram_tts || { characters: 0, usd: 0, calls: 0 };
+    const chars = Number(detail.deepgram_tts.characters) || 0;
+    const addUsd = estimateDeepgramTtsUsd(detail.deepgram_tts);
+    turn.spend.deepgram_tts = {
+      characters: (prev.characters || 0) + chars,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
+      calls: (prev.calls || 0) + 1,
+      model: detail.deepgram_tts.model || prev.model || null,
+      voice: detail.deepgram_tts.voice || prev.voice || null,
+    };
+  }
+  if (detail.deepgram_stt && typeof detail.deepgram_stt === "object") {
+    const prev = turn.spend.deepgram_stt || {
+      duration_sec: 0,
+      usd: 0,
+      calls: 0,
+    };
+    const sec = Number(detail.deepgram_stt.duration_sec) || 0;
+    const addUsd = estimateDeepgramSttUsd(detail.deepgram_stt);
+    turn.spend.deepgram_stt = {
+      duration_sec:
+        Math.round(((Number(prev.duration_sec) || 0) + sec) * 1000) / 1000,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
+      calls: (prev.calls || 0) + 1,
+      model: detail.deepgram_stt.model || prev.model || null,
     };
   }
 }
@@ -289,6 +358,7 @@ const el = {
   gaugeLatencyVal: document.getElementById("gaugeLatencyVal"),
   gaugeTokensVal: document.getElementById("gaugeTokensVal"),
   gaugeCreditsVal: document.getElementById("gaugeCreditsVal"),
+  gaugeCreditsCap: document.getElementById("gaugeCreditsCap"),
   hostName: document.getElementById("hostName"),
   mCpuVal: document.getElementById("mCpuVal"),
   mMemVal: document.getElementById("mMemVal"),
@@ -605,24 +675,70 @@ function setTalkModeUi(mode) {
 }
 
 function setTtsProviderUi(provider, label) {
-  ttsProvider = provider === "openai" ? "openai" : "elevenlabs";
+  const p = String(provider || "").toLowerCase();
+  // Deepgram is STT-only — legacy "deepgram" TTS maps to ElevenLabs voice.
+  ttsProvider =
+    p === "openai" || p === "fable" || p === "chatgpt" || p === "gpt"
+      ? "openai"
+      : "elevenlabs";
   const fable = ttsProvider === "openai";
   if (el.ttsProviderLabel) {
     el.ttsProviderLabel.textContent =
       label || (fable ? "Fable" : "ElevenLabs");
   }
-  if (el.ttsProviderIco) el.ttsProviderIco.textContent = fable ? "🅕" : "🎙";
+  if (el.ttsProviderIco) {
+    el.ttsProviderIco.textContent = fable ? "🅕" : "🎙";
+  }
   if (el.ttsProviderBtn) {
     el.ttsProviderBtn.classList.toggle("fable", fable);
+    el.ttsProviderBtn.classList.remove("deepgram");
     el.ttsProviderBtn.setAttribute("aria-pressed", fable ? "true" : "false");
     el.ttsProviderBtn.title = fable
-      ? "Robot voice: OpenAI ChatGPT fable. Click for ElevenLabs."
-      : "Robot voice: ElevenLabs. Click for OpenAI ChatGPT fable.";
+      ? "Robot voice: OpenAI Fable. Click for ElevenLabs."
+      : "Robot voice: ElevenLabs. Click for OpenAI Fable.";
+  }
+  const turn = activeTurn();
+  renderGauges(turn);
+  renderSpend(turn);
+}
+
+/** Mark a still-active stage done when a later stage proves it finished. */
+function closeLingeringStage(turn, id, t, closedBy) {
+  const st = turn?.stages?.[id];
+  if (!st || st.status !== "active") return false;
+  st.status = "done";
+  st.endedAt = t;
+  if (st.ms == null && st.startedAt != null) {
+    st.ms = Math.max(0, t - st.startedAt);
+  }
+  st.detail = { ...st.detail, closed_by: closedBy };
+  return true;
+}
+
+function stagePastStart(st) {
+  return st && st.status && st.status !== "pending";
+}
+
+/** Heal turns where tts/end was dropped but play/done already advanced. */
+function healSpeechStages(turn) {
+  if (!turn?.stages) return;
+  const t =
+    turn.stages.done?.endedAt ||
+    turn.stages.done?.startedAt ||
+    turn.stages.play?.endedAt ||
+    turn.stages.play?.startedAt ||
+    Date.now();
+  if (stagePastStart(turn.stages.play) || stagePastStart(turn.stages.done)) {
+    closeLingeringStage(turn, "tts", t, "heal");
+  }
+  if (stagePastStart(turn.stages.done)) {
+    closeLingeringStage(turn, "play", t, "heal");
   }
 }
 
 function applySnapshot(data) {
   turns = new Map((data.turns || []).map((t) => [t.id, t]));
+  for (const turn of turns.values()) healSpeechStages(turn);
   currentTurnId = data.currentTurnId || null;
   if (followLive || !selectedTurnId || !turns.has(selectedTurnId)) {
     selectedTurnId = currentTurnId;
@@ -706,6 +822,16 @@ function mergeEvent(msg) {
       st.ms = st.startedAt != null ? e.t - st.startedAt : null;
       st.detail = { ...st.detail, ...(e.detail || {}) };
     }
+    // Safety: dropped tts/end must not leave the card stuck orange after play/done.
+    if (
+      (e.stage === "play" && (e.status === "start" || e.status === "end")) ||
+      (e.stage === "done" && (e.status === "end" || e.status === "start"))
+    ) {
+      closeLingeringStage(turn, "tts", e.t, e.stage);
+    }
+    if (e.stage === "done" && (e.status === "end" || e.status === "start")) {
+      closeLingeringStage(turn, "play", e.t, "done");
+    }
     const d = e.detail || {};
     if (d.transcript) turn.question = d.transcript;
     if (d.question) turn.question = d.question;
@@ -754,8 +880,15 @@ function detailPreview(id, stage) {
     const e = d.elevenlabs;
     return `${fmtInt(e.characters)} chars · ${fmtInt(e.character_cost)} cr`;
   }
+  if (id === "stt" && d.deepgram_stt) {
+    const sec = Number(d.deepgram_stt.duration_sec) || 0;
+    return `Deepgram · ${sec.toFixed(1)}s · ~${fmtUsd(estimateDeepgramSttUsd(d.deepgram_stt))}`;
+  }
   if (id === "tts" && d.openai_tts) {
     return `${fmtInt(d.openai_tts.characters)} chars · OpenAI`;
+  }
+  if (id === "tts" && d.deepgram_tts) {
+    return `${fmtInt(d.deepgram_tts.characters)} chars · Deepgram`;
   }
   // Full-ish copy — stage boxes auto-scroll when it overflows.
   if (id === "cursor") {
@@ -860,11 +993,13 @@ function ensureStageHud(card) {
   card.prepend(hud);
 }
 
-/** Stage id with the highest finished ms in this turn (null if none timed yet). */
+/** Stage id with the highest finished ms this turn (null if none timed yet).
+ *  Skip `play` — that clocks spoken clip length, not processing latency. */
 function longestStageId(stages, ids) {
   let bestId = null;
   let bestMs = -1;
   for (const id of ids) {
+    if (id === "play") continue;
     const ms = Number(stages?.[id]?.ms);
     if (!Number.isFinite(ms) || ms < 0) continue;
     if (ms > bestMs) {
@@ -879,7 +1014,7 @@ function patchStageCard(card, id, st, { longest = false } = {}) {
   const status = st.status || "pending";
   card.className = `stage ${status}${longest ? " longest" : ""}`;
   card.dataset.stageId = id;
-  if (longest) card.title = "Longest stage this turn";
+  if (longest) card.title = "Longest processing stage (excludes play / speech length)";
   else card.removeAttribute("title");
   ensureStageHud(card);
   const ico = card.querySelector(".stage-ico");
@@ -1121,39 +1256,88 @@ function renderGauges(turn) {
     tok != null ? fmtCompact(tok) : "—"
   );
 
-  // ElevenLabs subscription: remaining / total this billing period.
-  const q = elevenlabsQuota;
+  // Voice gauge follows active TTS voice (EL quota / Fable today).
+  // ChatGPT tokens stay on the middle gauge. Deepgram is STT-only.
+  renderVoiceGauge(turn);
+}
+
+/** Soft daily char budgets for ring fill when the provider has no live quota API. */
+const VOICE_SOFT_DAILY = {
+  openai: 30_000,
+  elevenlabs: 10_000,
+};
+
+function setVoiceGaugeMeta(provider, caption, title) {
   const elGauge = document.querySelector('.gauge[data-gauge="credits"]');
+  if (el.gaugeCreditsCap) el.gaugeCreditsCap.textContent = caption;
+  if (elGauge) {
+    elGauge.dataset.tts = provider;
+    elGauge.title = title;
+  }
+}
+
+function renderVoiceGauge(turn) {
+  const provider = ttsProvider || "elevenlabs";
+
+  if (provider === "openai") {
+    const bucket = ledger?.today?.openai_tts || turn?.spend?.openai_tts || {};
+    const chars = Number(bucket.characters) || 0;
+    const usd = estimateOpenAiTtsUsd(bucket);
+    const cap = VOICE_SOFT_DAILY.openai;
+    setGauge(
+      "credits",
+      chars > 0 ? Math.min(1, chars / cap) : 0,
+      chars > 0 ? fmtCompact(chars) : "0"
+    );
+    setVoiceGaugeMeta(
+      "openai",
+      "Fable",
+      `OpenAI Fable today · ${fmtInt(chars)} chars · ~${fmtUsd(usd)}` +
+        (bucket.model ? ` · ${bucket.model}` : "")
+    );
+    return;
+  }
+
+  // ElevenLabs: subscription remaining / limit when available.
+  const q = elevenlabsQuota;
   if (q?.ok && q.character_limit > 0) {
     const left = Number(q.character_remaining) || 0;
     const limit = Number(q.character_limit) || 1;
     const pct = Math.max(0, Math.min(1, left / limit));
     setGauge("credits", pct, `${fmtCompact(left)}/${fmtCompact(limit)}`);
-    if (elGauge) {
-      elGauge.title = `ElevenLabs ${fmtInt(left)} / ${fmtInt(limit)} characters left` +
-        (q.tier ? ` · ${q.tier}` : "");
-    }
-  } else {
-    const crVal =
-      turn?.spend?.elevenlabs?.character_cost != null
-        ? turn.spend.elevenlabs.character_cost
-        : ledger?.today?.elevenlabs?.character_cost;
-    setGauge(
-      "credits",
-      crVal != null ? Math.min(1, Number(crVal) / 200) : 0,
-      crVal != null ? fmtCompact(crVal) : "—"
+    setVoiceGaugeMeta(
+      "elevenlabs",
+      "EL left",
+      `ElevenLabs ${fmtInt(left)} / ${fmtInt(limit)} characters left` +
+        (q.tier ? ` · ${q.tier}` : "")
     );
-    if (elGauge) {
-      if (q?.error === "missing_user_read_permission") {
-        elGauge.title =
-          "ElevenLabs API key needs user_read permission (or set ELEVENLABS_CHARACTER_REMAINING in %APPDATA%\\tiny-engineer\\env)";
-      } else if (q?.error) {
-        elGauge.title = `ElevenLabs quota unavailable (${q.error})`;
-      } else {
-        elGauge.title = "ElevenLabs characters remaining (subscription)";
-      }
-    }
+    return;
   }
+
+  const crVal =
+    turn?.spend?.elevenlabs?.character_cost != null
+      ? turn.spend.elevenlabs.character_cost
+      : ledger?.today?.elevenlabs?.character_cost;
+  const charsToday =
+    turn?.spend?.elevenlabs?.characters != null
+      ? turn.spend.elevenlabs.characters
+      : ledger?.today?.elevenlabs?.characters;
+  const used = crVal != null ? Number(crVal) : Number(charsToday) || 0;
+  setGauge(
+    "credits",
+    used > 0 ? Math.min(1, used / VOICE_SOFT_DAILY.elevenlabs) : 0,
+    used > 0 ? fmtCompact(used) : "—"
+  );
+  let title = "ElevenLabs characters remaining (subscription)";
+  if (q?.error === "missing_user_read_permission") {
+    title =
+      "ElevenLabs API key needs user_read permission (or set ELEVENLABS_CHARACTER_REMAINING in %APPDATA%\\tiny-engineer\\env)";
+  } else if (q?.error) {
+    title = `ElevenLabs quota unavailable (${q.error})`;
+  } else if (used > 0) {
+    title = `ElevenLabs today · ${fmtInt(used)} credits/chars (quota API unavailable)`;
+  }
+  setVoiceGaugeMeta("elevenlabs", "EL left", title);
 }
 
 function renderCore(turn) {
@@ -1323,6 +1507,13 @@ function formatBucketHtml(bucket) {
   if (!bucket) return "—";
   const cg = bucket.chatgpt || {};
   const elb = bucket.elevenlabs || {};
+  const oai = bucket.openai_tts || {};
+  const dgTts = bucket.deepgram_tts || {};
+  const dgStt = bucket.deepgram_stt || {};
+  const dgSttSec = Number(dgStt.duration_sec) || 0;
+  const dgSttUsd = estimateDeepgramSttUsd(dgStt);
+  const dgTtsUsd = estimateDeepgramTtsUsd(dgTts);
+  const dgUsd = Math.round((dgSttUsd + dgTtsUsd) * 1e6) / 1e6;
   const rows = [];
   rows.push(
     `<div class="spend-row"><strong>ChatGPT</strong> ${fmtInt(cg.total_tokens || 0)} tok · ${fmtUsd(cg.usd || 0)}</div>`
@@ -1330,6 +1521,14 @@ function formatBucketHtml(bucket) {
   rows.push(
     `<div class="spend-row"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr · ~${fmtUsd(estimateElevenUsd(elb))}</div>`
   );
+  rows.push(
+    `<div class="spend-row"><strong>Deepgram</strong> STT ${dgSttSec.toFixed(1)}s · TTS ${fmtInt(dgTts.characters || 0)} ch · ~${fmtUsd(dgUsd)}</div>`
+  );
+  if ((Number(oai.characters) || 0) > 0 || (Number(oai.usd) || 0) > 0) {
+    rows.push(
+      `<div class="spend-row"><strong>OpenAI TTS</strong> ${fmtInt(oai.characters || 0)} chars · ~${fmtUsd(estimateOpenAiTtsUsd(oai))}</div>`
+    );
+  }
   return rows.join("");
 }
 
@@ -1358,6 +1557,22 @@ function renderTotals() {
             `${fmtInt(e.elevenlabs.characters)} chars / ${fmtInt(e.elevenlabs.character_cost)} cr · ~${fmtUsd(estimateElevenUsd(e.elevenlabs))}`
           );
         }
+        if (e.deepgram_stt) {
+          const sec = Number(e.deepgram_stt.duration_sec) || 0;
+          bits.push(
+            `DG STT ${sec.toFixed(1)}s · ~${fmtUsd(estimateDeepgramSttUsd(e.deepgram_stt))}`
+          );
+        }
+        if (e.deepgram_tts) {
+          bits.push(
+            `DG TTS ${fmtInt(e.deepgram_tts.characters)} ch · ~${fmtUsd(estimateDeepgramTtsUsd(e.deepgram_tts))}`
+          );
+        }
+        if (e.openai_tts) {
+          bits.push(
+            `OpenAI TTS ${fmtInt(e.openai_tts.characters)} ch · ~${fmtUsd(estimateOpenAiTtsUsd(e.openai_tts))}`
+          );
+        }
         return `<div class="entry"><strong>${time}</strong> · ${src} · ${bits.join(" · ") || "—"}</div>`;
       })
       .join("");
@@ -1366,6 +1581,7 @@ function renderTotals() {
 }
 
 function renderSpend(turn) {
+  if (!el.spendChatgpt || !el.spendEleven) return;
   const spend = turn?.spend || emptySpend();
   const cg = spend.chatgpt;
   if (cg) {
@@ -1378,20 +1594,34 @@ function renderSpend(turn) {
     el.spendChatgpt.textContent = "ChatGPT —";
   }
 
+  const prefer = ttsProvider === "openai" ? "openai" : "elevenlabs";
   const elSpend = spend.elevenlabs;
-  if (elSpend) {
+  const oaiSpend = spend.openai_tts;
+  if (prefer === "openai" && oaiSpend) {
+    el.spendEleven.innerHTML =
+      `<strong>OpenAI Fable</strong> ${fmtInt(oaiSpend.characters)} chars` +
+      ` · ~${fmtUsd(estimateOpenAiTtsUsd(oaiSpend))}` +
+      (oaiSpend.model ? ` · ${escapeHtml(oaiSpend.model)}` : "");
+  } else if (prefer === "elevenlabs" && elSpend) {
     el.spendEleven.innerHTML =
       `<strong>ElevenLabs</strong> ${fmtInt(elSpend.characters)} chars` +
       ` · ${fmtInt(elSpend.character_cost)} credits` +
       ` · ~${fmtUsd(estimateElevenUsd(elSpend))}` +
       (elSpend.model ? ` · ${escapeHtml(elSpend.model)}` : "");
-  } else if (spend.openai_tts) {
-    const o = spend.openai_tts;
+  } else if (oaiSpend) {
     el.spendEleven.innerHTML =
-      `<strong>OpenAI TTS</strong> ${fmtInt(o.characters)} chars` +
-      (o.model ? ` · ${escapeHtml(o.model)}` : "");
+      `<strong>OpenAI Fable</strong> ${fmtInt(oaiSpend.characters)} chars` +
+      ` · ~${fmtUsd(estimateOpenAiTtsUsd(oaiSpend))}` +
+      (oaiSpend.model ? ` · ${escapeHtml(oaiSpend.model)}` : "");
+  } else if (elSpend) {
+    el.spendEleven.innerHTML =
+      `<strong>ElevenLabs</strong> ${fmtInt(elSpend.characters)} chars` +
+      ` · ${fmtInt(elSpend.character_cost)} credits` +
+      ` · ~${fmtUsd(estimateElevenUsd(elSpend))}` +
+      (elSpend.model ? ` · ${escapeHtml(elSpend.model)}` : "");
   } else {
-    el.spendEleven.textContent = "ElevenLabs —";
+    el.spendEleven.textContent =
+      prefer === "openai" ? "OpenAI Fable —" : "ElevenLabs —";
   }
 }
 
@@ -1424,7 +1654,10 @@ function todaySpendTotalUsd() {
   if (!today) return 0;
   const cg = Number(today.chatgpt?.usd) || 0;
   const el = estimateElevenUsd(today.elevenlabs || {});
-  return Math.round((cg + el) * 1e6) / 1e6;
+  const oai = estimateOpenAiTtsUsd(today.openai_tts || {});
+  const dgTts = estimateDeepgramTtsUsd(today.deepgram_tts || {});
+  const dgStt = estimateDeepgramSttUsd(today.deepgram_stt || {});
+  return Math.round((cg + el + oai + dgTts + dgStt) * 1e6) / 1e6;
 }
 
 /** Today-only turn list: live turns overlay ledger spend entries. */
@@ -1464,6 +1697,13 @@ function buildTodayTurns() {
   return [...map.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, 24);
 }
 
+function dayDeepgramUsd(d) {
+  return (
+    Math.max(0, Number(d?.deepgramSttUsd) || 0) +
+    Math.max(0, Number(d?.deepgramTtsUsd) || 0)
+  );
+}
+
 function renderSpendGraph() {
   const svg = el.spendGraph;
   if (!svg) return;
@@ -1485,7 +1725,15 @@ function renderSpendGraph() {
 
   const max = Math.max(
     0.0001,
-    ...series.map((d) => Math.max(Number(d.totalUsd) || 0, Number(d.chatgptUsd) || 0, Number(d.elevenUsd) || 0))
+    ...series.map((d) =>
+      Math.max(
+        Number(d.totalUsd) || 0,
+        Number(d.chatgptUsd) || 0,
+        Number(d.elevenUsd) || 0,
+        dayDeepgramUsd(d),
+        Number(d.openaiTtsUsd) || 0
+      )
+    )
   );
   const n = series.length;
   const gap = 1.5;
@@ -1500,14 +1748,25 @@ function renderSpendGraph() {
     const x = padL + i * (barW + gap);
     const gpt = Math.max(0, Number(d.chatgptUsd) || 0);
     const elu = Math.max(0, Number(d.elevenUsd) || 0);
+    const dg = dayDeepgramUsd(d);
     const gptH = (gpt / max) * innerH;
     const elH = (elu / max) * innerH;
+    const dgH = (dg / max) * innerH;
+    // Stack: ElevenLabs (bottom) → Deepgram → GPT (top).
     const yEl = H - padB - elH;
-    const yGpt = yEl - gptH;
-    const title = `${d.day}: total ${fmtUsd(d.totalUsd)} (GPT ${fmtUsd(gpt)} · EL ${fmtUsd(elu)})`;
+    const yDg = yEl - dgH;
+    const yGpt = yDg - gptH;
+    const title =
+      `${d.day}: total ${fmtUsd(d.totalUsd)}` +
+      ` (GPT ${fmtUsd(gpt)} · DG ${fmtUsd(dg)} · EL ${fmtUsd(elu)})`;
     if (elH > 0.3) {
       parts.push(
         `<rect class="sg-el" x="${x.toFixed(2)}" y="${yEl.toFixed(2)}" width="${barW.toFixed(2)}" height="${elH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
+      );
+    }
+    if (dgH > 0.3) {
+      parts.push(
+        `<rect class="sg-dg" x="${x.toFixed(2)}" y="${yDg.toFixed(2)}" width="${barW.toFixed(2)}" height="${dgH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
       );
     }
     if (gptH > 0.3) {
@@ -1515,7 +1774,7 @@ function renderSpendGraph() {
         `<rect class="sg-gpt" x="${x.toFixed(2)}" y="${yGpt.toFixed(2)}" width="${barW.toFixed(2)}" height="${gptH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
       );
     }
-    if (gptH + elH < 0.3) {
+    if (gptH + elH + dgH < 0.3) {
       parts.push(
         `<rect class="sg-empty" x="${x.toFixed(2)}" y="${(H - padB - 1).toFixed(2)}" width="${barW.toFixed(2)}" height="1"><title>${escapeHtml(title)}</title></rect>`
       );
@@ -1553,12 +1812,19 @@ function formatTurnCost(turn) {
   const spend = turn?.spend || emptySpend();
   const cg = spend.chatgpt;
   const elb = spend.elevenlabs;
+  const oai = spend.openai_tts;
+  const dg = spend.deepgram_tts;
+  const dgStt = spend.deepgram_stt;
   const detail = [];
   const tip = [];
   const cgUsd = cg ? Number(cg.usd) || 0 : 0;
   const elUsd = elb ? estimateElevenUsd(elb) : 0;
-  const totalUsd = Math.round((cgUsd + elUsd) * 1e6) / 1e6;
-  const hasSpend = !!(cg || elb || spend.openai_tts);
+  const oaiUsd = oai ? estimateOpenAiTtsUsd(oai) : 0;
+  const dgUsd = dg ? estimateDeepgramTtsUsd(dg) : 0;
+  const dgSttUsd = dgStt ? estimateDeepgramSttUsd(dgStt) : 0;
+  const totalUsd =
+    Math.round((cgUsd + elUsd + oaiUsd + dgUsd + dgSttUsd) * 1e6) / 1e6;
+  const hasSpend = !!(cg || elb || oai || dg || dgStt);
 
   if (cg) {
     const tok = Number(cg.total_tokens) || 0;
@@ -1570,6 +1836,21 @@ function formatTurnCost(turn) {
         (cg.model ? ` · ${cg.model}` : "")
     );
   }
+  if (dgStt) {
+    const sec = Number(dgStt.duration_sec) || 0;
+    detail.push(`DG STT ${sec.toFixed(1)}s · ${fmtUsd(dgSttUsd)}`);
+    tip.push(
+      `Deepgram STT ${sec.toFixed(1)}s · ~${fmtUsd(dgSttUsd)}` +
+        (dgStt.model ? ` · ${dgStt.model}` : "")
+    );
+  }
+  if (dg) {
+    detail.push(`DG TTS ${fmtInt(dg.characters)} ch · ${fmtUsd(dgUsd)}`);
+    tip.push(
+      `Deepgram TTS ${fmtInt(dg.characters)} chars · ~${fmtUsd(dgUsd)}` +
+        (dg.model ? ` · ${dg.model}` : "")
+    );
+  }
   if (elb) {
     const chars = Number(elb.characters) || 0;
     const cr = Number(elb.character_cost) || 0;
@@ -1578,19 +1859,27 @@ function formatTurnCost(turn) {
       `ElevenLabs ${fmtInt(chars)} chars · ${fmtInt(cr)} credits · ~${fmtUsd(elUsd)}` +
         (elb.model ? ` · ${elb.model}` : "")
     );
-  } else if (spend.openai_tts) {
-    const o = spend.openai_tts;
-    detail.push(`TTS ${fmtInt(o.characters)} ch`);
-    tip.push(`OpenAI TTS ${fmtInt(o.characters)} chars`);
+  }
+  if (oai) {
+    detail.push(`Fable ${fmtInt(oai.characters)} ch · ${fmtUsd(oaiUsd)}`);
+    tip.push(
+      `OpenAI Fable ${fmtInt(oai.characters)} chars · ~${fmtUsd(oaiUsd)}` +
+        (oai.model ? ` · ${oai.model}` : "")
+    );
   }
   if (hasSpend) {
-    tip.unshift(
-      `Total ${fmtUsd(totalUsd)} (ChatGPT ${fmtUsd(cgUsd)} + ElevenLabs ~${fmtUsd(elUsd)})`
-    );
+    const parts = [
+      cg ? `ChatGPT ${fmtUsd(cgUsd)}` : null,
+      dgStt ? `DG STT ~${fmtUsd(dgSttUsd)}` : null,
+      dg ? `DG TTS ~${fmtUsd(dgUsd)}` : null,
+      elb ? `ElevenLabs ~${fmtUsd(elUsd)}` : null,
+      oai ? `Fable ~${fmtUsd(oaiUsd)}` : null,
+    ].filter(Boolean);
+    tip.unshift(`Total ${fmtUsd(totalUsd)} (${parts.join(" + ")})`);
   }
   return {
     totalUsd,
-    totalText: hasSpend ? fmtUsd(totalUsd) : "—",
+    totalText: hasSpend && totalUsd > 0 ? fmtUsd(totalUsd) : "—",
     detail: detail.length ? detail.join(" · ") : "—",
     title: tip.length ? tip.join("\n") : "No spend recorded for this turn",
     hasSpend,
@@ -1637,8 +1926,11 @@ function renderStrip() {
   if (el.historyTotal) {
     const cg = Number(ledger?.today?.chatgpt?.usd) || 0;
     const elu = estimateElevenUsd(ledger?.today?.elevenlabs || {});
+    const oai = estimateOpenAiTtsUsd(ledger?.today?.openai_tts || {});
+    const dgTts = estimateDeepgramTtsUsd(ledger?.today?.deepgram_tts || {});
+    const dgStt = estimateDeepgramSttUsd(ledger?.today?.deepgram_stt || {});
     el.historyTotal.title = hasToday
-      ? `Today ${fmtUsd(todayUsd)} · ChatGPT ${fmtUsd(cg)} + ElevenLabs ~${fmtUsd(elu)} (resets daily; graph keeps history)`
+      ? `Today ${fmtUsd(todayUsd)} · ChatGPT ${fmtUsd(cg)} + DG STT ~${fmtUsd(dgStt)} + DG TTS ~${fmtUsd(dgTts)} + ElevenLabs ~${fmtUsd(elu)} + OpenAI TTS ~${fmtUsd(oai)} (resets daily; graph keeps history)`
       : "No spend yet today";
   }
   renderSpendGraph();
@@ -1748,7 +2040,8 @@ el.talkModeBtn?.addEventListener("click", async () => {
 });
 
 el.ttsProviderBtn?.addEventListener("click", async () => {
-  const next = ttsProvider === "openai" ? "elevenlabs" : "openai";
+  // Voices only: ElevenLabs ↔ OpenAI Fable (Deepgram is STT-only).
+  const next = ttsProvider === "elevenlabs" ? "openai" : "elevenlabs";
   try {
     const res = await fetch("/tts-provider", {
       method: "POST",
