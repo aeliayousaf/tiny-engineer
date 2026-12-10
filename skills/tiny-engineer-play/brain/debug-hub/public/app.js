@@ -1562,7 +1562,7 @@ function formatTurnCost(turn) {
 
   if (cg) {
     const tok = Number(cg.total_tokens) || 0;
-    detail.push(`GPT ${fmtInt(tok)} tok`);
+    detail.push(`GPT ${fmtInt(tok)} tok · ${fmtUsd(cgUsd)}`);
     tip.push(
       `ChatGPT ${fmtInt(tok)} tokens` +
         ` (in ${fmtInt(cg.prompt_tokens)} / out ${fmtInt(cg.completion_tokens)})` +
@@ -1573,7 +1573,7 @@ function formatTurnCost(turn) {
   if (elb) {
     const chars = Number(elb.characters) || 0;
     const cr = Number(elb.character_cost) || 0;
-    detail.push(`EL ${fmtInt(cr)} cr`);
+    detail.push(`EL ${fmtInt(cr)} cr · ~${fmtUsd(elUsd)}`);
     tip.push(
       `ElevenLabs ${fmtInt(chars)} chars · ${fmtInt(cr)} credits · ~${fmtUsd(elUsd)}` +
         (elb.model ? ` · ${elb.model}` : "")
