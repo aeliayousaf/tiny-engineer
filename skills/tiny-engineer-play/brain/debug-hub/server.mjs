@@ -242,6 +242,7 @@ function emptySpend() {
     chatgpt: null,
     elevenlabs: null,
     openai_tts: null,
+    fish_tts: null,
     deepgram_tts: null,
     deepgram_stt: null,
   };
@@ -293,6 +294,21 @@ function mergeSpend(turn, detail) {
       calls: (prev.calls || 0) + 1,
       model: detail.openai_tts.model || prev.model || null,
       voice: detail.openai_tts.voice || prev.voice || null,
+    };
+  }
+  if (detail.fish_tts && typeof detail.fish_tts === "object") {
+    const prev = turn.spend.fish_tts || { characters: 0, usd: 0, calls: 0 };
+    const chars = Number(detail.fish_tts.characters) || 0;
+    const per1k = Number(process.env.FISH_TTS_USD_PER_1K) || 0.015;
+    const addUsd = Number.isFinite(Number(detail.fish_tts.usd))
+      ? Number(detail.fish_tts.usd)
+      : Math.round((chars / 1000) * per1k * 1e6) / 1e6;
+    turn.spend.fish_tts = {
+      characters: (prev.characters || 0) + chars,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
+      calls: (prev.calls || 0) + 1,
+      model: detail.fish_tts.model || prev.model || null,
+      voice: detail.fish_tts.voice || prev.voice || null,
     };
   }
   if (detail.deepgram_tts && typeof detail.deepgram_tts === "object") {
@@ -487,6 +503,7 @@ function ingestEvent(raw) {
     detail.chatgpt ||
     detail.elevenlabs ||
     detail.openai_tts ||
+    detail.fish_tts ||
     detail.deepgram_tts ||
     detail.deepgram_stt
   ) {

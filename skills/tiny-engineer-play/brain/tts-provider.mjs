@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Voice / TTS provider for speak.mjs: elevenlabs | openai (fable).
+ * Voice / TTS provider for speak.mjs: elevenlabs | fish | openai (fable).
  *
  * Deepgram is STT-only (see transcribe.mjs / STT_PROVIDER) — not a voice.
  *
@@ -10,6 +10,7 @@
  * Usage:
  *   node tts-provider.mjs              # print current
  *   node tts-provider.mjs elevenlabs
+ *   node tts-provider.mjs fish
  *   node tts-provider.mjs openai
  *   node tts-provider.mjs fable        # alias for openai
  */
@@ -20,7 +21,8 @@ import { fileURLToPath } from "node:url";
 const DATA_DIR = path.join(process.env.APPDATA || "", "tiny-engineer");
 const ENV_FILE = path.join(DATA_DIR, "env");
 
-const PROVIDERS = new Set(["elevenlabs", "openai"]);
+const PROVIDERS = new Set(["elevenlabs", "fish", "openai"]);
+const CYCLE = ["elevenlabs", "fish", "openai"];
 
 function readEnvFile() {
   const map = {};
@@ -68,6 +70,13 @@ function elevenConfigured(map) {
   );
 }
 
+function fishConfigured(map) {
+  return Boolean(
+    (map.FISH_API_KEY || "").trim() &&
+      ((map.FISH_VOICE_ID || "").trim() || (map.FISH_REFERENCE_ID || "").trim())
+  );
+}
+
 export function normalizeProvider(value) {
   const v = String(value || "")
     .trim()
@@ -76,6 +85,7 @@ export function normalizeProvider(value) {
     return "openai";
   }
   if (v === "eleven" || v === "11labs" || v === "el") return "elevenlabs";
+  if (v === "fishaudio" || v === "fish-audio" || v === "fa") return "fish";
   // Legacy: Deepgram was briefly a TTS option — map to ElevenLabs voice.
   if (
     v === "deepgram" ||
@@ -92,36 +102,42 @@ export function normalizeProvider(value) {
 
 /**
  * Effective provider used for speak (never "auto").
- * @returns {"elevenlabs"|"openai"}
+ * @returns {"elevenlabs"|"fish"|"openai"}
  */
 export function getTtsProvider() {
   const map = { ...readEnvFile(), ...process.env };
   const forced = normalizeProvider(map.TTS_PROVIDER || "auto");
-  if (forced === "openai" || forced === "elevenlabs") return forced;
-  return elevenConfigured(map) ? "elevenlabs" : "openai";
+  if (forced === "openai" || forced === "elevenlabs" || forced === "fish") {
+    return forced;
+  }
+  if (elevenConfigured(map)) return "elevenlabs";
+  if (fishConfigured(map)) return "fish";
+  return "openai";
 }
 
 /** Label for UI. */
 export function ttsProviderLabel(provider = getTtsProvider()) {
   if (provider === "openai") return "Fable";
+  if (provider === "fish") return "Fish";
   return "ElevenLabs";
 }
 
-/** Cycle elevenlabs ↔ openai (Fable). */
+/** Cycle elevenlabs → fish → openai (Fable). */
 export function nextTtsProvider(current = getTtsProvider()) {
   const cur = normalizeProvider(current) || getTtsProvider();
-  return cur === "elevenlabs" ? "openai" : "elevenlabs";
+  const i = CYCLE.indexOf(cur);
+  return CYCLE[(i >= 0 ? i + 1 : 0) % CYCLE.length];
 }
 
 /**
- * @param {"elevenlabs"|"openai"|"fable"|string} provider
- * @returns {"elevenlabs"|"openai"}
+ * @param {"elevenlabs"|"fish"|"openai"|"fable"|string} provider
+ * @returns {"elevenlabs"|"fish"|"openai"}
  */
 export function setTtsProvider(provider) {
   const next = normalizeProvider(provider);
-  if (next !== "elevenlabs" && next !== "openai") {
+  if (next !== "elevenlabs" && next !== "openai" && next !== "fish") {
     throw new Error(
-      'TTS provider must be "elevenlabs" or "openai" (fable). Deepgram is STT-only.'
+      'TTS provider must be "elevenlabs", "fish", or "openai" (fable). Deepgram is STT-only.'
     );
   }
   writeEnvKey("TTS_PROVIDER", next);
@@ -140,7 +156,7 @@ function main() {
   if (!arg || arg === "-h" || arg === "--help") {
     if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node tts-provider.mjs [elevenlabs|openai|fable]"
+        "Usage: node tts-provider.mjs [elevenlabs|fish|openai|fable]"
       );
       process.exit(0);
     }

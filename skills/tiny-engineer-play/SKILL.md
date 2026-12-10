@@ -2,7 +2,7 @@
 name: tiny-engineer-play
 description: >-
   Make the Tiny Engineer desk robot speak out loud through its built-in speaker
-  while gesturing (talking pose), via ElevenLabs or OpenAI TTS and POST /play. Also listen
+  while gesturing (talking pose), via ElevenLabs, Fish Audio, or OpenAI TTS and POST /play. Also listen
   to the Extension-port push-to-talk mic (STT → spoken ack), or PC mic + webcam
   eyes via see-ui (browser UI), global-ptt (system-wide F8 PTT), see-chat, or
   brain-chat -See (ChatGPT vision). Use when the user asks the robot to speak,
@@ -144,10 +144,16 @@ Uses **ElevenLabs** when configured, otherwise **OpenAI TTS**, then `ffmpeg` →
 ELEVENLABS_API_KEY=...
 ELEVENLABS_VOICE_ID=...          # from elevenlabs.io → Voices
 # ELEVENLABS_MODEL_ID=eleven_flash_v2_5
-# TTS_PROVIDER=auto               # auto | elevenlabs | openai
+# TTS_PROVIDER=auto               # auto | elevenlabs | fish | openai
 # Debug gauges: enable user_read on the API key, or set:
 # ELEVENLABS_CHARACTER_REMAINING=85000
 # ELEVENLABS_CHARACTER_LIMIT=100000
+
+# Optional third voice (Fish Audio)
+# FISH_API_KEY=...
+# FISH_VOICE_ID=...               # model / reference_id from fish.audio
+# FISH_TTS_MODEL=s2.1-pro-free   # free-tier default; paid: s3-pro (+ API credit)
+# FISH_TTS_USD_PER_1K=0.015
 
 # Fallback / default without ElevenLabs
 OPENAI_API_KEY=sk-...
@@ -156,10 +162,10 @@ OPENAI_TTS_VOICE=fable
 OPENAI_TTS_INSTRUCTIONS=Speak like a playful cartoon character...
 ```
 
-With both keys set, `TTS_PROVIDER=auto` (default) tries ElevenLabs first, then
-OpenAI fable. Force one path with `TTS_PROVIDER=elevenlabs` or `openai`, or
-toggle **ElevenLabs / Fable** on the debug dashboard header (writes
-`TTS_PROVIDER` into the env file).
+With keys set, `TTS_PROVIDER=auto` (default) tries ElevenLabs, then Fish Audio,
+then OpenAI fable. Force one path with `TTS_PROVIDER=elevenlabs`, `fish`, or
+`openai`, or cycle **ElevenLabs → Fish → Fable** on the debug dashboard header
+(writes `TTS_PROVIDER` into the env file).
 
 Overlapping speaks share a PC-side lock (`%APPDATA%\tiny-engineer\speak.lock`)
 and retry robot `503 busy`, so a second clip waits instead of chopping the first.
@@ -239,8 +245,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\sk
 Background helper: say **Hey Jarvis** (local, instant) or press **F8** → talk →
 pause → Whisper → brain → robot speak. Does not need the see-ui window focused.
 
-Wake uses on-device openWakeWord (`hey_jarvis`) so it is not waiting on the
-cloud. The wake phrase is **Hey Jarvis** only — bare “Jarvis” does not wake.
+Wake uses on-device openWakeWord (`hey_jarvis`), then a short STT confirm on the
+pre-roll so only **Hey Jarvis** wakes — bare “Jarvis” is rejected before the beep.
 Disable with `-NoWakeWord`, or `TINY_ENGINEER_WAKE_WORD=off` in
 `%APPDATA%\tiny-engineer\env`.
 

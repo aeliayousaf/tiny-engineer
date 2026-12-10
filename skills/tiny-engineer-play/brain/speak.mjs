@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Fast in-process TTS → robot /play (no PowerShell spawn).
- * Voice: ElevenLabs or OpenAI Fable (TTS_PROVIDER). Deepgram is STT-only.
+ * Voice: ElevenLabs, Fish Audio, or OpenAI Fable (TTS_PROVIDER). Deepgram is STT-only.
  *
  * Concurrent speaks share a cross-process lock and retry on robot "busy"
  * so overlapping /play does not chop the clip.
@@ -179,7 +179,14 @@ function elevenConfigured() {
   );
 }
 
-/** @returns {"elevenlabs"|"openai"} */
+function fishConfigured() {
+  return Boolean(
+    env("FISH_API_KEY", "").trim() &&
+      (env("FISH_VOICE_ID", "").trim() || env("FISH_REFERENCE_ID", "").trim())
+  );
+}
+
+/** @returns {"elevenlabs"|"fish"|"openai"} */
 function preferProvider() {
   const forced = env("TTS_PROVIDER", "auto").trim().toLowerCase();
   if (
@@ -189,6 +196,14 @@ function preferProvider() {
     forced === "gpt"
   ) {
     return "openai";
+  }
+  if (
+    forced === "fish" ||
+    forced === "fishaudio" ||
+    forced === "fish-audio" ||
+    forced === "fa"
+  ) {
+    return "fish";
   }
   if (
     forced === "elevenlabs" ||
@@ -207,7 +222,9 @@ function preferProvider() {
   ) {
     return "elevenlabs";
   }
-  return elevenConfigured() ? "elevenlabs" : "openai";
+  if (elevenConfigured()) return "elevenlabs";
+  if (fishConfigured()) return "fish";
+  return "openai";
 }
 
 function clearStaleLock() {
@@ -400,6 +417,55 @@ async function synthesizeOpenAI(text) {
   };
 }
 
+async function synthesizeFishAudio(text) {
+  const key = env("FISH_API_KEY", "").trim();
+  const voiceId = (
+    env("FISH_VOICE_ID", "") || env("FISH_REFERENCE_ID", "")
+  ).trim();
+  if (!key) throw new Error("FISH_API_KEY missing");
+  if (!voiceId) throw new Error("FISH_VOICE_ID missing");
+
+  const model = env("FISH_TTS_MODEL", "s3-pro").trim() || "s3-pro";
+  const spoken = text.slice(0, 2500);
+  const characters = [...spoken].length;
+  // Rough list-price placeholder; override via FISH_TTS_USD_PER_1K.
+  const per1k = Number(env("FISH_TTS_USD_PER_1K", "0.015")) || 0.015;
+  const usd = Math.round((characters / 1000) * per1k * 1e6) / 1e6;
+
+  const res = await fetch("https://api.fish.audio/v1/tts", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+      model,
+    },
+    body: JSON.stringify({
+      text: spoken,
+      reference_id: voiceId,
+      format: "mp3",
+      mp3_bitrate: 128,
+      latency: "normal",
+    }),
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!res.ok) {
+    const err = await res.text().catch(() => res.statusText);
+    throw new Error(`Fish Audio TTS HTTP ${res.status}: ${err}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 64) throw new Error("Fish Audio returned empty audio");
+  return {
+    buffer: buf,
+    ext: "mp3",
+    fish_tts: {
+      characters,
+      usd,
+      model,
+      voice: voiceId,
+    },
+  };
+}
+
 async function synthesizeDeepgram(text) {
   const key = env("DEEPGRAM_API_KEY", "").trim();
   if (!key) throw new Error("DEEPGRAM_API_KEY missing");
@@ -448,6 +514,27 @@ async function synthesizeDeepgram(text) {
 
 async function synthesizeSpeech(text) {
   const prefer = preferProvider();
+  if (prefer === "fish") {
+    try {
+      return { ...(await synthesizeFishAudio(text)), provider: "fish" };
+    } catch (err) {
+      const msg = String(err?.message || err);
+      console.error(`Fish Audio TTS failed, falling back: ${msg}`);
+      if (elevenConfigured()) {
+        try {
+          return {
+            ...(await synthesizeElevenLabs(text)),
+            provider: "elevenlabs",
+          };
+        } catch (err2) {
+          console.error(
+            `ElevenLabs fallback failed, trying OpenAI: ${String(err2?.message || err2)}`
+          );
+        }
+      }
+      return { ...(await synthesizeOpenAI(text)), provider: "openai" };
+    }
+  }
   if (prefer === "elevenlabs") {
     try {
       return { ...(await synthesizeElevenLabs(text)), provider: "elevenlabs" };
@@ -589,6 +676,7 @@ export async function speakToRobot(text, animation = "talking") {
   let provider = "unknown";
   let elevenlabs = null;
   let openaiTts = null;
+  let fishTts = null;
   let deepgramTts = null;
   try {
     const synth = await synthesizeSpeech(cleaned);
@@ -597,6 +685,7 @@ export async function speakToRobot(text, animation = "talking") {
     provider = synth.provider || provider;
     elevenlabs = synth.elevenlabs || null;
     openaiTts = synth.openai_tts || null;
+    fishTts = synth.fish_tts || null;
     deepgramTts = synth.deepgram_tts || null;
   } catch (err) {
     await emitDebugEventReliable({
@@ -676,6 +765,7 @@ export async function speakToRobot(text, animation = "talking") {
     const detail = { provider, source };
     if (elevenlabs) detail.elevenlabs = elevenlabs;
     if (openaiTts) detail.openai_tts = openaiTts;
+    if (fishTts) detail.fish_tts = fishTts;
     if (deepgramTts) detail.deepgram_tts = deepgramTts;
     // Retry — a dropped tts/end leaves the dashboard card stuck orange.
     await emitDebugEventReliable({

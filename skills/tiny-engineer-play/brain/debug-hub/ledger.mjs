@@ -26,6 +26,7 @@ function emptyBucket() {
     },
     elevenlabs: { characters: 0, character_cost: 0, usd: 0, calls: 0 },
     openai_tts: { characters: 0, usd: 0, calls: 0 },
+    fish_tts: { characters: 0, usd: 0, calls: 0 },
     deepgram_tts: { characters: 0, usd: 0, calls: 0 },
     deepgram_stt: { duration_sec: 0, usd: 0, calls: 0 },
   };
@@ -77,6 +78,28 @@ function addOpenaiTts(bucket, o) {
       ((Number(bucket.openai_tts.usd) || 0) + estimateOpenAiTtsUsd(o)) * 1e6
     ) / 1e6;
   bucket.openai_tts.calls += 1;
+}
+
+/** Rough Fish Audio list price; matches speak.mjs FISH_TTS_USD_PER_1K. */
+export function estimateFishTtsUsd(o) {
+  if (!o || typeof o !== "object") return 0;
+  if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
+  const chars = Number(o.characters) || 0;
+  const per1k = Number(process.env.FISH_TTS_USD_PER_1K) || 0.015;
+  return Math.round((chars / 1000) * per1k * 1e6) / 1e6;
+}
+
+function addFishTts(bucket, o) {
+  if (!o || typeof o !== "object") return;
+  if (!bucket.fish_tts) {
+    bucket.fish_tts = { characters: 0, usd: 0, calls: 0 };
+  }
+  bucket.fish_tts.characters += Number(o.characters) || 0;
+  bucket.fish_tts.usd =
+    Math.round(
+      ((Number(bucket.fish_tts.usd) || 0) + estimateFishTtsUsd(o)) * 1e6
+    ) / 1e6;
+  bucket.fish_tts.calls += 1;
 }
 
 /** Rough Deepgram Aura list price; matches speak.mjs DEEPGRAM_TTS_USD_PER_1K. */
@@ -176,6 +199,12 @@ function sumDays(days, keys) {
       merged.openai_tts.usd += o.usd;
       merged.openai_tts.calls += o.calls;
     }
+    if (b.fish_tts) {
+      const f = normalizeBucket(b).fish_tts;
+      merged.fish_tts.characters += f.characters;
+      merged.fish_tts.usd += f.usd;
+      merged.fish_tts.calls += f.calls;
+    }
     if (b.deepgram_tts) {
       const d = normalizeBucket(b).deepgram_tts;
       merged.deepgram_tts.characters += d.characters;
@@ -192,6 +221,7 @@ function sumDays(days, keys) {
   merged.chatgpt.usd = Math.round(merged.chatgpt.usd * 1e6) / 1e6;
   merged.elevenlabs.usd = Math.round(merged.elevenlabs.usd * 1e6) / 1e6;
   merged.openai_tts.usd = Math.round(merged.openai_tts.usd * 1e6) / 1e6;
+  merged.fish_tts.usd = Math.round(merged.fish_tts.usd * 1e6) / 1e6;
   merged.deepgram_tts.usd = Math.round(merged.deepgram_tts.usd * 1e6) / 1e6;
   merged.deepgram_stt.duration_sec =
     Math.round(merged.deepgram_stt.duration_sec * 1000) / 1000;
@@ -219,6 +249,7 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
     detail.chatgpt ||
     detail.elevenlabs ||
     detail.openai_tts ||
+    detail.fish_tts ||
     detail.deepgram_tts ||
     detail.deepgram_stt;
   if (!has) return summary();
@@ -239,6 +270,7 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
   }
   if (detail.elevenlabs) addEleven(bucket, detail.elevenlabs);
   if (detail.openai_tts) addOpenaiTts(bucket, detail.openai_tts);
+  if (detail.fish_tts) addFishTts(bucket, detail.fish_tts);
   if (detail.deepgram_tts) addDeepgramTts(bucket, detail.deepgram_tts);
   if (detail.deepgram_stt) addDeepgramStt(bucket, detail.deepgram_stt);
 
@@ -249,6 +281,7 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
     chatgpt: detail.chatgpt || null,
     elevenlabs: detail.elevenlabs || null,
     openai_tts: detail.openai_tts || null,
+    fish_tts: detail.fish_tts || null,
     deepgram_tts: detail.deepgram_tts || null,
     deepgram_stt: detail.deepgram_stt || null,
   });
@@ -297,6 +330,15 @@ function normalizeBucket(raw) {
         ? stored
         : estimateOpenAiTtsUsd(b.openai_tts);
   }
+  if (raw.fish_tts) {
+    b.fish_tts.characters = Number(raw.fish_tts.characters) || 0;
+    b.fish_tts.calls = Number(raw.fish_tts.calls) || 0;
+    const stored = Number(raw.fish_tts.usd);
+    b.fish_tts.usd =
+      Number.isFinite(stored) && stored > 0
+        ? stored
+        : estimateFishTtsUsd(b.fish_tts);
+  }
   if (raw.deepgram_tts) {
     b.deepgram_tts.characters = Number(raw.deepgram_tts.characters) || 0;
     b.deepgram_tts.calls = Number(raw.deepgram_tts.calls) || 0;
@@ -324,6 +366,7 @@ function bucketTotalUsd(bucket) {
     (b.chatgpt.usd +
       b.elevenlabs.usd +
       b.openai_tts.usd +
+      b.fish_tts.usd +
       b.deepgram_tts.usd +
       b.deepgram_stt.usd) *
       1e6
@@ -346,6 +389,7 @@ export function daySeries(days = 30, now = Date.now()) {
       chatgptUsd: bucket.chatgpt.usd,
       elevenUsd: bucket.elevenlabs.usd,
       openaiTtsUsd: bucket.openai_tts.usd,
+      fishTtsUsd: bucket.fish_tts.usd,
       deepgramTtsUsd: bucket.deepgram_tts.usd,
       deepgramSttUsd: bucket.deepgram_stt.usd,
       totalUsd: bucketTotalUsd(bucket),
@@ -355,6 +399,7 @@ export function daySeries(days = 30, now = Date.now()) {
         (bucket.chatgpt.calls || 0) +
         (bucket.elevenlabs.calls || 0) +
         (bucket.openai_tts.calls || 0) +
+        (bucket.fish_tts.calls || 0) +
         (bucket.deepgram_tts.calls || 0) +
         (bucket.deepgram_stt.calls || 0),
     });

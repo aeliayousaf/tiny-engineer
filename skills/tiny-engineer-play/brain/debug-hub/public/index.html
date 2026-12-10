@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/styles.css?v=fish4" />
   </head>
   <body>
     <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
@@ -146,16 +146,18 @@
             <span class="btn-ico" id="talkModeIco" aria-hidden="true">🔊</span>
             <span id="talkModeLabel">Chatty</span>
           </button>
-          <button
-            type="button"
-            id="ttsProviderBtn"
-            class="tts-provider-btn"
-            title="Robot voice. Toggle ElevenLabs vs OpenAI ChatGPT fable."
-            aria-pressed="false"
-          >
+          <label class="tts-provider-wrap" title="Robot voice provider">
             <span class="btn-ico" id="ttsProviderIco" aria-hidden="true">🎙</span>
-            <span id="ttsProviderLabel">ElevenLabs</span>
-          </button>
+            <select
+              id="ttsProviderSelect"
+              class="tts-provider-select"
+              aria-label="Robot voice"
+            >
+              <option value="elevenlabs">ElevenLabs</option>
+              <option value="fish">Fish Audio</option>
+              <option value="openai">OpenAI Fable</option>
+            </select>
+          </label>
           <button type="button" id="clearBtn" title="Clear turns">
             <span class="btn-ico" aria-hidden="true">⌫</span> Clear
           </button>
@@ -423,6 +425,7 @@
                 <i class="lg-gpt"></i> GPT
                 <i class="lg-dg"></i> Deepgram
                 <i class="lg-el"></i> ElevenLabs
+                <i class="lg-fish"></i> Fish
               </span>
             </div>
             <svg
@@ -438,6 +441,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js" type="module"></script>
+    <script src="/app.js?v=fish4" type="module"></script>
   </body>
 </html>

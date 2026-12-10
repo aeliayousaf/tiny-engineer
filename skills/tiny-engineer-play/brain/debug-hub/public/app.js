@@ -138,6 +138,7 @@ function stageLabel(id, stage) {
   if (id === "tts") {
     const p = stage?.detail?.provider;
     if (p === "deepgram" || stage?.detail?.deepgram_tts) return "Deepgram TTS";
+    if (p === "fish" || stage?.detail?.fish_tts) return "Fish Audio";
     if (p === "openai") return "OpenAI TTS";
     if (p === "elevenlabs" || stage?.detail?.elevenlabs) return "ElevenLabs";
     return "TTS";
@@ -177,6 +178,7 @@ function emptySpend() {
     chatgpt: null,
     elevenlabs: null,
     openai_tts: null,
+    fish_tts: null,
     deepgram_tts: null,
     deepgram_stt: null,
   };
@@ -187,6 +189,8 @@ const EL_USD_PER_1K_CREDITS = 0.22;
 /** OpenAI TTS list price; matches speak.mjs / OPENAI_TTS_USD_PER_1M. */
 const OPENAI_TTS_USD_PER_1M = 15;
 const OPENAI_TTS_HD_USD_PER_1M = 30;
+/** Fish Audio ~$0.015 / 1k chars (override FISH_TTS_USD_PER_1K). */
+const FISH_TTS_USD_PER_1K = 0.015;
 /** Deepgram Aura ~$0.015 / 1k chars. */
 const DEEPGRAM_TTS_USD_PER_1K = 0.015;
 
@@ -212,6 +216,13 @@ function estimateDeepgramTtsUsd(o) {
   if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
   const chars = Number(o.characters) || 0;
   return Math.round((chars / 1000) * DEEPGRAM_TTS_USD_PER_1K * 1e6) / 1e6;
+}
+
+function estimateFishTtsUsd(o) {
+  if (!o || typeof o !== "object") return 0;
+  if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
+  const chars = Number(o.characters) || 0;
+  return Math.round((chars / 1000) * FISH_TTS_USD_PER_1K * 1e6) / 1e6;
 }
 
 /** Deepgram nova ~$0.0077 / min. */
@@ -259,6 +270,18 @@ function mergeSpend(turn, detail) {
       calls: (prev.calls || 0) + 1,
       model: detail.openai_tts.model || prev.model || null,
       voice: detail.openai_tts.voice || prev.voice || null,
+    };
+  }
+  if (detail.fish_tts && typeof detail.fish_tts === "object") {
+    const prev = turn.spend.fish_tts || { characters: 0, usd: 0, calls: 0 };
+    const chars = Number(detail.fish_tts.characters) || 0;
+    const addUsd = estimateFishTtsUsd(detail.fish_tts);
+    turn.spend.fish_tts = {
+      characters: (prev.characters || 0) + chars,
+      usd: Math.round(((Number(prev.usd) || 0) + addUsd) * 1e6) / 1e6,
+      calls: (prev.calls || 0) + 1,
+      model: detail.fish_tts.model || prev.model || null,
+      voice: detail.fish_tts.voice || prev.voice || null,
     };
   }
   if (detail.deepgram_tts && typeof detail.deepgram_tts === "object") {
@@ -336,8 +359,8 @@ const el = {
   talkModeBtn: document.getElementById("talkModeBtn"),
   talkModeLabel: document.getElementById("talkModeLabel"),
   talkModeIco: document.getElementById("talkModeIco"),
-  ttsProviderBtn: document.getElementById("ttsProviderBtn"),
-  ttsProviderLabel: document.getElementById("ttsProviderLabel"),
+  ttsProviderSelect: document.getElementById("ttsProviderSelect"),
+  ttsProviderWrap: document.querySelector(".tts-provider-wrap"),
   ttsProviderIco: document.getElementById("ttsProviderIco"),
   opacityCtl: document.getElementById("opacityCtl"),
   opacityRange: document.getElementById("opacityRange"),
@@ -677,32 +700,41 @@ function setTalkModeUi(mode) {
   }
 }
 
-function setTtsProviderUi(provider, label) {
+function setTtsProviderUi(provider, _label) {
   const p = String(provider || "").toLowerCase();
   // Deepgram is STT-only — legacy "deepgram" TTS maps to ElevenLabs voice.
-  ttsProvider =
-    p === "openai" || p === "fable" || p === "chatgpt" || p === "gpt"
-      ? "openai"
-      : "elevenlabs";
+  if (p === "openai" || p === "fable" || p === "chatgpt" || p === "gpt") {
+    ttsProvider = "openai";
+  } else if (
+    p === "fish" ||
+    p === "fishaudio" ||
+    p === "fish-audio" ||
+    p === "fa"
+  ) {
+    ttsProvider = "fish";
+  } else {
+    ttsProvider = "elevenlabs";
+  }
   const fable = ttsProvider === "openai";
-  if (el.ttsProviderLabel) {
-    el.ttsProviderLabel.textContent =
-      label || (fable ? "Fable" : "ElevenLabs");
+  const fish = ttsProvider === "fish";
+  if (el.ttsProviderSelect && el.ttsProviderSelect.value !== ttsProvider) {
+    el.ttsProviderSelect.value = ttsProvider;
   }
   if (el.ttsProviderIco) {
-    el.ttsProviderIco.textContent = fable ? "🅕" : "🎙";
+    el.ttsProviderIco.textContent = fable ? "🅕" : fish ? "🐟" : "🎙";
   }
-  if (el.ttsProviderBtn) {
-    el.ttsProviderBtn.classList.toggle("fable", fable);
-    el.ttsProviderBtn.classList.remove("deepgram");
-    el.ttsProviderBtn.setAttribute("aria-pressed", fable ? "true" : "false");
-    el.ttsProviderBtn.title = fable
-      ? "Robot voice: OpenAI Fable. Click for ElevenLabs."
-      : "Robot voice: ElevenLabs. Click for OpenAI Fable.";
+  if (el.ttsProviderWrap) {
+    el.ttsProviderWrap.classList.toggle("fable", fable);
+    el.ttsProviderWrap.classList.toggle("fish", fish);
+    el.ttsProviderWrap.classList.remove("deepgram");
+    el.ttsProviderWrap.title = fable
+      ? "Robot voice: OpenAI Fable"
+      : fish
+        ? "Robot voice: Fish Audio"
+        : "Robot voice: ElevenLabs";
   }
-  const turn = activeTurn();
-  renderGauges(turn);
-  renderSpend(turn);
+  // Full refresh — voice gauge, totals pin, and turn spend all follow provider.
+  render();
 }
 
 /** Mark a still-active stage done when a later stage proves it finished. */
@@ -893,6 +925,9 @@ function detailPreview(id, stage) {
   }
   if (id === "tts" && d.openai_tts) {
     return `${fmtInt(d.openai_tts.characters)} chars · OpenAI`;
+  }
+  if (id === "tts" && d.fish_tts) {
+    return `${fmtInt(d.fish_tts.characters)} chars · Fish`;
   }
   if (id === "tts" && d.deepgram_tts) {
     return `${fmtInt(d.deepgram_tts.characters)} chars · Deepgram`;
@@ -1271,6 +1306,7 @@ function renderGauges(turn) {
 /** Soft daily char budgets for ring fill when the provider has no live quota API. */
 const VOICE_SOFT_DAILY = {
   openai: 30_000,
+  fish: 30_000,
   elevenlabs: 10_000,
 };
 
@@ -1300,6 +1336,25 @@ function renderVoiceGauge(turn) {
       "openai",
       "Fable",
       `OpenAI Fable today · ${fmtInt(chars)} chars · ~${fmtUsd(usd)}` +
+        (bucket.model ? ` · ${bucket.model}` : "")
+    );
+    return;
+  }
+
+  if (provider === "fish") {
+    const bucket = ledger?.today?.fish_tts || turn?.spend?.fish_tts || {};
+    const chars = Number(bucket.characters) || 0;
+    const usd = estimateFishTtsUsd(bucket);
+    const cap = VOICE_SOFT_DAILY.fish;
+    setGauge(
+      "credits",
+      chars > 0 ? Math.min(1, chars / cap) : 0,
+      chars > 0 ? fmtCompact(chars) : "0"
+    );
+    setVoiceGaugeMeta(
+      "fish",
+      "Fish",
+      `Fish Audio today · ${fmtInt(chars)} chars · ~${fmtUsd(usd)}` +
         (bucket.model ? ` · ${bucket.model}` : "")
     );
     return;
@@ -1515,25 +1570,55 @@ function formatBucketHtml(bucket) {
   const cg = bucket.chatgpt || {};
   const elb = bucket.elevenlabs || {};
   const oai = bucket.openai_tts || {};
+  const fish = bucket.fish_tts || {};
   const dgTts = bucket.deepgram_tts || {};
   const dgStt = bucket.deepgram_stt || {};
   const dgSttSec = Number(dgStt.duration_sec) || 0;
   const dgSttUsd = estimateDeepgramSttUsd(dgStt);
   const dgTtsUsd = estimateDeepgramTtsUsd(dgTts);
   const dgUsd = Math.round((dgSttUsd + dgTtsUsd) * 1e6) / 1e6;
+  const fishChars = Number(fish.characters) || 0;
+  const fishUsd = estimateFishTtsUsd(fish);
+  const oaiChars = Number(oai.characters) || 0;
+  const oaiUsd = estimateOpenAiTtsUsd(oai);
+  const showFish =
+    fishChars > 0 || fishUsd > 0 || ttsProvider === "fish" || (Number(fish.calls) || 0) > 0;
+  const showOai =
+    oaiChars > 0 || oaiUsd > 0 || ttsProvider === "openai" || (Number(oai.calls) || 0) > 0;
   const rows = [];
   rows.push(
     `<div class="spend-row"><strong>ChatGPT</strong> ${fmtInt(cg.total_tokens || 0)} tok · ${fmtUsd(cg.usd || 0)}</div>`
   );
-  rows.push(
-    `<div class="spend-row"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr · ~${fmtUsd(estimateElevenUsd(elb))}</div>`
-  );
+  // Active voice first so Fish/Fable are not clipped under the totals card fold.
+  if (ttsProvider === "fish") {
+    rows.push(
+      `<div class="spend-row active-tts"><strong>Fish Audio</strong> ${fmtInt(fishChars)} chars · ~${fmtUsd(fishUsd)}</div>`
+    );
+  } else if (ttsProvider === "openai") {
+    rows.push(
+      `<div class="spend-row active-tts"><strong>OpenAI TTS</strong> ${fmtInt(oaiChars)} chars · ~${fmtUsd(oaiUsd)}</div>`
+    );
+  } else {
+    rows.push(
+      `<div class="spend-row active-tts"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr · ~${fmtUsd(estimateElevenUsd(elb))}</div>`
+    );
+  }
   rows.push(
     `<div class="spend-row"><strong>Deepgram</strong> STT ${dgSttSec.toFixed(1)}s · TTS ${fmtInt(dgTts.characters || 0)} ch · ~${fmtUsd(dgUsd)}</div>`
   );
-  if ((Number(oai.characters) || 0) > 0 || (Number(oai.usd) || 0) > 0) {
+  if (ttsProvider !== "elevenlabs") {
     rows.push(
-      `<div class="spend-row"><strong>OpenAI TTS</strong> ${fmtInt(oai.characters || 0)} chars · ~${fmtUsd(estimateOpenAiTtsUsd(oai))}</div>`
+      `<div class="spend-row"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr · ~${fmtUsd(estimateElevenUsd(elb))}</div>`
+    );
+  }
+  if (showFish && ttsProvider !== "fish") {
+    rows.push(
+      `<div class="spend-row"><strong>Fish Audio</strong> ${fmtInt(fishChars)} chars · ~${fmtUsd(fishUsd)}</div>`
+    );
+  }
+  if (showOai && ttsProvider !== "openai") {
+    rows.push(
+      `<div class="spend-row"><strong>OpenAI TTS</strong> ${fmtInt(oaiChars)} chars · ~${fmtUsd(oaiUsd)}</div>`
     );
   }
   return rows.join("");
@@ -1580,6 +1665,11 @@ function renderTotals() {
             `OpenAI TTS ${fmtInt(e.openai_tts.characters)} ch · ~${fmtUsd(estimateOpenAiTtsUsd(e.openai_tts))}`
           );
         }
+        if (e.fish_tts) {
+          bits.push(
+            `Fish ${fmtInt(e.fish_tts.characters)} ch · ~${fmtUsd(estimateFishTtsUsd(e.fish_tts))}`
+          );
+        }
         return `<div class="entry"><strong>${time}</strong> · ${src} · ${bits.join(" · ") || "—"}</div>`;
       })
       .join("");
@@ -1601,20 +1691,36 @@ function renderSpend(turn) {
     el.spendChatgpt.textContent = "ChatGPT —";
   }
 
-  const prefer = ttsProvider === "openai" ? "openai" : "elevenlabs";
+  const prefer =
+    ttsProvider === "openai"
+      ? "openai"
+      : ttsProvider === "fish"
+        ? "fish"
+        : "elevenlabs";
   const elSpend = spend.elevenlabs;
   const oaiSpend = spend.openai_tts;
+  const fishSpend = spend.fish_tts;
   if (prefer === "openai" && oaiSpend) {
     el.spendEleven.innerHTML =
       `<strong>OpenAI Fable</strong> ${fmtInt(oaiSpend.characters)} chars` +
       ` · ~${fmtUsd(estimateOpenAiTtsUsd(oaiSpend))}` +
       (oaiSpend.model ? ` · ${escapeHtml(oaiSpend.model)}` : "");
+  } else if (prefer === "fish" && fishSpend) {
+    el.spendEleven.innerHTML =
+      `<strong>Fish Audio</strong> ${fmtInt(fishSpend.characters)} chars` +
+      ` · ~${fmtUsd(estimateFishTtsUsd(fishSpend))}` +
+      (fishSpend.model ? ` · ${escapeHtml(fishSpend.model)}` : "");
   } else if (prefer === "elevenlabs" && elSpend) {
     el.spendEleven.innerHTML =
       `<strong>ElevenLabs</strong> ${fmtInt(elSpend.characters)} chars` +
       ` · ${fmtInt(elSpend.character_cost)} credits` +
       ` · ~${fmtUsd(estimateElevenUsd(elSpend))}` +
       (elSpend.model ? ` · ${escapeHtml(elSpend.model)}` : "");
+  } else if (fishSpend) {
+    el.spendEleven.innerHTML =
+      `<strong>Fish Audio</strong> ${fmtInt(fishSpend.characters)} chars` +
+      ` · ~${fmtUsd(estimateFishTtsUsd(fishSpend))}` +
+      (fishSpend.model ? ` · ${escapeHtml(fishSpend.model)}` : "");
   } else if (oaiSpend) {
     el.spendEleven.innerHTML =
       `<strong>OpenAI Fable</strong> ${fmtInt(oaiSpend.characters)} chars` +
@@ -1628,7 +1734,11 @@ function renderSpend(turn) {
       (elSpend.model ? ` · ${escapeHtml(elSpend.model)}` : "");
   } else {
     el.spendEleven.textContent =
-      prefer === "openai" ? "OpenAI Fable —" : "ElevenLabs —";
+      prefer === "openai"
+        ? "OpenAI Fable —"
+        : prefer === "fish"
+          ? "Fish Audio —"
+          : "ElevenLabs —";
   }
 }
 
@@ -1662,9 +1772,10 @@ function todaySpendTotalUsd() {
   const cg = Number(today.chatgpt?.usd) || 0;
   const el = estimateElevenUsd(today.elevenlabs || {});
   const oai = estimateOpenAiTtsUsd(today.openai_tts || {});
+  const fish = estimateFishTtsUsd(today.fish_tts || {});
   const dgTts = estimateDeepgramTtsUsd(today.deepgram_tts || {});
   const dgStt = estimateDeepgramSttUsd(today.deepgram_stt || {});
-  return Math.round((cg + el + oai + dgTts + dgStt) * 1e6) / 1e6;
+  return Math.round((cg + el + oai + fish + dgTts + dgStt) * 1e6) / 1e6;
 }
 
 /** Today-only turn list: live turns overlay ledger spend entries. */
@@ -1738,7 +1849,8 @@ function renderSpendGraph() {
         Number(d.chatgptUsd) || 0,
         Number(d.elevenUsd) || 0,
         dayDeepgramUsd(d),
-        Number(d.openaiTtsUsd) || 0
+        Number(d.openaiTtsUsd) || 0,
+        Number(d.fishTtsUsd) || 0
       )
     )
   );
@@ -1755,20 +1867,30 @@ function renderSpendGraph() {
     const x = padL + i * (barW + gap);
     const gpt = Math.max(0, Number(d.chatgptUsd) || 0);
     const elu = Math.max(0, Number(d.elevenUsd) || 0);
+    const fish = Math.max(0, Number(d.fishTtsUsd) || 0);
+    const oai = Math.max(0, Number(d.openaiTtsUsd) || 0);
     const dg = dayDeepgramUsd(d);
     const gptH = (gpt / max) * innerH;
     const elH = (elu / max) * innerH;
+    const fishH = (fish / max) * innerH;
     const dgH = (dg / max) * innerH;
-    // Stack: ElevenLabs (bottom) → Deepgram → GPT (top).
+    // Stack: ElevenLabs → Fish → Deepgram → GPT (top).
     const yEl = H - padB - elH;
-    const yDg = yEl - dgH;
+    const yFish = yEl - fishH;
+    const yDg = yFish - dgH;
     const yGpt = yDg - gptH;
     const title =
       `${d.day}: total ${fmtUsd(d.totalUsd)}` +
-      ` (GPT ${fmtUsd(gpt)} · DG ${fmtUsd(dg)} · EL ${fmtUsd(elu)})`;
+      ` (GPT ${fmtUsd(gpt)} · DG ${fmtUsd(dg)} · EL ${fmtUsd(elu)}` +
+      ` · Fish ${fmtUsd(fish)} · Fable ${fmtUsd(oai)})`;
     if (elH > 0.3) {
       parts.push(
         `<rect class="sg-el" x="${x.toFixed(2)}" y="${yEl.toFixed(2)}" width="${barW.toFixed(2)}" height="${elH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
+      );
+    }
+    if (fishH > 0.3) {
+      parts.push(
+        `<rect class="sg-fish" x="${x.toFixed(2)}" y="${yFish.toFixed(2)}" width="${barW.toFixed(2)}" height="${fishH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
       );
     }
     if (dgH > 0.3) {
@@ -1781,7 +1903,7 @@ function renderSpendGraph() {
         `<rect class="sg-gpt" x="${x.toFixed(2)}" y="${yGpt.toFixed(2)}" width="${barW.toFixed(2)}" height="${gptH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
       );
     }
-    if (gptH + elH + dgH < 0.3) {
+    if (gptH + elH + fishH + dgH < 0.3) {
       parts.push(
         `<rect class="sg-empty" x="${x.toFixed(2)}" y="${(H - padB - 1).toFixed(2)}" width="${barW.toFixed(2)}" height="1"><title>${escapeHtml(title)}</title></rect>`
       );
@@ -1820,6 +1942,7 @@ function formatTurnCost(turn) {
   const cg = spend.chatgpt;
   const elb = spend.elevenlabs;
   const oai = spend.openai_tts;
+  const fish = spend.fish_tts;
   const dg = spend.deepgram_tts;
   const dgStt = spend.deepgram_stt;
   const detail = [];
@@ -1827,11 +1950,14 @@ function formatTurnCost(turn) {
   const cgUsd = cg ? Number(cg.usd) || 0 : 0;
   const elUsd = elb ? estimateElevenUsd(elb) : 0;
   const oaiUsd = oai ? estimateOpenAiTtsUsd(oai) : 0;
+  const fishUsd = fish ? estimateFishTtsUsd(fish) : 0;
   const dgUsd = dg ? estimateDeepgramTtsUsd(dg) : 0;
   const dgSttUsd = dgStt ? estimateDeepgramSttUsd(dgStt) : 0;
   const totalUsd =
-    Math.round((cgUsd + elUsd + oaiUsd + dgUsd + dgSttUsd) * 1e6) / 1e6;
-  const hasSpend = !!(cg || elb || oai || dg || dgStt);
+    Math.round(
+      (cgUsd + elUsd + oaiUsd + fishUsd + dgUsd + dgSttUsd) * 1e6
+    ) / 1e6;
+  const hasSpend = !!(cg || elb || oai || fish || dg || dgStt);
 
   if (cg) {
     const tok = Number(cg.total_tokens) || 0;
@@ -1867,6 +1993,13 @@ function formatTurnCost(turn) {
         (elb.model ? ` · ${elb.model}` : "")
     );
   }
+  if (fish) {
+    detail.push(`Fish ${fmtInt(fish.characters)} ch · ${fmtUsd(fishUsd)}`);
+    tip.push(
+      `Fish Audio ${fmtInt(fish.characters)} chars · ~${fmtUsd(fishUsd)}` +
+        (fish.model ? ` · ${fish.model}` : "")
+    );
+  }
   if (oai) {
     detail.push(`Fable ${fmtInt(oai.characters)} ch · ${fmtUsd(oaiUsd)}`);
     tip.push(
@@ -1880,6 +2013,7 @@ function formatTurnCost(turn) {
       dgStt ? `DG STT ~${fmtUsd(dgSttUsd)}` : null,
       dg ? `DG TTS ~${fmtUsd(dgUsd)}` : null,
       elb ? `ElevenLabs ~${fmtUsd(elUsd)}` : null,
+      fish ? `Fish ~${fmtUsd(fishUsd)}` : null,
       oai ? `Fable ~${fmtUsd(oaiUsd)}` : null,
     ].filter(Boolean);
     tip.unshift(`Total ${fmtUsd(totalUsd)} (${parts.join(" + ")})`);
@@ -1934,10 +2068,11 @@ function renderStrip() {
     const cg = Number(ledger?.today?.chatgpt?.usd) || 0;
     const elu = estimateElevenUsd(ledger?.today?.elevenlabs || {});
     const oai = estimateOpenAiTtsUsd(ledger?.today?.openai_tts || {});
+    const fish = estimateFishTtsUsd(ledger?.today?.fish_tts || {});
     const dgTts = estimateDeepgramTtsUsd(ledger?.today?.deepgram_tts || {});
     const dgStt = estimateDeepgramSttUsd(ledger?.today?.deepgram_stt || {});
     el.historyTotal.title = hasToday
-      ? `Today ${fmtUsd(todayUsd)} · ChatGPT ${fmtUsd(cg)} + DG STT ~${fmtUsd(dgStt)} + DG TTS ~${fmtUsd(dgTts)} + ElevenLabs ~${fmtUsd(elu)} + OpenAI TTS ~${fmtUsd(oai)} (resets daily; graph keeps history)`
+      ? `Today ${fmtUsd(todayUsd)} · ChatGPT ${fmtUsd(cg)} + DG STT ~${fmtUsd(dgStt)} + DG TTS ~${fmtUsd(dgTts)} + ElevenLabs ~${fmtUsd(elu)} + Fish ~${fmtUsd(fish)} + OpenAI TTS ~${fmtUsd(oai)} (resets daily; graph keeps history)`
       : "No spend yet today";
   }
   renderSpendGraph();
@@ -2050,9 +2185,11 @@ el.talkModeBtn?.addEventListener("click", async () => {
   }
 });
 
-el.ttsProviderBtn?.addEventListener("click", async () => {
-  // Voices only: ElevenLabs ↔ OpenAI Fable (Deepgram is STT-only).
-  const next = ttsProvider === "elevenlabs" ? "openai" : "elevenlabs";
+el.ttsProviderSelect?.addEventListener("change", async () => {
+  const next = el.ttsProviderSelect.value || "elevenlabs";
+  const prev = ttsProvider;
+  // Optimistic UI; revert if the hub rejects the change.
+  setTtsProviderUi(next);
   try {
     const res = await fetch("/tts-provider", {
       method: "POST",
@@ -2060,9 +2197,13 @@ el.ttsProviderBtn?.addEventListener("click", async () => {
       body: JSON.stringify({ provider: next }),
     });
     const body = await res.json().catch(() => ({}));
-    if (body.provider) setTtsProviderUi(body.provider, body.label);
+    if (!res.ok || !body.provider) {
+      setTtsProviderUi(prev);
+      return;
+    }
+    setTtsProviderUi(body.provider, body.label);
   } catch {
-    /* ignore */
+    setTtsProviderUi(prev);
   }
 });
 
@@ -2170,6 +2311,97 @@ el.opacityRange?.addEventListener("input", () => {
 el.opacityRange?.addEventListener("change", () => {
   applyOpacityUi(el.opacityRange.value, { notifyHost: true });
 });
+
+let robotVolume = 70;
+let volumeDragging = false;
+let volumeSaveTimer = 0;
+let volumeBusy = false;
+
+function setRobotVolumeUi(state, { force = false } = {}) {
+  if (!state || typeof state !== "object") return;
+  const n = Math.max(0, Math.min(100, Math.round(Number(state.volume) || 70)));
+  robotVolume = n;
+  if ((!volumeDragging || force) && el.volumeRange) {
+    if (Number(el.volumeRange.value) !== n) el.volumeRange.value = String(n);
+  }
+  if (el.volumeVal) el.volumeVal.textContent = `${n}%`;
+  el.volumeCtl?.classList.toggle("err", state.ok === false);
+  if (state.ok === false && state.error && el.volumeCtl) {
+    el.volumeCtl.title = `Robot volume — ${state.error}`;
+  } else if (el.volumeCtl) {
+    el.volumeCtl.title = "Robot speaker volume (POST /settings volume)";
+  }
+}
+
+async function postRobotVolume(n) {
+  const volume = Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  if (volumeBusy) return;
+  volumeBusy = true;
+  el.volumeCtl?.classList.add("busy");
+  try {
+    const res = await fetch("/robot-volume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ volume }),
+    });
+    const body = await res.json().catch(() => ({}));
+    setRobotVolumeUi(
+      {
+        volume: Number(body.volume) || volume,
+        ok: !!body.ok,
+        error: body.error,
+      },
+      { force: true }
+    );
+  } catch (err) {
+    setRobotVolumeUi(
+      {
+        volume: robotVolume,
+        ok: false,
+        error: String(err?.message || err),
+      },
+      { force: true }
+    );
+  } finally {
+    volumeBusy = false;
+    el.volumeCtl?.classList.remove("busy");
+  }
+}
+
+function scheduleRobotVolumeSave(n) {
+  if (el.volumeVal) el.volumeVal.textContent = `${n}%`;
+  if (volumeSaveTimer) clearTimeout(volumeSaveTimer);
+  volumeSaveTimer = window.setTimeout(() => {
+    volumeSaveTimer = 0;
+    postRobotVolume(n);
+  }, 280);
+}
+
+el.volumeRange?.addEventListener("pointerdown", () => {
+  volumeDragging = true;
+});
+el.volumeRange?.addEventListener("pointerup", () => {
+  volumeDragging = false;
+});
+el.volumeRange?.addEventListener("input", () => {
+  const n = Math.max(0, Math.min(100, Math.round(Number(el.volumeRange.value) || 0)));
+  robotVolume = n;
+  scheduleRobotVolumeSave(n);
+});
+el.volumeRange?.addEventListener("change", () => {
+  volumeDragging = false;
+  const n = Math.max(0, Math.min(100, Math.round(Number(el.volumeRange.value) || 0)));
+  if (volumeSaveTimer) {
+    clearTimeout(volumeSaveTimer);
+    volumeSaveTimer = 0;
+  }
+  postRobotVolume(n);
+});
+
+fetch("/robot-volume")
+  .then((r) => r.json())
+  .then((body) => setRobotVolumeUi(body, { force: true }))
+  .catch(() => {});
 
 function runBootSequence() {
   const boot = document.getElementById("boot");

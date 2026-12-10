@@ -12,6 +12,7 @@ const EL_USD_PER_1K = Number(process.env.ELEVENLABS_USD_PER_1K_CREDITS) || 0.22;
 const OPENAI_TTS_USD_PER_1M = Number(process.env.OPENAI_TTS_USD_PER_1M) || 15;
 const DEEPGRAM_TTS_USD_PER_1K =
   Number(process.env.DEEPGRAM_TTS_USD_PER_1K) || 0.015;
+const FISH_TTS_USD_PER_1K = Number(process.env.FISH_TTS_USD_PER_1K) || 0.015;
 const DEEPGRAM_STT_USD_PER_MIN =
   Number(process.env.DEEPGRAM_STT_USD_PER_MIN) || 0.0077;
 
@@ -34,6 +35,13 @@ function estimateDeepgramTtsUsd(o) {
   if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
   const chars = Number(o.characters) || 0;
   return Math.round((chars / 1000) * DEEPGRAM_TTS_USD_PER_1K * 1e6) / 1e6;
+}
+
+function estimateFishTtsUsd(o) {
+  if (!o || typeof o !== "object") return 0;
+  if (Number.isFinite(Number(o.usd)) && Number(o.usd) > 0) return Number(o.usd);
+  const chars = Number(o.characters) || 0;
+  return Math.round((chars / 1000) * FISH_TTS_USD_PER_1K * 1e6) / 1e6;
 }
 
 function estimateDeepgramSttUsd(o) {
@@ -69,6 +77,7 @@ function summarizeTurn(turn) {
   const cg = spend.chatgpt;
   const el = spend.elevenlabs;
   const oai = spend.openai_tts;
+  const fish = spend.fish_tts;
   const dg = spend.deepgram_tts;
   const dgStt = spend.deepgram_stt;
   return {
@@ -91,6 +100,8 @@ function summarizeTurn(turn) {
       elevenlabs_usd: el ? estimateElevenUsd(el) : 0,
       openai_tts_chars: oai ? Number(oai.characters) || 0 : 0,
       openai_tts_usd: oai ? estimateOpenAiTtsUsd(oai) : 0,
+      fish_tts_chars: fish ? Number(fish.characters) || 0 : 0,
+      fish_tts_usd: fish ? estimateFishTtsUsd(fish) : 0,
       deepgram_tts_chars: dg ? Number(dg.characters) || 0 : 0,
       deepgram_tts_usd: dg ? estimateDeepgramTtsUsd(dg) : 0,
       deepgram_stt_sec: dgStt ? Number(dgStt.duration_sec) || 0 : 0,
@@ -108,11 +119,13 @@ function summarizeSpend(ledger) {
   const cg = today.chatgpt || {};
   const el = today.elevenlabs || {};
   const oai = today.openai_tts || {};
+  const fish = today.fish_tts || {};
   const dg = today.deepgram_tts || {};
   const dgStt = today.deepgram_stt || {};
   const wcg = week.chatgpt || {};
   const wel = week.elevenlabs || {};
   const woai = week.openai_tts || {};
+  const wfish = week.fish_tts || {};
   const wdg = week.deepgram_tts || {};
   const wdgStt = week.deepgram_stt || {};
   return {
@@ -130,6 +143,9 @@ function summarizeSpend(ledger) {
       openai_tts_chars: Number(oai.characters) || 0,
       openai_tts_usd: estimateOpenAiTtsUsd(oai),
       openai_tts_calls: Number(oai.calls) || 0,
+      fish_tts_chars: Number(fish.characters) || 0,
+      fish_tts_usd: estimateFishTtsUsd(fish),
+      fish_tts_calls: Number(fish.calls) || 0,
       deepgram_tts_chars: Number(dg.characters) || 0,
       deepgram_tts_usd: estimateDeepgramTtsUsd(dg),
       deepgram_tts_calls: Number(dg.calls) || 0,
@@ -144,6 +160,8 @@ function summarizeSpend(ledger) {
       elevenlabs_usd: estimateElevenUsd(wel),
       openai_tts_chars: Number(woai.characters) || 0,
       openai_tts_usd: estimateOpenAiTtsUsd(woai),
+      fish_tts_chars: Number(wfish.characters) || 0,
+      fish_tts_usd: estimateFishTtsUsd(wfish),
       deepgram_tts_chars: Number(wdg.characters) || 0,
       deepgram_tts_usd: estimateDeepgramTtsUsd(wdg),
       deepgram_stt_sec: Number(wdgStt.duration_sec) || 0,
@@ -273,6 +291,7 @@ export function formatDashboardStats(s) {
         `Deepgram STT ${Number(t.deepgram_stt_sec || 0).toFixed(1)}s (~$${Number(t.deepgram_stt_usd || 0).toFixed(5)}), ` +
         `Deepgram TTS ${t.deepgram_tts_chars || 0} chars (~$${Number(t.deepgram_tts_usd || 0).toFixed(5)}), ` +
         `ElevenLabs ${t.elevenlabs_credits} credits / ${t.elevenlabs_chars} chars (~$${Number(t.elevenlabs_usd).toFixed(4)}), ` +
+        `Fish Audio ${t.fish_tts_chars || 0} chars (~$${Number(t.fish_tts_usd || 0).toFixed(5)}), ` +
         `OpenAI TTS ${t.openai_tts_chars} chars (~$${Number(t.openai_tts_usd).toFixed(5)}).`
     );
   }
@@ -327,7 +346,7 @@ export const DASHBOARD_STATS_TOOL_DEF = {
   function: {
     name: "get_dashboard_stats",
     description:
-      "Read the live Tiny Engineer debug dashboard: today's ChatGPT/ElevenLabs/OpenAI TTS spend, ElevenLabs quota left, which pipeline stage took longest, recent turn timings, and PC RAM/CPU/GPU. Use for spend, credits, tokens, quota, latency, longest stage, or dashboard questions.",
+      "Read the live Tiny Engineer debug dashboard: today's ChatGPT/ElevenLabs/Fish Audio/OpenAI TTS spend, ElevenLabs quota left, which pipeline stage took longest, recent turn timings, and PC RAM/CPU/GPU. Use for spend, credits, tokens, quota, latency, longest stage, or dashboard questions.",
     parameters: {
       type: "object",
       properties: {
