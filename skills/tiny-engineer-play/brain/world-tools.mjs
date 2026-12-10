@@ -135,15 +135,20 @@ async function resolveWeatherLocation(city) {
       label: [hit.name, hit.admin1, hit.country_code].filter(Boolean).join(", "),
     };
   }
-  const lat = Number(env("TINY_ENGINEER_LAT", ""));
-  const lon = Number(env("TINY_ENGINEER_LON", ""));
-  if (Number.isFinite(lat) && Number.isFinite(lon)) {
-    return {
-      ok: true,
-      lat,
-      lon,
-      label: env("TINY_ENGINEER_WEATHER_CITY", "your area") || "your area",
-    };
+  // Number("") is 0 — do not treat missing LAT/LON as Null Island (0,0).
+  const latRaw = env("TINY_ENGINEER_LAT", "").trim();
+  const lonRaw = env("TINY_ENGINEER_LON", "").trim();
+  if (latRaw && lonRaw) {
+    const lat = Number(latRaw);
+    const lon = Number(lonRaw);
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      return {
+        ok: true,
+        lat,
+        lon,
+        label: env("TINY_ENGINEER_WEATHER_CITY", "your area") || "your area",
+      };
+    }
   }
   const defaultCity = env("TINY_ENGINEER_WEATHER_CITY", "").trim();
   if (defaultCity) return resolveWeatherLocation(defaultCity);

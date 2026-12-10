@@ -25,11 +25,15 @@ function Test-DebugHubUp {
   }
 }
 
-# Stale hubs (started before a code update) miss new routes like /talk-mode.
+# Stale hubs (started before a code update) miss new routes.
 function Test-DebugHubCurrent {
   try {
-    $code = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/talk-mode"
-    return ($code -eq "200")
+    $talk = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/talk-mode"
+    if ($talk -ne "200") { return $false }
+    # New: POST /eyes-frame exists (400 empty body). Old hubs answer 405.
+    $eyes = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 `
+      -X POST "http://127.0.0.1:8766/eyes-frame" -H "Content-Type: image/jpeg" --data-binary ""
+    return ($eyes -eq "400" -or $eyes -eq "200")
   } catch {
     return $false
   }
@@ -44,7 +48,15 @@ function Stop-DebugHub {
   Get-DebugHubProcesses | ForEach-Object {
     try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
   }
-  Start-Sleep -Milliseconds 300
+  # Fallback: anything still bound to the hub port (stale / unmatched cmdline).
+  try {
+    Get-NetTCPConnection -LocalPort 8766 -State Listen -ErrorAction SilentlyContinue |
+      Select-Object -ExpandProperty OwningProcess -Unique |
+      ForEach-Object {
+        try { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } catch {}
+      }
+  } catch {}
+  Start-Sleep -Milliseconds 400
 }
 
 function Start-DebugHub {

@@ -1,0 +1,13 @@
+Tiny Engineer Host
+
+This installer packages the Tiny Engineer Play companion (Jarvis PTT, speak,
+debug dashboard) for Windows desks.
+
+You need a Tiny Engineer robot on the local network and API keys (OpenAI and
+optionally ElevenLabs) configured on first run.
+
+Wake-word ("Hey Jarvis") requires Python 3 with openwakeword, onnxruntime,
+sounddevice, and numpy. F8 push-to-talk works without Python.
+
+Third-party runtimes (Node.js, ffmpeg) are redistributed under their respective
+licenses. See https://nodejs.org and https://ffmpeg.org.

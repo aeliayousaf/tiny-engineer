@@ -391,8 +391,43 @@ function Get-WavPeakAmp([string]$WavPath) {
   }
 }
 
+function Test-AndConsume-ScreenshotListen {
+  # chat.mjs sets listen:true on screenshot-pending.json after "take a screenshot".
+  $pending = Join-Path $env:APPDATA "tiny-engineer\screenshot-pending.json"
+  if (-not (Test-Path -LiteralPath $pending)) { return $false }
+  try {
+    $raw = Get-Content -LiteralPath $pending -Raw -ErrorAction Stop | ConvertFrom-Json
+    if (-not $raw) { return $false }
+    # Coerce bool / "true" / 1 — ConvertFrom-Json is usually bool, but be strict.
+    $listen = $false
+    if ($raw.PSObject.Properties.Name -contains "listen") {
+      $v = $raw.listen
+      if ($v -is [bool]) { $listen = $v }
+      elseif ("$v" -match '^(?i)true|1$') { $listen = $true }
+    }
+    if (-not $listen) {
+      Write-PttLog "screenshot pending present but listen=false"
+      return $false
+    }
+    $raw.listen = $false
+    # UTF8 no BOM — Node JSON.parse rejects the BOM Set-Content -Encoding UTF8 writes.
+    $json = ($raw | ConvertTo-Json -Compress)
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($pending, $json, $utf8)
+    Write-PttLog "screenshot listen consumed — opening follow-up mic"
+    return $true
+  } catch {
+    Write-PttLog ("screenshot listen check failed: " + $_.Exception.Message)
+    return $false
+  }
+}
+
 function Test-NeedsEyes([string]$Text) {
   if (-not $script:Eyes) { return $false }
+  # Desktop screenshots are a separate path (chat.mjs) — don't steal the webcam.
+  if ([regex]::IsMatch($Text, '(?i)\bscreen\s*shot\b|\bscreenshot\b|\bscreen\s*cap\b')) {
+    return $false
+  }
   # Only burn webcam+vision latency when the question is actually visual.
   return [bool]([regex]::IsMatch(
     $Text,
@@ -678,6 +713,19 @@ function Invoke-RecordedTurn {
         $script:Eyes = $prevEyes
       }
     }
+
+    # After "take a screenshot", Jarvis asked what to do — open the mic for the reply
+    # without requiring another Hey Jarvis. Brief pause so robot TTS isn't the reply.
+    if (Test-AndConsume-ScreenshotListen) {
+      Write-PttLog "screenshot follow-up — leaving mic open"
+      Start-Sleep -Milliseconds 600
+      try {
+        [void](Invoke-RecordedTurn -Mode UntilSilence)
+      } catch {
+        Write-PttLog ("screenshot follow-up error: " + $_.Exception.Message)
+      }
+    }
+
     # Avoid re-hearing the robot / room echo as another wake.
     $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
     return "ok"

@@ -317,6 +317,28 @@
           </table>
         </section>
 
+        <section class="glass card camera-card">
+          <div class="camera-head">
+            <h2><span class="ico" aria-hidden="true">◉</span> Camera</h2>
+            <button
+              type="button"
+              id="cameraBtn"
+              class="camera-btn"
+              title="Toggle live webcam preview"
+              aria-pressed="false"
+            >
+              <span class="btn-ico" aria-hidden="true">▣</span>
+              <span id="cameraBtnLabel">Turn on camera</span>
+            </button>
+          </div>
+          <div class="camera-stage off" id="cameraStage">
+            <video id="cameraPreview" playsinline autoplay muted></video>
+            <img id="cameraSnap" class="camera-snap" alt="Jarvis eyes snapshot" />
+            <p class="camera-idle" id="cameraIdle">Camera off</p>
+            <span class="camera-snap-badge" id="cameraSnapBadge" hidden>Snap</span>
+          </div>
+        </section>
+
         <section class="glass card spend-card">
           <h2><span class="ico" aria-hidden="true">◇</span> This turn</h2>
           <div class="spend" id="spend">

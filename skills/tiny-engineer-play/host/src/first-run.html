@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    />
+    <title>Tiny Engineer Host Setup</title>
+    <link rel="stylesheet" href="first-run.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Tiny Engineer Host</h1>
+      <p class="lead">
+        Point this PC at your desk robot, add API keys, then test speak.
+      </p>
+
+      <section class="deps" id="deps"></section>
+
+      <label>
+        Robot URL
+        <input
+          id="url"
+          type="url"
+          placeholder="http://tiny-engineer.local"
+          autocomplete="off"
+        />
+      </label>
+
+      <label>
+        Access token <span class="opt">(optional)</span>
+        <input id="token" type="password" placeholder="leave blank if open" autocomplete="off" />
+      </label>
+
+      <label>
+        OpenAI API key
+        <input id="openai" type="password" placeholder="sk-…" autocomplete="off" />
+      </label>
+
+      <label>
+        ElevenLabs API key <span class="opt">(optional)</span>
+        <input id="elevenKey" type="password" autocomplete="off" />
+      </label>
+
+      <label>
+        ElevenLabs voice ID <span class="opt">(optional)</span>
+        <input id="elevenVoice" type="text" autocomplete="off" />
+      </label>
+
+      <label class="check">
+        <input id="autostart" type="checkbox" checked />
+        Start with Windows (Hey Jarvis / F8)
+      </label>
+
+      <label class="check">
+        <input id="cursorSkill" type="checkbox" />
+        Install Cursor integration (copy skill to .cursor/skills)
+      </label>
+
+      <div class="row">
+        <button type="button" id="testSpeak">Test speak</button>
+        <button type="button" id="save" class="primary">Save &amp; continue</button>
+      </div>
+
+      <p id="status" class="status" role="status"></p>
+    </main>
+    <script src="first-run.js"></script>
+  </body>
+</html>

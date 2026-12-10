@@ -239,6 +239,7 @@ let elevenlabsQuota = null;
 const el = {
   conn: document.getElementById("conn"),
   clock: document.getElementById("clock"),
+  hero: document.getElementById("hero"),
   flow: document.getElementById("flow"),
   flowTitle: document.getElementById("flowTitle"),
   idleHint: document.getElementById("idleHint"),
@@ -275,6 +276,13 @@ const el = {
   heroStatus: document.getElementById("heroStatus"),
   wave: document.getElementById("wave"),
   activityStage: document.getElementById("activityStage"),
+  cameraBtn: document.getElementById("cameraBtn"),
+  cameraBtnLabel: document.getElementById("cameraBtnLabel"),
+  cameraStage: document.getElementById("cameraStage"),
+  cameraPreview: document.getElementById("cameraPreview"),
+  cameraSnap: document.getElementById("cameraSnap"),
+  cameraSnapBadge: document.getElementById("cameraSnapBadge"),
+  cameraIdle: document.getElementById("cameraIdle"),
   gaugeLatencyVal: document.getElementById("gaugeLatencyVal"),
   gaugeTokensVal: document.getElementById("gaugeTokensVal"),
   gaugeCreditsVal: document.getElementById("gaugeCreditsVal"),
@@ -605,6 +613,7 @@ function applySnapshot(data) {
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
   if (data.talkMode) setTalkModeUi(data.talkMode);
+  if (data.eyesFrame) showEyesFrame(data.eyesFrame);
   render();
 }
 
@@ -827,10 +836,27 @@ function ensureStageHud(card) {
   card.prepend(hud);
 }
 
-function patchStageCard(card, id, st) {
+/** Stage id with the highest finished ms in this turn (null if none timed yet). */
+function longestStageId(stages, ids) {
+  let bestId = null;
+  let bestMs = -1;
+  for (const id of ids) {
+    const ms = Number(stages?.[id]?.ms);
+    if (!Number.isFinite(ms) || ms < 0) continue;
+    if (ms > bestMs) {
+      bestMs = ms;
+      bestId = id;
+    }
+  }
+  return bestId;
+}
+
+function patchStageCard(card, id, st, { longest = false } = {}) {
   const status = st.status || "pending";
-  card.className = `stage ${status}`;
+  card.className = `stage ${status}${longest ? " longest" : ""}`;
   card.dataset.stageId = id;
+  if (longest) card.title = "Longest stage this turn";
+  else card.removeAttribute("title");
   ensureStageHud(card);
   const ico = card.querySelector(".stage-ico");
   const name = card.querySelector(".stage-name");
@@ -855,21 +881,73 @@ function patchStageCard(card, id, st) {
   }
 }
 
+function estimateFlowRows(stageCount) {
+  if (!stageCount) return 1;
+  const width = el.flow?.clientWidth || el.hero?.clientWidth || 420;
+  const cols = Math.max(1, Math.floor((width + 4) / 148));
+  return Math.max(1, Math.ceil(stageCount / cols));
+}
+
+function syncHeroFlowMeta(stageCount) {
+  if (!el.hero) return;
+  const rows = estimateFlowRows(stageCount);
+  el.hero.dataset.stageCount = String(stageCount);
+  el.hero.dataset.flowRows = String(rows);
+}
+
+let heroResizeRaf = 0;
+function scheduleHeroResize() {
+  if (!el.hero) return;
+  if (heroResizeRaf) cancelAnimationFrame(heroResizeRaf);
+  heroResizeRaf = requestAnimationFrame(() => {
+    heroResizeRaf = 0;
+    const hero = el.hero;
+    const cell = hero.parentElement;
+    const cap = cell ? cell.clientHeight : window.innerHeight;
+    // Natural content height (ignore current max-height clamp).
+    const prevMax = hero.style.maxHeight;
+    hero.style.maxHeight = "none";
+    const natural = Math.ceil(hero.scrollHeight);
+    hero.style.maxHeight = prevMax || "";
+    const target = Math.min(Math.max(natural, 168), Math.max(168, cap));
+    const current = Math.round(hero.getBoundingClientRect().height) || target;
+    if (Math.abs(current - target) < 2) {
+      hero.style.maxHeight = `${target}px`;
+      hero.classList.remove("hero-resizing");
+      return;
+    }
+    hero.style.maxHeight = `${current}px`;
+    void hero.offsetHeight;
+    hero.classList.add("hero-resizing");
+    hero.style.maxHeight = `${target}px`;
+  });
+}
+
+el.hero?.addEventListener("transitionend", (ev) => {
+  if (ev.propertyName !== "max-height") return;
+  el.hero.classList.remove("hero-resizing");
+});
+
 function renderFlow(turn) {
   if (!turn) {
     el.flow.innerHTML = "";
     el.flow.dataset.ids = "";
     el.flow.dataset.turnId = "";
     el.idleHint.classList.remove("hidden");
+    syncHeroFlowMeta(0);
+    scheduleHeroResize();
     return;
   }
   el.idleHint.classList.add("hidden");
 
   const stages = turn.stages || {};
   const ids = visibleStageIds(turn);
+  const longest = longestStageId(stages, ids);
   const idKey = ids.join(",");
   const sameLayout =
     el.flow.dataset.turnId === turn.id && el.flow.dataset.ids === idKey;
+
+  syncHeroFlowMeta(ids.length);
 
   if (sameLayout) {
     const cards = [...el.flow.querySelectorAll(".stage")];
@@ -877,12 +955,13 @@ function renderFlow(turn) {
     ids.forEach((id, i) => {
       const st = stages[id] || { status: "pending", ms: null, detail: {} };
       const card = cards[i];
-      if (card) patchStageCard(card, id, st);
+      if (card) patchStageCard(card, id, st, { longest: id === longest });
       if (i < ids.length - 1 && connectors[i]) {
         const next = stages[ids[i + 1]];
         connectors[i].className = connectorClass(st, next);
       }
     });
+    scheduleHeroResize();
     return;
   }
 
@@ -905,7 +984,7 @@ function renderFlow(turn) {
       <span class="stage-ms"></span>
       <span class="stage-detail"><span class="stage-detail-scroll"></span></span>
     `;
-    patchStageCard(card, id, st);
+    patchStageCard(card, id, st, { longest: id === longest });
     el.flow.appendChild(card);
 
     if (i < ids.length - 1) {
@@ -917,6 +996,7 @@ function renderFlow(turn) {
       el.flow.appendChild(connector);
     }
   });
+  scheduleHeroResize();
 }
 
 function renderTimings(turn) {
@@ -1164,7 +1244,13 @@ function paintTalkFrame() {
 }
 
 function startTalkAmplitude(msg) {
+  const ampId =
+    msg?.ampId != null && String(msg.ampId).trim()
+      ? String(msg.ampId).trim()
+      : null;
   if (!msg || !msg.playing || !Array.isArray(msg.levels) || !msg.levels.length) {
+    // Stale end from a previous sentence must not kill the active envelope.
+    if (ampId && talkAmp?.ampId && talkAmp.ampId !== ampId) return;
     talkAmp = null;
     if (talkAmpRaf) cancelAnimationFrame(talkAmpRaf);
     talkAmpRaf = 0;
@@ -1175,6 +1261,7 @@ function startTalkAmplitude(msg) {
     levels: msg.levels,
     hopMs: Math.max(16, Number(msg.hopMs) || 40),
     startedAt: Number(msg.startedAt) || Date.now(),
+    ampId,
     playing: true,
   };
   if (talkAmpRaf) cancelAnimationFrame(talkAmpRaf);
@@ -1190,6 +1277,23 @@ if (el.wave && typeof ResizeObserver !== "undefined") {
     if (!talking) setBarsFlat();
   }).observe(el.wave);
 }
+if (el.hero && typeof ResizeObserver !== "undefined") {
+  let lastW = 0;
+  new ResizeObserver((entries) => {
+    const w = Math.round(entries[0]?.contentRect?.width || 0);
+    if (!w || Math.abs(w - lastW) < 8) return;
+    lastW = w;
+    const n = Number(el.hero.dataset.stageCount || 0);
+    syncHeroFlowMeta(n);
+    scheduleHeroResize();
+  }).observe(el.hero);
+}
+window.addEventListener("resize", () => {
+  const n = Number(el.hero?.dataset.stageCount || 0);
+  syncHeroFlowMeta(n);
+  scheduleHeroResize();
+});
+scheduleHeroResize();
 
 function formatBucketHtml(bucket) {
   if (!bucket) return "—";
@@ -1591,6 +1695,8 @@ function connect() {
         renderMachine();
       } else if (msg.type === "amplitude" && msg.talkAmplitude) {
         startTalkAmplitude(msg.talkAmplitude);
+      } else if (msg.type === "eyesFrame" && msg.eyesFrame) {
+        showEyesFrame(msg.eyesFrame);
       } else if (msg.type === "talkMode" && msg.talkMode) {
         setTalkModeUi(msg.talkMode);
       }
@@ -1782,6 +1888,197 @@ function runBootSequence() {
     { once: true }
   );
   requestAnimationFrame(tick);
+}
+
+const CAMERA_KEY = "te-debug-camera";
+const EYES_SNAP_MS = 10_000;
+let cameraStream = null;
+let cameraOn = false;
+let cameraBusy = false;
+let lastEyesFrameUrl = "";
+let eyesSnapTimer = 0;
+
+function clearEyesFrame() {
+  if (eyesSnapTimer) {
+    clearTimeout(eyesSnapTimer);
+    eyesSnapTimer = 0;
+  }
+  lastEyesFrameUrl = "";
+  if (el.cameraSnap) el.cameraSnap.removeAttribute("src");
+  el.cameraStage?.classList.remove("has-snap", "sticky-snap");
+  if (el.cameraSnapBadge) {
+    el.cameraSnapBadge.hidden = true;
+    el.cameraSnapBadge.textContent = "Snap";
+  }
+  if (el.cameraIdle && !cameraOn) {
+    el.cameraIdle.textContent = "Camera off";
+  }
+}
+
+function showEyesFrame(frame) {
+  const url = frame?.url ? String(frame.url) : "";
+  if (!url || !el.cameraSnap) return;
+  // Live preview owns the pane — don't cover it with a still.
+  if (cameraOn) return;
+  const sticky = !!frame.sticky;
+  lastEyesFrameUrl = url;
+  el.cameraSnap.src = url;
+  el.cameraStage?.classList.add("has-snap");
+  el.cameraStage?.classList.toggle("sticky-snap", sticky);
+  el.cameraStage?.classList.remove("error");
+  if (el.cameraSnapBadge) {
+    el.cameraSnapBadge.hidden = false;
+    el.cameraSnapBadge.textContent = sticky ? "Screen" : "Snap";
+  }
+  if (el.cameraIdle) {
+    el.cameraIdle.textContent = sticky ? "Screenshot" : "Jarvis snap";
+  }
+  if (eyesSnapTimer) {
+    clearTimeout(eyesSnapTimer);
+    eyesSnapTimer = 0;
+  }
+  // Sticky screenshots stay until the next snap / screen / live camera.
+  if (!sticky) {
+    eyesSnapTimer = window.setTimeout(() => {
+      eyesSnapTimer = 0;
+      clearEyesFrame();
+    }, EYES_SNAP_MS);
+  }
+}
+
+function setCameraUi(on, message) {
+  cameraOn = !!on;
+  el.cameraBtn?.setAttribute("aria-pressed", cameraOn ? "true" : "false");
+  if (el.cameraBtnLabel) {
+    el.cameraBtnLabel.textContent = cameraOn ? "Turn off camera" : "Turn on camera";
+  }
+  el.cameraStage?.classList.toggle("on", cameraOn);
+  el.cameraStage?.classList.toggle("off", !cameraOn);
+  el.cameraStage?.classList.toggle("error", Boolean(message) && !cameraOn);
+  if (cameraOn) clearEyesFrame();
+  if (el.cameraIdle) {
+    el.cameraIdle.textContent =
+      message ||
+      (cameraOn
+        ? ""
+        : lastEyesFrameUrl
+          ? "Jarvis snap"
+          : "Camera off");
+  }
+}
+
+async function stopCamera() {
+  if (cameraStream) {
+    for (const track of cameraStream.getTracks()) track.stop();
+    cameraStream = null;
+  }
+  if (el.cameraPreview) el.cameraPreview.srcObject = null;
+  setCameraUi(false);
+  try {
+    localStorage.setItem(CAMERA_KEY, "off");
+  } catch {
+    /* ignore */
+  }
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(label || `Timed out after ${ms}ms`)),
+        ms
+      );
+    }),
+  ]);
+}
+
+async function startCamera() {
+  if (cameraBusy) return;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setCameraUi(false, "Camera unavailable");
+    return;
+  }
+  cameraBusy = true;
+  if (el.cameraIdle) el.cameraIdle.textContent = "Starting…";
+  el.cameraStage?.classList.remove("error");
+  try {
+    // Loose constraints — facingMode/ideal size hang on some Win drivers / WebView2.
+    const stream = await withTimeout(
+      navigator.mediaDevices.getUserMedia({ audio: false, video: true }),
+      12000,
+      "Camera permission timed out"
+    );
+    if (cameraStream) {
+      for (const track of cameraStream.getTracks()) track.stop();
+    }
+    cameraStream = stream;
+    if (el.cameraPreview) {
+      // Must be visible before play() — display:none makes WebView2 hang on play().
+      el.cameraStage?.classList.add("on");
+      el.cameraStage?.classList.remove("off");
+      el.cameraPreview.srcObject = stream;
+      await withTimeout(
+        el.cameraPreview.play().catch(() => {}),
+        4000,
+        "Camera play timed out"
+      );
+    }
+    setCameraUi(true);
+    try {
+      localStorage.setItem(CAMERA_KEY, "on");
+    } catch {
+      /* ignore */
+    }
+  } catch (err) {
+    await stopCamera();
+    const name = String(err?.name || "");
+    const msg = String(err?.message || err || "");
+    const denied =
+      name === "NotAllowedError" ||
+      name === "PermissionDeniedError" ||
+      /permission/i.test(msg);
+    const busyCam =
+      name === "NotReadableError" ||
+      name === "AbortError" ||
+      /in use|busy|readable/i.test(msg);
+    const timed = /timed out/i.test(msg);
+    setCameraUi(
+      false,
+      denied
+        ? "Permission denied"
+        : busyCam
+          ? "Camera in use"
+          : timed
+            ? "Camera timed out"
+            : "Camera failed"
+    );
+  } finally {
+    cameraBusy = false;
+  }
+}
+
+el.cameraBtn?.addEventListener("click", () => {
+  if (cameraBusy) return;
+  if (cameraOn) stopCamera();
+  else startCamera();
+});
+
+window.addEventListener("beforeunload", () => {
+  if (cameraStream) {
+    for (const track of cameraStream.getTracks()) track.stop();
+  }
+});
+
+// Do not auto-start: WebView2 often blocks getUserMedia without a click.
+setCameraUi(false);
+try {
+  if (localStorage.getItem(CAMERA_KEY) === "on" && el.cameraIdle) {
+    el.cameraIdle.textContent = "Camera off · tap On";
+  }
+} catch {
+  /* ignore */
 }
 
 initHudGauges();

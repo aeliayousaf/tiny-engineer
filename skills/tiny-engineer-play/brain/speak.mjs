@@ -614,28 +614,32 @@ export async function speakToRobot(text, animation = "talking") {
     detail: { anim, source },
   });
   const envelope = wavTalkEnvelope(clip, 40);
-  const ampStartedAt = Date.now();
-  if (envelope.levels.length) {
-    emitTalkAmplitude({
-      turnId,
-      source,
-      levels: envelope.levels,
-      hopMs: envelope.hopMs,
-      playing: true,
-      startedAt: ampStartedAt,
-    }).catch(() => {});
-  }
+  // ampId scopes end events so a finished prior sentence cannot clear the
+  // next clip's wave (TTS runs outside the lock; clips often overlap).
+  const ampId = `${turnId || "amp"}-${Date.now().toString(36)}-${process.pid}`;
   try {
-    const bodyText = await withSpeakLock(() =>
-      postPlayWithRetry(playUrl, headers, clip)
-    );
+    const bodyText = await withSpeakLock(async () => {
+      const ampStartedAt = Date.now();
+      if (envelope.levels.length) {
+        emitTalkAmplitude({
+          turnId,
+          source,
+          ampId,
+          levels: envelope.levels,
+          hopMs: envelope.hopMs,
+          playing: true,
+          startedAt: ampStartedAt,
+        }).catch(() => {});
+      }
+      return postPlayWithRetry(playUrl, headers, clip);
+    });
     let playedMs;
     try {
       playedMs = JSON.parse(bodyText || "{}")?.played_ms;
     } catch {
       playedMs = undefined;
     }
-    emitTalkAmplitudeEnd({ turnId, source }).catch(() => {});
+    emitTalkAmplitudeEnd({ turnId, source, ampId }).catch(() => {});
     await emitDebugEvent({
       turnId,
       source,
@@ -653,7 +657,7 @@ export async function speakToRobot(text, animation = "talking") {
     });
     return bodyText;
   } catch (err) {
-    emitTalkAmplitudeEnd({ turnId, source }).catch(() => {});
+    emitTalkAmplitudeEnd({ turnId, source, ampId }).catch(() => {});
     await emitDebugEvent({
       turnId,
       source,

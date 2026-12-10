@@ -14,6 +14,7 @@ const HUB_BASE = (
 ).replace(/\/$/, "");
 const HUB = HUB_BASE + "/event";
 const HUB_AMP = HUB_BASE + "/amplitude";
+const HUB_EYES = HUB_BASE + "/eyes-frame";
 
 export function debugTurnId() {
   return (
@@ -88,7 +89,7 @@ export function emitDebugEventBackground(opts) {
 
 /**
  * Push a talk amplitude envelope so the dashboard can animate while the robot speaks.
- * @param {{ turnId?: string, levels: number[], hopMs?: number, playing?: boolean, source?: string }} opts
+ * @param {{ turnId?: string, levels: number[], hopMs?: number, playing?: boolean, source?: string, startedAt?: number, ampId?: string|number }} opts
  */
 export async function emitTalkAmplitude(opts = {}) {
   const levels = Array.isArray(opts.levels) ? opts.levels : [];
@@ -101,6 +102,9 @@ export async function emitTalkAmplitude(opts = {}) {
     source: String(opts.source || debugSource() || "").trim() || null,
     t: Date.now(),
   };
+  if (opts.ampId != null && String(opts.ampId).trim()) {
+    body.ampId = String(opts.ampId).trim();
+  }
   try {
     const res = await fetch(HUB_AMP, {
       method: "POST",
@@ -120,6 +124,36 @@ export async function emitTalkAmplitudeEnd(opts = {}) {
     levels: [],
     playing: false,
   });
+}
+
+/**
+ * Push a vision still so the dashboard camera panel can show what Jarvis saw.
+ * @param {{ turnId?: string, buffer: Buffer|Uint8Array, contentType?: string, sticky?: boolean }} opts
+ */
+export async function emitEyesFrame(opts = {}) {
+  const buf = opts.buffer;
+  if (!buf || !(buf.length > 0)) return false;
+  const headers = {
+    "Content-Type": String(opts.contentType || "image/jpeg"),
+  };
+  const turnId = String(opts.turnId || debugTurnId() || "").trim();
+  if (turnId) headers["X-Turn-Id"] = turnId;
+  if (opts.sticky) headers["X-Sticky"] = "1";
+  try {
+    const res = await fetch(HUB_EYES, {
+      method: "POST",
+      headers,
+      body: buf,
+      signal: AbortSignal.timeout(4000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function emitEyesFrameBackground(opts) {
+  emitEyesFrame(opts).catch(() => {});
 }
 
 async function main() {

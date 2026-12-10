@@ -75,6 +75,10 @@ const sseClients = new Set();
 let currentTurnId = null;
 /** @type {null | { turnId: string|null, levels: number[], hopMs: number, playing: boolean, startedAt: number, source: string|null, t: number }} */
 let talkAmplitude = null;
+/** Latest Jarvis eyes still for the dashboard camera panel. */
+let eyesFrame = null;
+/** @type {Buffer|null} */
+let eyesFrameBuf = null;
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
   res.writeHead(status, {
@@ -325,6 +329,7 @@ function snapshot() {
     systemStats: getSystemStatsCached(),
     talkAmplitude,
     talkMode: getTalkMode(),
+    eyesFrame,
   };
 }
 
@@ -352,9 +357,55 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Headers": "Content-Type, X-Turn-Id, X-Sticky",
     });
     res.end();
+    return;
+  }
+
+  if (req.method === "POST" && p === "/eyes-frame") {
+    try {
+      const buf = await readBody(req);
+      if (!buf.length || buf.length > 8_000_000) {
+        send(res, 400, { ok: false, error: "empty or too large" });
+        return;
+      }
+      const ctype = String(req.headers["content-type"] || "image/jpeg")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      const turnId = String(req.headers["x-turn-id"] || "").trim() || null;
+      const sticky =
+        String(req.headers["x-sticky"] || "").trim() === "1" ||
+        String(req.headers["x-sticky"] || "").toLowerCase() === "true";
+      eyesFrameBuf = buf;
+      eyesFrame = {
+        turnId,
+        sticky,
+        contentType: ctype.startsWith("image/") ? ctype : "image/jpeg",
+        bytes: buf.length,
+        t: Date.now(),
+        url: `/eyes-frame?t=${Date.now()}`,
+      };
+      broadcast({ type: "eyesFrame", eyesFrame });
+      send(res, 200, { ok: true, ...eyesFrame });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/eyes-frame") {
+    if (!eyesFrameBuf || !eyesFrame) {
+      send(res, 404, { error: "no frame" });
+      return;
+    }
+    send(
+      res,
+      200,
+      eyesFrameBuf,
+      eyesFrame.contentType || "image/jpeg"
+    );
     return;
   }
 
@@ -447,18 +498,49 @@ const server = http.createServer(async (req, res) => {
     try {
       const buf = await readBody(req);
       const raw = JSON.parse(buf.toString("utf8") || "{}");
-      const playing = raw.playing !== false && Array.isArray(raw.levels) && raw.levels.length > 0;
+      const playing =
+        raw.playing !== false &&
+        Array.isArray(raw.levels) &&
+        raw.levels.length > 0;
+      const ampId =
+        raw.ampId != null && String(raw.ampId).trim()
+          ? String(raw.ampId).trim()
+          : null;
+      // Ignore stale end from a previous clip after a newer envelope started
+      // (queued speaks prep TTS while the prior sentence is still playing).
+      if (
+        !playing &&
+        ampId &&
+        talkAmplitude?.playing &&
+        talkAmplitude.ampId &&
+        talkAmplitude.ampId !== ampId
+      ) {
+        send(res, 200, { ok: true, ignored: true });
+        return;
+      }
       talkAmplitude = playing
         ? {
             turnId: raw.turnId || null,
-            levels: raw.levels.map((v) => Math.max(0, Math.min(1, Number(v) || 0))).slice(0, 800),
+            ampId,
+            levels: raw.levels
+              .map((v) => Math.max(0, Math.min(1, Number(v) || 0)))
+              .slice(0, 800),
             hopMs: Math.max(16, Number(raw.hopMs) || 40),
             playing: true,
             startedAt: Number(raw.startedAt) || Date.now(),
             source: raw.source || null,
             t: Date.now(),
           }
-        : { turnId: raw.turnId || null, levels: [], hopMs: 40, playing: false, startedAt: Date.now(), source: raw.source || null, t: Date.now() };
+        : {
+            turnId: raw.turnId || null,
+            ampId,
+            levels: [],
+            hopMs: 40,
+            playing: false,
+            startedAt: Date.now(),
+            source: raw.source || null,
+            t: Date.now(),
+          };
       broadcast({ type: "amplitude", talkAmplitude });
       send(res, 200, { ok: true });
     } catch (err) {

@@ -902,6 +902,31 @@ try {
   $webview.CoreWebView2.Settings.IsStatusBarEnabled = $false
   Wait-Task ($webview.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($bootJs)) | Out-Null
 
+  # WebView2 denies getUserMedia unless Handled=true + State=Allow (no system prompt here).
+  $camKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Camera
+  $micKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Microphone
+  $allowState = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionState]::Allow
+  try {
+    $origin = ([Uri]$Url).GetLeftPart([System.UriPartial]::Authority)
+    if (-not $origin) { $origin = "http://127.0.0.1:8766" }
+    $profile = $webview.CoreWebView2.Profile
+    if ($profile) {
+      Wait-Task ($profile.SetPermissionStateAsync($camKind, $origin, $allowState)) | Out-Null
+      Wait-Task ($profile.SetPermissionStateAsync($micKind, $origin, $allowState)) | Out-Null
+    }
+  } catch {}
+  $webview.CoreWebView2.add_PermissionRequested({
+    param($sender, $args)
+    try {
+      $kind = $args.PermissionKind
+      if ($kind -eq $camKind -or $kind -eq $micKind) {
+        $args.State = $allowState
+        $args.Handled = $true
+        try { $args.SavesInProfile = $true } catch {}
+      }
+    } catch {}
+  })
+
   $webview.add_WebMessageReceived({
     param($sender, $args)
     try {

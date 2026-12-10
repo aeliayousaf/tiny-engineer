@@ -19,6 +19,23 @@ The AI runs on this PC. The robot only plays audio + gestures (and streams mic
 PCM while you hold PTT). Use this skill to send short spoken lines to the robot
 speaker (not the PC speakers), or to run the listen bridge for talk-to-robot.
 
+## Desk-to-desk install (Tiny Engineer Host)
+
+To put the same Jarvis stack (PTT, wake, speak, vision/screenshot, **debug
+dashboard UI**) on another Windows PC without hand-copying this skill, build and
+run the Host installer under [`host/`](host/):
+
+```powershell
+cd host
+npm install
+npm run dist
+```
+
+See [`host/README.md`](host/README.md). The Setup.exe bundles portable Node,
+ffmpeg, `brain/` (including `debug-hub/public`), and `scripts/`, with first-run
+keys + robot URL, tray Start/Stop Jarvis, Open debug dashboard, autostart, and an
+optional Cursor skill copy (first-run checkbox or tray menu).
+
 ## When to speak
 
 - User asks the robot to say something, announce, greet, or celebrate

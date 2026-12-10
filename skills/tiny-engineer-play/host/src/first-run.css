@@ -1,0 +1,156 @@
+:root {
+  color-scheme: dark;
+  --bg: #12141a;
+  --panel: #1a1e28;
+  --text: #e8eaef;
+  --muted: #9aa3b5;
+  --accent: #3d9a6a;
+  --accent-dim: #2a6b49;
+  --danger: #c45c5c;
+  --border: #2a3140;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: radial-gradient(1200px 600px at 10% -10%, #1e2a38, var(--bg));
+  color: var(--text);
+  min-height: 100vh;
+}
+
+main {
+  max-width: 440px;
+  margin: 0 auto;
+  padding: 28px 24px 36px;
+}
+
+h1 {
+  font-size: 1.45rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 0 0 8px;
+}
+
+.lead {
+  color: var(--muted);
+  margin: 0 0 22px;
+  line-height: 1.45;
+  font-size: 0.95rem;
+}
+
+.deps {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 18px;
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.deps .ok {
+  color: #7dcea0;
+}
+
+.deps .bad {
+  color: #e8a0a0;
+}
+
+label {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-bottom: 14px;
+}
+
+.opt {
+  opacity: 0.7;
+}
+
+input[type="url"],
+input[type="text"],
+input[type="password"] {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #0e1016;
+  color: var(--text);
+  font-size: 0.95rem;
+}
+
+input:focus {
+  outline: 2px solid var(--accent-dim);
+  border-color: var(--accent);
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 18px;
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+.check input {
+  width: 16px;
+  height: 16px;
+}
+
+.row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+button {
+  border: 1px solid var(--border);
+  background: #222833;
+  color: var(--text);
+  border-radius: 8px;
+  padding: 10px 16px;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #2a3140;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #06140c;
+  font-weight: 600;
+}
+
+button.primary:hover {
+  background: #48b07c;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.status {
+  min-height: 1.4em;
+  margin-top: 16px;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+.status.error {
+  color: var(--danger);
+}
+
+.status.ok {
+  color: #7dcea0;
+}

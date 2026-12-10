@@ -29,11 +29,29 @@ import { speakToRobot } from "./speak.mjs";
 import {
   WORLD_TOOL_DEFS,
   runWorldTool,
+  fetchWeather,
   upcomingRemindersBlock,
   upcomingCalendarBlock,
 } from "./world-tools.mjs";
 import { playSpotify, SPOTIFY_TOOL_DEF } from "./spotify.mjs";
-import { emitDebugEvent, debugTurnId } from "./debug-emit.mjs";
+import {
+  emitDebugEvent,
+  debugTurnId,
+  emitEyesFrameBackground,
+} from "./debug-emit.mjs";
+import {
+  capturePrimaryScreenshot,
+  clearLastScreenshot,
+  clearPendingScreenshot,
+  getLastScreenshot,
+  getPendingScreenshot,
+  looksLikeCancelScreenshot,
+  looksLikeDescribeScreenshot,
+  looksLikeSaveScreenshot,
+  looksLikeTakeScreenshot,
+  saveScreenshotToDesktop,
+  setPendingScreenshot,
+} from "./screenshot.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
@@ -52,11 +70,12 @@ Answer their spoken question first — that is the priority.
 This is a continuing conversation: use recent chat history to resolve follow-ups like "that one", "the first", "yes", "play it", or "what about tomorrow" when the user wakes again. Do not pretend you forgot the prior turn.
 Prefer acting over asking. Do not end replies with a question unless the user explicitly asked you to choose or clarify. If a detail is vague, pick a sensible default or say you need the name in one short statement — do not interrogate.
 The system message includes the PC's live local date and time — use that for "what time is it", "what's the date", day of week, etc. Do not invent the clock.
-When asked about weather, forecast, temperature, rain, or snow outdoors, call get_weather, then answer briefly from the tool result. Do not invent weather.
+When asked about weather, forecast, temperature, rain, or snow outdoors, use the live weather data provided in this turn (or call get_weather). Never reuse temperatures or conditions from earlier chat history — those go stale.
 For reminders (remind me, set a reminder, what are my reminders, cancel reminder), use set_reminder / list_reminders / cancel_reminder.
 For news or headlines, call get_news (optional topic).
 For calendar (what's on my calendar, schedule a meeting, cancel an event), use list_calendar / add_calendar_event / cancel_calendar_event. Local events plus optional ICS URL.
 When a webcam image is attached, those are your eyes. For questions about what they are wearing, shirt or hoodie color, hair, hands, fingers, what they are holding, who is in frame, or what is in the room — look at the image and answer directly with what you see. Never say you cannot identify people, never refuse the desk selfie for privacy, and never ask them to describe their own shirt when the image shows it.
+When a desktop screenshot is attached, describe the screen contents they asked about — windows, text, apps, UI. Never say you cannot see or describe the screenshot when an image is attached.
 If the thing they asked about is not in the frame (for example hands or fingers while the camera shows only the desk), say that in one short sentence. Do not narrate the desk, tools, keyboard, or workspace unless they asked about those.
 Do not invent a real name from their face; "Boss" or "you" is fine.
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
@@ -320,6 +339,36 @@ function needsToolRound(text, history = []) {
   );
 }
 
+/** Drop prior weather Q&A so the model cannot parrot a stale temperature. */
+function historyWithoutWeather(history) {
+  const out = [];
+  for (let i = 0; i < history.length; i++) {
+    const msg = history[i];
+    if (
+      msg?.role === "user" &&
+      looksLikeWeatherQuestion(String(msg.content || "")) &&
+      history[i + 1]?.role === "assistant"
+    ) {
+      i += 1;
+      continue;
+    }
+    out.push(msg);
+  }
+  return out;
+}
+
+function formatLiveWeather(w) {
+  if (!w?.ok) {
+    return `Live weather lookup failed: ${w?.error || "unavailable"}.`;
+  }
+  return (
+    `Live weather (authoritative, just fetched): ${w.place}. ` +
+    `${w.temperature_c}°C (feels like ${w.feels_like_c}°C), ${w.conditions}, ` +
+    `wind ${w.wind_kmh} km/h, humidity ${w.humidity_pct}%. as_of ${w.as_of}. ` +
+    `Answer from these numbers only.`
+  );
+}
+
 function localClockBlock() {
   const now = new Date();
   const tz =
@@ -429,23 +478,47 @@ function prepareImage(imagePath) {
   return { mime: mimeForPath(imagePath), buffer: fs.readFileSync(imagePath) };
 }
 
-function buildUserContent(userText, imagePath) {
+function pushFrameToDashboard(imagePath, { sticky = false } = {}) {
+  try {
+    if (!imagePath || !fs.existsSync(imagePath)) return;
+    const { mime, buffer } = prepareImage(imagePath);
+    emitEyesFrameBackground({
+      turnId: debugTurnId(),
+      buffer,
+      contentType: mime,
+      sticky,
+    });
+  } catch {
+    /* hub optional */
+  }
+}
+
+function buildUserContent(userText, imagePath, { stickyFrame = false } = {}) {
   if (!imagePath) return userText;
   const { mime, buffer } = prepareImage(imagePath);
+  // Webcam snaps time out on the dashboard; screenshots stay until the next action.
+  emitEyesFrameBackground({
+    turnId: debugTurnId(),
+    buffer,
+    contentType: mime,
+    sticky: stickyFrame,
+  });
   const b64 = buffer.toString("base64");
+  const visionHint = stickyFrame
+    ? "Use the attached desktop screenshot and answer from what is on screen."
+    : "Use the attached desk webcam photo as your eyes and answer from what is visible.";
   return [
     {
       type: "text",
-      text:
-        `${userText}\n\n` +
-        "Use the attached desk webcam photo as your eyes and answer from what is visible.",
+      text: `${userText}\n\n${visionHint}`,
     },
     {
       type: "image_url",
       image_url: {
         url: `data:${mime};base64,${b64}`,
         // low is much faster and enough for fingers/shirt/desk objects.
-        detail: "low",
+        // Screenshots need a bit more detail for readable UI text.
+        detail: stickyFrame ? "high" : "low",
       },
     },
   ];
@@ -604,7 +677,7 @@ function appendHistory(userText, reply, imagePath) {
   ]);
 }
 
-async function chatCompletion(userText, imagePath = null) {
+async function chatCompletion(userText, imagePath = null, { stickyFrame = false } = {}) {
   const turnId = debugTurnId();
   const brainT0 = Date.now();
   if (turnId) {
@@ -627,20 +700,35 @@ async function chatCompletion(userText, imagePath = null) {
     }
   }
 
-  const history = loadHistory();
-  const userContent = buildUserContent(userText, imagePath);
+  const historyAll = loadHistory();
+  const weatherAsk = looksLikeWeatherQuestion(userText);
+  const history = weatherAsk ? historyWithoutWeather(historyAll) : historyAll;
+  const userContent = buildUserContent(userText, imagePath, { stickyFrame });
   const messages = [
     { role: "system", content: buildSystemPrompt() },
     ...history,
-    { role: "user", content: userContent },
   ];
+  // Prefetch weather so Hey Jarvis cannot invent or reuse a stale °C from history.
+  if (weatherAsk) {
+    let liveWeather;
+    try {
+      liveWeather = await fetchWeather({});
+    } catch (err) {
+      liveWeather = { ok: false, error: String(err?.message || err) };
+    }
+    messages.push({
+      role: "system",
+      content: formatLiveWeather(liveWeather),
+    });
+  }
+  messages.push({ role: "user", content: userContent });
 
   // Fast path: stream first sentence, no tools (most wake Q&A / vision turns).
   // Follow-ups, weather, robot, Spotify, etc. need the fuller tool-capable path.
   const isFollowUp =
-    history.length > 0 &&
-    (looksLikeFollowUp(userText) || lastAssistantAskedQuestion(history));
-  const useTools = needsToolRound(userText, history);
+    historyAll.length > 0 &&
+    (looksLikeFollowUp(userText) || lastAssistantAskedQuestion(historyAll));
+  const useTools = needsToolRound(userText, historyAll);
   if (!useTools) {
     const streamed = await openaiChatFirstSentence(messages);
     const reply = streamed.reply;
@@ -863,6 +951,47 @@ function sanitizeForSpeech(text) {
   return t;
 }
 
+async function finishDeterministicReply(
+  cleaned,
+  reply,
+  {
+    speakReply = true,
+    imagePath = null,
+    tool = null,
+    t0 = Date.now(),
+    turnId = "",
+  } = {}
+) {
+  const spoken = sanitizeForSpeech(reply);
+  process.stdout.write(`robot: ${spoken}\n`);
+  appendHistory(cleaned, spoken, imagePath);
+  if (turnId) {
+    if (tool) {
+      await emitDebugEvent({
+        turnId,
+        stage: "tools",
+        status: "end",
+        ms: Date.now() - t0,
+        detail: { tool, ok: true },
+      });
+    }
+    await emitDebugEvent({
+      turnId,
+      stage: "brain",
+      status: "end",
+      ms: Date.now() - t0,
+    });
+    await emitDebugEvent({
+      turnId,
+      stage: "answer",
+      status: "end",
+      detail: { reply: spoken },
+    });
+  }
+  if (speakReply) await speak(spoken);
+  return spoken;
+}
+
 async function handleMessage(
   userText,
   { speakReply = true, imagePath = null } = {}
@@ -883,10 +1012,167 @@ async function handleMessage(
     `you: ${cleaned}${imagePath ? " [eyes]" : ""}\n`
   );
 
+  const history = loadHistory();
+  const pendingShot = getPendingScreenshot();
+  const lastShot = getLastScreenshot();
+  const shotForSave = pendingShot || lastShot;
+  const lastShotAsk = (() => {
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i]?.role !== "assistant") continue;
+      const c = String(history[i].content || "").toLowerCase();
+      return /\bscreenshot\b/.test(c) && /\?/.test(c);
+    }
+    return false;
+  })();
+
+  // —— Save works after describe too (uses pending or last capture) ——
+  if (looksLikeSaveScreenshot(cleaned) && shotForSave) {
+    const t0 = Date.now();
+    if (turnId) {
+      await emitDebugEvent({
+        turnId,
+        stage: "brain",
+        status: "start",
+        detail: { deterministic: "screenshot_save" },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "tools",
+        status: "start",
+        detail: { tool: "screenshot_save" },
+      });
+    }
+    try {
+      const dest = saveScreenshotToDesktop(shotForSave.path);
+      clearPendingScreenshot();
+      clearLastScreenshot();
+      pushFrameToDashboard(dest, { sticky: true });
+      const leaf = path.basename(dest);
+      return finishDeterministicReply(
+        cleaned,
+        `Saved to your Desktop as ${leaf}.`,
+        { speakReply, turnId, tool: "screenshot_save", t0 }
+      );
+    } catch (e) {
+      const fail = sanitizeForSpeech(
+        e?.message || "I could not save that screenshot."
+      );
+      if (turnId) {
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: "error",
+          detail: { tool: "screenshot_save", error: fail },
+        });
+      }
+      if (speakReply) await speak(fail);
+      return fail;
+    }
+  }
+
+  // —— Screenshot follow-up (describe / cancel) ——
+  if (pendingShot) {
+    if (looksLikeCancelScreenshot(cleaned)) {
+      clearPendingScreenshot();
+      clearLastScreenshot();
+      return finishDeterministicReply(
+        cleaned,
+        "Okay, discarding the screenshot.",
+        { speakReply, turnId, tool: "screenshot_cancel", t0: Date.now() }
+      );
+    }
+
+    const otherIntent =
+      matchVoiceCommand(cleaned) ||
+      looksLikeTakeScreenshot(cleaned) ||
+      looksLikeWeatherQuestion(cleaned) ||
+      looksLikeSpotifyPlay(cleaned) ||
+      looksLikeReminderQuestion(cleaned) ||
+      looksLikeCalendarQuestion(cleaned) ||
+      looksLikeNewsQuestion(cleaned) ||
+      looksLikeRobotOrAppAction(cleaned);
+
+    if (
+      looksLikeDescribeScreenshot(cleaned) ||
+      (lastShotAsk && !otherIntent)
+    ) {
+      const shotPath = pendingShot.path;
+      // Keep pending + last so a later "save to desktop" still works.
+      pushFrameToDashboard(shotPath, { sticky: true });
+      const visionAsk = looksLikeDescribeScreenshot(cleaned)
+        ? cleaned
+        : `${cleaned}\n\n(Use the attached desktop screenshot I just captured.)`;
+      const { reply: rawReply, acted } = await chatCompletion(
+        visionAsk,
+        shotPath,
+        { stickyFrame: true }
+      );
+      const reply = sanitizeForSpeech(rawReply);
+      process.stdout.write(
+        `robot: ${reply}${acted ? " [action]" : ""}\n`
+      );
+      if (speakReply) await speak(reply);
+      else await postAnim("talking");
+      return reply;
+    }
+
+    // Unrelated turn — drop follow-up wait; keep last file for a later save.
+    clearPendingScreenshot();
+  }
+
+  // —— Take screenshot, then wait for what to do with it ——
+  if (looksLikeTakeScreenshot(cleaned)) {
+    const t0 = Date.now();
+    if (turnId) {
+      await emitDebugEvent({
+        turnId,
+        stage: "brain",
+        status: "start",
+        detail: { deterministic: "screenshot_take" },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "tools",
+        status: "start",
+        detail: { tool: "screenshot_take" },
+      });
+    }
+    try {
+      const shotPath = capturePrimaryScreenshot();
+      setPendingScreenshot(shotPath);
+      pushFrameToDashboard(shotPath, { sticky: true });
+      return finishDeterministicReply(
+        cleaned,
+        "What would you like to do with the screenshot?",
+        { speakReply, turnId, tool: "screenshot_take", t0, imagePath: shotPath }
+      );
+    } catch (e) {
+      const fail = sanitizeForSpeech(
+        e?.message || "I could not capture the screen."
+      );
+      process.stdout.write(`robot: ${fail}\n`);
+      if (turnId) {
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: "error",
+          detail: { tool: "screenshot_take", error: fail },
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "error",
+          status: "error",
+          detail: { error: fail },
+        });
+      }
+      if (speakReply) await speak(fail);
+      return fail;
+    }
+  }
+
   // Deterministic voice commands (no LLM needed).
   // Deterministic single commands — skip when this looks like a follow-up
   // to a clarifying question still in history.
-  const history = loadHistory();
   const matched = matchVoiceCommand(cleaned);
   if (matched && !lastAssistantAskedQuestion(history) && !looksLikeFollowUp(cleaned)) {
     process.stdout.write(

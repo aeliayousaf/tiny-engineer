@@ -1,0 +1,71 @@
+{
+  "name": "tiny-engineer-host",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tiny Engineer Host tray app with Jarvis PTT and debug dashboard",
+  "main": "src/main.js",
+  "author": "Tiny Engineer",
+  "license": "MIT",
+  "scripts": {
+    "fetch-runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/fetch-runtime.ps1",
+    "stage-payload": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/stage-payload.ps1",
+    "prestart": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/stage-payload.ps1 -Dev",
+    "start": "electron .",
+    "prepack": "npm run fetch-runtime && npm run stage-payload",
+    "pack": "electron-builder --dir",
+    "predist": "npm run fetch-runtime && npm run stage-payload",
+    "dist": "electron-builder --win nsis"
+  },
+  "build": {
+    "appId": "com.tinyengineer.host",
+    "productName": "Tiny Engineer Host",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "runtime/node",
+        "to": "runtime/node",
+        "filter": ["**/*"]
+      },
+      {
+        "from": "runtime/ffmpeg",
+        "to": "runtime/ffmpeg",
+        "filter": ["**/*"]
+      },
+      {
+        "from": "payload",
+        "to": "payload",
+        "filter": ["**/*"]
+      }
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "TinyEngineerHost-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Tiny Engineer Host",
+      "include": "build/installer.nsh",
+      "license": "build/license.txt"
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  }
+}
