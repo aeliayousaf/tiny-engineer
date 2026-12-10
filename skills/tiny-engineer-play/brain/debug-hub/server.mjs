@@ -23,6 +23,11 @@ import {
   refreshSystemStats,
 } from "./system-stats.mjs";
 import { getTalkMode, setTalkMode } from "../talk-mode.mjs";
+import {
+  getTtsProvider,
+  setTtsProvider,
+  ttsProviderLabel,
+} from "../tts-provider.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
@@ -329,6 +334,8 @@ function snapshot() {
     systemStats: getSystemStatsCached(),
     talkAmplitude,
     talkMode: getTalkMode(),
+    ttsProvider: getTtsProvider(),
+    ttsProviderLabel: ttsProviderLabel(),
     eyesFrame,
   };
 }
@@ -460,6 +467,32 @@ const server = http.createServer(async (req, res) => {
       const mode = setTalkMode(raw.mode || raw.talkMode || "");
       broadcast({ type: "talkMode", talkMode: mode });
       send(res, 200, { ok: true, mode });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/tts-provider") {
+    const provider = getTtsProvider();
+    send(res, 200, {
+      ok: true,
+      provider,
+      label: ttsProviderLabel(provider),
+    });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/tts-provider") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const provider = setTtsProvider(
+        raw.provider || raw.ttsProvider || raw.mode || ""
+      );
+      const label = ttsProviderLabel(provider);
+      broadcast({ type: "ttsProvider", ttsProvider: provider, label });
+      send(res, 200, { ok: true, provider, label });
     } catch (err) {
       send(res, 400, { ok: false, error: String(err?.message || err) });
     }

@@ -30,9 +30,9 @@ function Test-DebugHubCurrent {
   try {
     $talk = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/talk-mode"
     if ($talk -ne "200") { return $false }
-    # New: POST /eyes-frame exists (400 empty body). Old hubs answer 405.
+    # New: POST /eyes-frame exists (200/400). Old hubs answer 405.
     $eyes = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 `
-      -X POST "http://127.0.0.1:8766/eyes-frame" -H "Content-Type: image/jpeg" --data-binary ""
+      -X POST "http://127.0.0.1:8766/eyes-frame" -H "Content-Type: image/jpeg" -d "x"
     return ($eyes -eq "400" -or $eyes -eq "200")
   } catch {
     return $false

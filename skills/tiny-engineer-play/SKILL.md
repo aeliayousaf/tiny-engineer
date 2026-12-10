@@ -157,7 +157,9 @@ OPENAI_TTS_INSTRUCTIONS=Speak like a playful cartoon character...
 ```
 
 With both keys set, `TTS_PROVIDER=auto` (default) tries ElevenLabs first, then
-OpenAI fable. Force one path with `TTS_PROVIDER=elevenlabs` or `openai`.
+OpenAI fable. Force one path with `TTS_PROVIDER=elevenlabs` or `openai`, or
+toggle **ElevenLabs / Fable** on the debug dashboard header (writes
+`TTS_PROVIDER` into the env file).
 
 Overlapping speaks share a PC-side lock (`%APPDATA%\tiny-engineer\speak.lock`)
 and retry robot `503 busy`, so a second clip waits instead of chopping the first.

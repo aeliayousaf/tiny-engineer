@@ -267,6 +267,9 @@ const el = {
   talkModeBtn: document.getElementById("talkModeBtn"),
   talkModeLabel: document.getElementById("talkModeLabel"),
   talkModeIco: document.getElementById("talkModeIco"),
+  ttsProviderBtn: document.getElementById("ttsProviderBtn"),
+  ttsProviderLabel: document.getElementById("ttsProviderLabel"),
+  ttsProviderIco: document.getElementById("ttsProviderIco"),
   opacityCtl: document.getElementById("opacityCtl"),
   opacityRange: document.getElementById("opacityRange"),
   opacityVal: document.getElementById("opacityVal"),
@@ -588,6 +591,7 @@ setInterval(tickClock, 1000);
 
 /** @type {"chatty"|"quiet"} */
 let talkMode = "chatty";
+let ttsProvider = "elevenlabs";
 
 function setTalkModeUi(mode) {
   talkMode = mode === "quiet" ? "quiet" : "chatty";
@@ -597,6 +601,23 @@ function setTalkModeUi(mode) {
   if (el.talkModeBtn) {
     el.talkModeBtn.classList.toggle("quiet", quiet);
     el.talkModeBtn.setAttribute("aria-pressed", quiet ? "true" : "false");
+  }
+}
+
+function setTtsProviderUi(provider, label) {
+  ttsProvider = provider === "openai" ? "openai" : "elevenlabs";
+  const fable = ttsProvider === "openai";
+  if (el.ttsProviderLabel) {
+    el.ttsProviderLabel.textContent =
+      label || (fable ? "Fable" : "ElevenLabs");
+  }
+  if (el.ttsProviderIco) el.ttsProviderIco.textContent = fable ? "🅕" : "🎙";
+  if (el.ttsProviderBtn) {
+    el.ttsProviderBtn.classList.toggle("fable", fable);
+    el.ttsProviderBtn.setAttribute("aria-pressed", fable ? "true" : "false");
+    el.ttsProviderBtn.title = fable
+      ? "Robot voice: OpenAI ChatGPT fable. Click for ElevenLabs."
+      : "Robot voice: ElevenLabs. Click for OpenAI ChatGPT fable.";
   }
 }
 
@@ -613,6 +634,9 @@ function applySnapshot(data) {
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
   if (data.talkMode) setTalkModeUi(data.talkMode);
+  if (data.ttsProvider) {
+    setTtsProviderUi(data.ttsProvider, data.ttsProviderLabel);
+  }
   if (data.eyesFrame) showEyesFrame(data.eyesFrame);
   render();
 }
@@ -1699,6 +1723,8 @@ function connect() {
         showEyesFrame(msg.eyesFrame);
       } else if (msg.type === "talkMode" && msg.talkMode) {
         setTalkModeUi(msg.talkMode);
+      } else if (msg.type === "ttsProvider" && msg.ttsProvider) {
+        setTtsProviderUi(msg.ttsProvider, msg.label);
       }
     } catch {
       /* ignore */
@@ -1716,6 +1742,21 @@ el.talkModeBtn?.addEventListener("click", async () => {
     });
     const body = await res.json().catch(() => ({}));
     if (body.mode) setTalkModeUi(body.mode);
+  } catch {
+    /* ignore */
+  }
+});
+
+el.ttsProviderBtn?.addEventListener("click", async () => {
+  const next = ttsProvider === "openai" ? "elevenlabs" : "openai";
+  try {
+    const res = await fetch("/tts-provider", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: next }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (body.provider) setTtsProviderUi(body.provider, body.label);
   } catch {
     /* ignore */
   }

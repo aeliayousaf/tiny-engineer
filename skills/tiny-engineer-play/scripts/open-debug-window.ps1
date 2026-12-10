@@ -201,6 +201,7 @@ public static class TeDbgWin {
   static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
 
   // Win11 acrylic backdrop + dark; falls back to Win10 acrylic blur.
+  // Avoid when maximized — DWM acrylic + transparent WebView flickers full-screen.
   public static void EnableFrostedGlass(IntPtr hwnd) {
     try {
       int dark = 1;
@@ -226,6 +227,36 @@ public static class TeDbgWin {
         Marshal.StructureToPtr(accent, ptr, false);
         var data = new WindowCompositionAttributeData {
           Attribute = 19, // WCA_ACCENT_POLICY
+          Data = ptr,
+          SizeOfData = size
+        };
+        SetWindowCompositionAttribute(hwnd, ref data);
+      } finally {
+        Marshal.FreeHGlobal(ptr);
+      }
+    } catch { }
+  }
+
+  public static void DisableFrostedGlass(IntPtr hwnd) {
+    try {
+      int none = 1; // DWMSBT_NONE
+      DwmSetWindowAttribute(hwnd, 38, ref none, sizeof(int));
+      var margins = new MARGINS { cxLeftWidth = 0, cxRightWidth = 0, cyTopHeight = 0, cyBottomHeight = 0 };
+      DwmExtendFrameIntoClientArea(hwnd, ref margins);
+    } catch { }
+    try {
+      var accent = new AccentPolicy {
+        AccentState = 0, // ACCENT_DISABLED
+        AccentFlags = 0,
+        GradientColor = 0,
+        AnimationId = 0
+      };
+      int size = Marshal.SizeOf(accent);
+      IntPtr ptr = Marshal.AllocHGlobal(size);
+      try {
+        Marshal.StructureToPtr(accent, ptr, false);
+        var data = new WindowCompositionAttributeData {
+          Attribute = 19,
           Data = ptr,
           SizeOfData = size
         };
@@ -539,6 +570,25 @@ function Start-HitDrag([int]$ht) {
   [void][TeDbgWin]::SendMessage($form.Handle, [TeDbgWin]::WM_NCLBUTTONDOWN, $ht, 0)
 }
 
+function Set-MaximizedChrome([bool]$Maximized) {
+  try {
+    if ($Maximized) {
+      # Opaque WebView + no DWM acrylic — stops full-screen compositor flicker.
+      [TeDbgWin]::DisableFrostedGlass($form.Handle)
+      if ($webview) {
+        $webview.DefaultBackgroundColor = [System.Drawing.Color]::FromArgb(255, 14, 17, 22)
+      }
+      $form.BackColor = [System.Drawing.Color]::FromArgb(255, 14, 17, 22)
+    } else {
+      if ($webview) {
+        $webview.DefaultBackgroundColor = [System.Drawing.Color]::Transparent
+      }
+      $form.BackColor = [System.Drawing.Color]::Black
+      [TeDbgWin]::EnableFrostedGlass($form.Handle)
+    }
+  } catch {}
+}
+
 function Maximize-OnScreen([System.Windows.Forms.Screen]$screen) {
   if (-not $script:isCustomMax) {
     $script:restoreBounds = $form.Bounds
@@ -548,6 +598,7 @@ function Maximize-OnScreen([System.Windows.Forms.Screen]$screen) {
   $form.Bounds = $wa
   $script:isCustomMax = $true
   $script:targetScreen = $screen
+  Set-MaximizedChrome $true
   Persist-DebugWindowPlacement
 }
 
@@ -558,6 +609,7 @@ function Restore-WindowSize {
     $form.Bounds = New-Object System.Drawing.Rectangle $Left, $Top, $Width, $Height
   }
   $script:isCustomMax = $false
+  Set-MaximizedChrome $false
   Persist-DebugWindowPlacement
 }
 
@@ -903,34 +955,36 @@ try {
   Wait-Task ($webview.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($bootJs)) | Out-Null
 
   # WebView2 denies getUserMedia unless Handled=true + State=Allow (no system prompt here).
-  $camKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Camera
-  $micKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Microphone
-  $allowState = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionState]::Allow
   try {
     $origin = ([Uri]$Url).GetLeftPart([System.UriPartial]::Authority)
     if (-not $origin) { $origin = "http://127.0.0.1:8766" }
     $profile = $webview.CoreWebView2.Profile
     if ($profile) {
+      $camKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Camera
+      $micKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Microphone
+      $allowState = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionState]::Allow
       Wait-Task ($profile.SetPermissionStateAsync($camKind, $origin, $allowState)) | Out-Null
       Wait-Task ($profile.SetPermissionStateAsync($micKind, $origin, $allowState)) | Out-Null
     }
   } catch {}
+  # NOTE: never name the event-args param $args — that is PowerShell's automatic
+  # variable and shadows the real CoreWebView2 event args (breaks opacity / menus).
   $webview.CoreWebView2.add_PermissionRequested({
-    param($sender, $args)
+    param($sender, $e)
     try {
-      $kind = $args.PermissionKind
-      if ($kind -eq $camKind -or $kind -eq $micKind) {
-        $args.State = $allowState
-        $args.Handled = $true
-        try { $args.SavesInProfile = $true } catch {}
+      $kindName = [string]$e.PermissionKind
+      if ($kindName -match '(?i)^(Camera|Microphone)$') {
+        $e.State = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionState]::Allow
+        $e.Handled = $true
+        try { $e.SavesInProfile = $true } catch {}
       }
     } catch {}
   })
 
   $webview.add_WebMessageReceived({
-    param($sender, $args)
+    param($sender, $e)
     try {
-      $msg = $args.TryGetWebMessageAsString()
+      $msg = $e.TryGetWebMessageAsString()
       if (-not $msg) { return }
       $obj = $msg | ConvertFrom-Json
       switch ($obj.type) {
