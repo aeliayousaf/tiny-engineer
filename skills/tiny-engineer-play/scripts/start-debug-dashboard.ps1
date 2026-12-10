@@ -30,13 +30,43 @@ function Test-DebugHubCurrent {
   try {
     $talk = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/talk-mode"
     if ($talk -ne "200") { return $false }
+    $tts = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/tts-provider"
+    if ($tts -ne "200") { return $false }
     # New: POST /eyes-frame exists (200/400). Old hubs answer 405.
     $eyes = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 `
       -X POST "http://127.0.0.1:8766/eyes-frame" -H "Content-Type: image/jpeg" -d "x"
-    return ($eyes -eq "400" -or $eyes -eq "200")
+    if (-not ($eyes -eq "400" -or $eyes -eq "200")) { return $false }
+    # New: GET /camera desired-state for voice "turn on my camera".
+    $cam = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 `
+      "http://127.0.0.1:8766/camera"
+    return ($cam -eq "200")
   } catch {
     return $false
   }
+}
+
+function Get-DebugWindowProcesses {
+  Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+      $_.CommandLine -and
+      ($_.CommandLine -match '(?i)[\\/ ]open-debug-window\.ps1(\s|$|")')
+    }
+}
+
+function Restart-DebugWindow([string]$DashboardUrl) {
+  Get-DebugWindowProcesses | ForEach-Object {
+    try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  Start-Sleep -Milliseconds 500
+  if (-not (Test-Path -LiteralPath $openWin)) { return }
+  Start-Process -FilePath "powershell.exe" -ArgumentList @(
+    "-STA",
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-WindowStyle", "Hidden",
+    "-File", $openWin,
+    "-Url", $DashboardUrl
+  ) -WindowStyle Hidden | Out-Null
 }
 
 function Get-DebugHubProcesses {
@@ -90,14 +120,18 @@ if ($Browser) {
 }
 
 if (Test-Path -LiteralPath $openWin) {
-  Start-Process -FilePath "powershell.exe" -ArgumentList @(
-    "-STA",
-    "-NoProfile",
-    "-ExecutionPolicy", "Bypass",
-    "-WindowStyle", "Hidden",
-    "-File", $openWin,
-    "-Url", $url
-  ) -WindowStyle Hidden | Out-Null
+  if ($Restart) {
+    Restart-DebugWindow $url
+  } else {
+    Start-Process -FilePath "powershell.exe" -ArgumentList @(
+      "-STA",
+      "-NoProfile",
+      "-ExecutionPolicy", "Bypass",
+      "-WindowStyle", "Hidden",
+      "-File", $openWin,
+      "-Url", $url
+    ) -WindowStyle Hidden | Out-Null
+  }
 } else {
   Start-Process $url | Out-Null
 }

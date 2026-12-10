@@ -240,7 +240,7 @@ Background helper: say **Hey Jarvis** (local, instant) or press **F8** → talk 
 pause → Whisper → brain → robot speak. Does not need the see-ui window focused.
 
 Wake uses on-device openWakeWord (`hey_jarvis`) so it is not waiting on the
-cloud. Plain “Jarvis” alone is unreliable for that model — use **Hey Jarvis**.
+cloud. The wake phrase is **Hey Jarvis** only — bare “Jarvis” does not wake.
 Disable with `-NoWakeWord`, or `TINY_ENGINEER_WAKE_WORD=off` in
 `%APPDATA%\tiny-engineer\env`.
 

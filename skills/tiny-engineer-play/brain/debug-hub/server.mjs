@@ -32,6 +32,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
 const SPEAK_JS = path.join(__dirname, "..", "speak.mjs");
+const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
 const PORT = Number(process.env.TINY_ENGINEER_DEBUG_PORT || 8766);
 const HOST = "127.0.0.1";
 const MAX_TURNS = 40;
@@ -39,6 +40,122 @@ const MAX_EVENTS = 2000;
 const BOOT_SPEAK_COOLDOWN_MS = 8_000;
 const BOOT_SPEAK_TEXT = "Starting system core.";
 let lastBootSpeakAt = 0;
+/** @type {{ volume: number, ok: boolean, error?: string, t: number }} */
+let robotVolumeState = { volume: 70, ok: false, t: 0 };
+
+function readEnvFile() {
+  const map = {};
+  if (!fs.existsSync(ENV_FILE)) return map;
+  for (const line of fs.readFileSync(ENV_FILE, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (!m) continue;
+    map[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
+  }
+  return map;
+}
+
+function env(name, fallback = "") {
+  if (process.env[name]) return process.env[name];
+  return readEnvFile()[name] || fallback;
+}
+
+function robotBaseUrl() {
+  return (env("TINY_ENGINEER_URL", "http://tiny-engineer.local") || "").replace(
+    /\/$/,
+    ""
+  );
+}
+
+function robotHeaders() {
+  const headers = { Accept: "application/json" };
+  const token = env("TINY_ENGINEER_TOKEN", "").trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+async function fetchRobotVolume() {
+  const base = robotBaseUrl();
+  if (!base) {
+    robotVolumeState = {
+      volume: robotVolumeState.volume,
+      ok: false,
+      error: "no robot url",
+      t: Date.now(),
+    };
+    return robotVolumeState;
+  }
+  try {
+    const res = await fetch(`${base}/settings`, {
+      method: "GET",
+      headers: robotHeaders(),
+      signal: AbortSignal.timeout(4000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      robotVolumeState = {
+        volume: robotVolumeState.volume,
+        ok: false,
+        error: body?.error || `HTTP ${res.status}`,
+        t: Date.now(),
+      };
+      return robotVolumeState;
+    }
+    const volume = Math.max(
+      0,
+      Math.min(100, Number(body?.volume) || robotVolumeState.volume || 70)
+    );
+    robotVolumeState = { volume, ok: true, t: Date.now() };
+    return robotVolumeState;
+  } catch (err) {
+    robotVolumeState = {
+      volume: robotVolumeState.volume,
+      ok: false,
+      error: String(err?.message || err),
+      t: Date.now(),
+    };
+    return robotVolumeState;
+  }
+}
+
+async function setRobotVolume(volume) {
+  const n = Math.max(0, Math.min(100, Math.round(Number(volume))));
+  if (!Number.isFinite(n)) {
+    return { ok: false, error: "invalid volume", volume: robotVolumeState.volume };
+  }
+  const base = robotBaseUrl();
+  if (!base) {
+    return { ok: false, error: "no robot url", volume: robotVolumeState.volume };
+  }
+  try {
+    const res = await fetch(`${base}/settings`, {
+      method: "POST",
+      headers: { ...robotHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ volume: n }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: body?.error || `HTTP ${res.status}`,
+        volume: robotVolumeState.volume,
+      };
+    }
+    const volumeOut = Math.max(
+      0,
+      Math.min(100, Number(body?.volume) || n)
+    );
+    robotVolumeState = { volume: volumeOut, ok: true, t: Date.now() };
+    broadcast({ type: "robotVolume", robotVolume: robotVolumeState });
+    return robotVolumeState;
+  } catch (err) {
+    return {
+      ok: false,
+      error: String(err?.message || err),
+      volume: robotVolumeState.volume,
+    };
+  }
+}
 
 /** Fire-and-forget robot TTS for the dashboard boot reactor. */
 function speakBootLine(text = BOOT_SPEAK_TEXT) {
@@ -84,6 +201,8 @@ let talkAmplitude = null;
 let eyesFrame = null;
 /** @type {Buffer|null} */
 let eyesFrameBuf = null;
+/** Desired live camera preview (Jarvis voice / POST /camera). */
+let cameraDesired = { on: false, seq: 0, t: 0 };
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
   res.writeHead(status, {
@@ -432,6 +551,8 @@ function snapshot() {
     ttsProvider: getTtsProvider(),
     ttsProviderLabel: ttsProviderLabel(),
     eyesFrame,
+    cameraDesired,
+    robotVolume: robotVolumeState,
   };
 }
 
@@ -578,6 +699,57 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && p === "/robot-volume") {
+    const fresh = await fetchRobotVolume();
+    send(res, fresh.ok ? 200 : 502, fresh);
+    return;
+  }
+
+  if (req.method === "POST" && p === "/robot-volume") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const result = await setRobotVolume(raw.volume ?? raw.value);
+      send(res, result.ok ? 200 : 502, result);
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/camera") {
+    send(res, 200, { ok: true, ...cameraDesired });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/camera") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const on =
+        raw.on === true ||
+        raw.on === 1 ||
+        /^(1|true|on|enable|enabled)$/i.test(String(raw.on ?? raw.state ?? ""));
+      const off =
+        raw.on === false ||
+        raw.on === 0 ||
+        /^(0|false|off|disable|disabled)$/i.test(
+          String(raw.on ?? raw.state ?? "")
+        );
+      const enabled = off ? false : on;
+      cameraDesired = {
+        on: enabled,
+        seq: (Number(cameraDesired.seq) || 0) + 1,
+        t: Date.now(),
+      };
+      broadcast({ type: "camera", on: enabled, seq: cameraDesired.seq });
+      send(res, 200, { ok: true, ...cameraDesired });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
   if (req.method === "POST" && p === "/tts-provider") {
     try {
       const buf = await readBody(req);
@@ -721,6 +893,15 @@ server.listen(PORT, HOST, () => {
       .catch(() => {});
   pushSystemStats();
   setInterval(pushSystemStats, 2000).unref?.();
+
+  fetchRobotVolume()
+    .then((v) => broadcast({ type: "robotVolume", robotVolume: v }))
+    .catch(() => {});
+  setInterval(() => {
+    fetchRobotVolume()
+      .then((v) => broadcast({ type: "robotVolume", robotVolume: v }))
+      .catch(() => {});
+  }, 15_000).unref?.();
 
   // Calendar-day rollover: clear today's turn strip; keep ledger days for the graph.
   setInterval(() => {

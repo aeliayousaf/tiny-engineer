@@ -4,7 +4,7 @@
 # Usage:
 #   global-ptt.ps1
 #   global-ptt.ps1 -NoWakeWord
-#   global-ptt.ps1 -WakeWord "Jarviis"
+#   global-ptt.ps1 -WakeWord "Hey Jarvis"
 #   global-ptt.ps1 -Hotkey CtrlShiftSpace
 #   global-ptt.ps1 -NoEyes
 #
@@ -24,8 +24,8 @@ param(
   # Hands-free wake word (default on). Pass -NoWakeWord for F8-only.
   [switch]$NoWakeWord,
 
-  # Spoken name to listen for. Matches jarvis / jarviis / etc.
-  [string]$WakeWord = "Jarviis",
+  # Spoken wake phrase. Detection requires "Hey …" — bare "Jarvis" alone does not wake.
+  [string]$WakeWord = "Hey Jarvis",
 
   # Keep the PowerShell console visible (default: hide; restore from tray).
   [switch]$ShowConsole
@@ -246,11 +246,30 @@ function Set-TrayTip([string]$Title, [string]$Text, [int]$Ms = 1500) {
   } catch {}
 }
 
+function Get-WakeNameRegex {
+  # jarvis / jarviis / jarviss / jarvey-ish (name half only)
+  return '(?:j\s*a\s*r\s*v\s*i+\s*s|j\s*a\s*r\s*v\s*i\s*s|jarvey|jarves|jarviis|jarvis)'
+}
+
 function Get-WakeRegex([string]$Word) {
-  $w = ($Word -replace '[^A-Za-z]', '').ToLowerInvariant()
-  if (-not $w) { $w = "jarviis" }
-  # jarviis / jarvis / jarviss / jarvey-ish
-  return "(?i)\b(j\s*a\s*r\s*v\s*i+\s*s|j\s*a\s*r\s*v\s*i\s*s|jarvey|jarves|$([regex]::Escape($w)))\b"
+  # Only "Hey Jarvis" — never bare "Jarvis".
+  $name = Get-WakeNameRegex
+  $w = ($Word -replace '[^A-Za-z\s]', '').ToLowerInvariant().Trim()
+  if ($w -match '^hey\s+') {
+    # Keep custom name after hey if the caller passed one.
+    $custom = ($w -replace '^hey\s+', '' -replace '[^a-z]', '')
+    if ($custom -and $custom -notmatch '^(jarvis|jarviis|jarves|jarvey)$') {
+      $name = "(?:$name|$([regex]::Escape($custom)))"
+    }
+  }
+  # STT often returns "Hey, Jarvis." — allow light punctuation after hey.
+  return "(?i)\bhey[\s,.\-!?]+$name\b"
+}
+
+function Get-WakeStripRegex {
+  # Strip "hey jarvis" / leading leftover "jarvis" from the command transcript.
+  $name = Get-WakeNameRegex
+  return "(?i)(?:\bhey[\s,.\-!?]+$name\b|\b$name\b)"
 }
 
 function Get-PythonExe {
@@ -294,7 +313,8 @@ function Start-WakeListener {
   Remove-Item -LiteralPath $script:wakeOut, $script:wakeErr, $script:wakeSignal -Force -ErrorAction SilentlyContinue
 
   $pref = if ($script:AudioDevice) { $script:AudioDevice } else { "Logi" }
-  $argLine = "-u `"$wakeLocalPy`" `"$pref`" 0.35 `"$($script:wakeSignal)`""
+  # 0.5 + STT confirm in wake-local.py — bare "Jarvis" is rejected.
+  $argLine = "-u `"$wakeLocalPy`" `"$pref`" 0.5 `"$($script:wakeSignal)`""
   $script:wakeProc = Start-Process -FilePath $pyExe `
     -ArgumentList $argLine `
     -NoNewWindow -PassThru `
@@ -438,10 +458,18 @@ function Test-NeedsEyes([string]$Text) {
   if ([regex]::IsMatch($Text, '(?i)\bscreen\s*shot\b|\bscreenshot\b|\bscreen\s*cap\b')) {
     return $false
   }
+  # "Turn on/off my camera" means the dashboard live preview — not a vision snap.
+  if ([regex]::IsMatch(
+      $Text,
+      '(?i)\b(turn|switch|put)\s+(the\s+|my\s+)?(camera|webcam)\s+(on|off)\b|\b(turn|switch|put)\s+(on|off)\b.{0,24}\b(camera|webcam)\b|\b(camera|webcam)\s+(on|off)\b'
+    )) {
+    return $false
+  }
   # Only burn webcam+vision latency when the question is actually visual.
+  # Do not match bare "camera" — that steals "turn on my camera".
   return [bool]([regex]::IsMatch(
     $Text,
-    '(?i)\b(see|look|looking|watch|watching|color|colour|wear|wearing|shirt|hoodie|hair|haircut|finger|fingers|hand|hands|holding|hold|held|show|showing|camera|photo|picture|face|room|desk|printer|duck|behind|front|visible|outfit|clothes|clothing|what.?am.?i|do.?you.?see|can.?you.?see|are.?you.?able.?to.?see|how.?many)\b'
+    '(?i)\b(see|look|looking|watch|watching|color|colour|wear|wearing|shirt|hoodie|hair|haircut|finger|fingers|hand|hands|holding|hold|held|show|showing|photo|picture|face|room|desk|printer|duck|behind|front|visible|outfit|clothes|clothing|what.?am.?i|do.?you.?see|can.?you.?see|are.?you.?able.?to.?see|how.?many)\b'
   ))
 }
 
@@ -677,7 +705,7 @@ function Invoke-RecordedTurn {
       return "ok"
     }
     # If the utterance still starts with the wake word, strip it.
-    $transcript = Strip-WakeWord $transcript $script:wakeRegex
+    $transcript = Strip-WakeWord $transcript $script:wakeStripRegex
     if ([string]::IsNullOrWhiteSpace($transcript)) {
       Stop-EyeCaptureAsync $eyeJob
       $eyeJob = $null
@@ -799,6 +827,7 @@ $audioName = Resolve-DshowAudioDevice -Preferred $AudioDevice
 $modelLabel = if ($env:OPENAI_MODEL) { $env:OPENAI_MODEL } else { "gpt-4o-mini" }
 $holdHint = if ($Hotkey -eq "CtrlShiftSpace") { "Ctrl+Shift+Space" } else { "F8" }
 $wakeRegex = Get-WakeRegex $WakeWord
+$wakeStripRegex = Get-WakeStripRegex
 
 # Script-scoped for helpers
 $script:Eyes = $Eyes
@@ -810,6 +839,7 @@ $script:recordScript = $recordScript
 $script:captureScript = $captureScript
 $script:chatJs = $chatJs
 $script:wakeRegex = $wakeRegex
+$script:wakeStripRegex = $wakeStripRegex
 $script:wakeCooldownUntil = Get-Date
 $script:wakeProc = $null
 $script:wakeOut = $null

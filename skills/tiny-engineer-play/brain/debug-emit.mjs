@@ -15,6 +15,7 @@ const HUB_BASE = (
 const HUB = HUB_BASE + "/event";
 const HUB_AMP = HUB_BASE + "/amplitude";
 const HUB_EYES = HUB_BASE + "/eyes-frame";
+const HUB_CAMERA = HUB_BASE + "/camera";
 
 export function debugTurnId() {
   return (
@@ -176,6 +177,30 @@ export async function emitEyesFrame(opts = {}) {
 
 export function emitEyesFrameBackground(opts) {
   emitEyesFrame(opts).catch(() => {});
+}
+
+/**
+ * Ask the debug dashboard to turn the live camera preview on or off.
+ * @param {boolean} on
+ * @returns {Promise<{ ok: boolean, on?: boolean, error?: string }>}
+ */
+export async function setDashboardCamera(on) {
+  const want = !!on;
+  try {
+    const res = await fetch(HUB_CAMERA, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ on: want }),
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `hub ${res.status}` };
+    }
+    const body = await res.json().catch(() => ({}));
+    return { ok: true, on: body?.on ?? want };
+  } catch (e) {
+    return { ok: false, error: e?.message || "hub unreachable" };
+  }
 }
 
 async function main() {

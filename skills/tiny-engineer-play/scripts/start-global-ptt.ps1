@@ -1,4 +1,4 @@
-﻿# Launch global-ptt (system-wide F8 / "Jarviis" wake word).
+﻿# Launch global-ptt (system-wide F8 / "Hey Jarvis" wake word).
 param(
   [ValidateSet("F8", "CtrlShiftSpace")]
   [string]$Hotkey = "F8",
@@ -11,7 +11,7 @@ param(
 
   [switch]$NoWakeWord,
 
-  [string]$WakeWord = "Jarviis",
+  [string]$WakeWord = "Hey Jarvis",
 
   # Kept for callers; console is hidden by default and restored from the tray.
   [switch]$Minimized,

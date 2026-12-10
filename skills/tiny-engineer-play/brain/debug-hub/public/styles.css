@@ -639,6 +639,15 @@ html[data-theme="mono"] .opacity-ctl {
   box-shadow: 0 0 10px rgba(56, 220, 255, 0.12);
 }
 
+.volume-ctl.busy {
+  opacity: 0.65;
+  pointer-events: none;
+}
+
+.volume-ctl.err {
+  border-color: rgba(255, 120, 100, 0.55);
+}
+
 .conn {
   color: var(--muted);
   font-size: 0.72rem;
@@ -1528,10 +1537,12 @@ html[data-theme="mono"] .gauge-ring .hud-node {
 .spend {
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: 0.35rem;
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  /* Keep scrollbar discoverable when rows overflow the card. */
+  scrollbar-gutter: stable;
 }
 
 .spend-row {

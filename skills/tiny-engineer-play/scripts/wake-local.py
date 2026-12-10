@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """
-Local wake-word listener for Tiny Engineer (no cloud).
-Uses openWakeWord "hey_jarvis" — near-instant vs Whisper.
+Local wake-word listener for Tiny Engineer (no cloud detect + STT confirm).
+Uses openWakeWord "hey_jarvis", then confirms the pre-roll with STT so bare
+"Jarvis" does not wake — only "Hey Jarvis".
 
-On hit: beep immediately on the already-open mic stream, record until
-silence, write a WAV + signal file, then exit. No ffmpeg dshow handoff.
+On confirmed hit: beep on the already-open mic stream, record until silence,
+write a WAV + signal file, then exit. No ffmpeg dshow handoff.
 
 Usage:
   python -u wake-local.py
-  python -u wake-local.py "Logi C615" 0.35
-  python -u wake-local.py "Logi C615" 0.35 C:\\Temp\\te-wake-signal.txt
+  python -u wake-local.py "Logi C615" 0.5
+  python -u wake-local.py "Logi C615" 0.5 C:\\Temp\\te-wake-signal.txt
 """
 from __future__ import annotations
 
 import os
+import re
+import shutil
+import subprocess
 import sys
 import time
 import wave
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +41,11 @@ try:
     import winsound
 except ImportError:
     winsound = None  # type: ignore
+
+# Must include "hey" — bare "Jarvis" / "Jarviis" alone must not confirm.
+HEY_JARVIS_RE = re.compile(
+    r"(?i)\bhey\s+(?:j\s*a\s*r\s*v\s*i+\s*s|jarvis|jarviis|jarves|jarvey)\b"
+)
 
 
 def device_works(index: int, sample_rate: int = 16000) -> bool:
@@ -119,9 +129,44 @@ def peak_db(pcm_f32: np.ndarray) -> float:
     return 20.0 * float(np.log10(peak))
 
 
+def find_transcribe_js() -> Path | None:
+    here = Path(__file__).resolve().parent
+    candidate = here.parent / "brain" / "transcribe.mjs"
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def confirm_hey_jarvis(preroll_wav: Path, transcribe_js: Path | None) -> tuple[bool, str]:
+    """STT the pre-roll; accept only if transcript contains Hey Jarvis."""
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node or not transcribe_js or not transcribe_js.is_file():
+        print("CONFIRM_SKIP no node/transcribe — rejecting candidate", flush=True)
+        return False, ""
+    try:
+        proc = subprocess.run(
+            [node, str(transcribe_js), str(preroll_wav)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        text = (proc.stdout or "").strip()
+        if proc.returncode != 0 and not text:
+            err = (proc.stderr or "").strip()[:200]
+            print(f"CONFIRM_ERR stt_rc={proc.returncode} {err}", flush=True)
+            return False, ""
+        ok = bool(HEY_JARVIS_RE.search(text))
+        return ok, text
+    except Exception as exc:
+        print(f"CONFIRM_ERR {exc}", flush=True)
+        return False, ""
+
+
 def main() -> int:
     args = sys.argv[1:]
-    threshold = 0.35
+    # Higher default + consecutive frames + STT confirm blocks bare "Jarvis".
+    threshold = 0.5
     signal_path = Path(os.environ.get("TEMP", ".")) / "te-wake-signal.txt"
 
     if args and (("/" in args[-1]) or ("\\" in args[-1]) or args[-1].lower().endswith(".txt")):
@@ -150,6 +195,9 @@ def main() -> int:
     info = sd.query_devices(device)
     sample_rate = 16000
     block = 1280  # 80 ms
+    need_frames = 3  # ~240 ms sustained score before STT confirm
+    preroll_blocks = int(2.0 * sample_rate / block)  # ~2 s
+    transcribe_js = find_transcribe_js()
     try:
         if signal_path.exists():
             signal_path.unlink()
@@ -157,14 +205,18 @@ def main() -> int:
         pass
 
     print(
-        f"READY device={device} name={info.get('name')} threshold={threshold} signal={signal_path}",
+        f"READY device={device} name={info.get('name')} threshold={threshold} "
+        f"confirm=stt signal={signal_path}",
         flush=True,
     )
 
-    # Shared state between callback and main thread.
     state: dict = {
-        "mode": "wake",  # wake | record | done
+        "mode": "wake",  # wake | confirm | record | done
         "score": 0.0,
+        "hit_frames": 0,
+        "preroll": deque(maxlen=preroll_blocks),
+        "preroll_snap": None,
+        "pending": [],
         "chunks": [],
         "heard": False,
         "speech_at": None,
@@ -172,15 +224,24 @@ def main() -> int:
         "record_t0": None,
     }
 
-    # UntilSilence-ish params (same intent as record-ptt wake path).
-    # Snappy end-of-utterance so STT/brain start ASAP after you pause.
     min_seconds = 1.15
     silence_seconds = 0.55
     no_speech_seconds = 7.0
     max_seconds = 12.0
-    arm_after = 0.3  # stream already open — short arm only
+    arm_after = 0.3
     speech_db = -30.0
     quiet_db = -34.0
+
+    def reset_wake() -> None:
+        state["mode"] = "wake"
+        state["hit_frames"] = 0
+        state["preroll_snap"] = None
+        state["pending"] = []
+        state["chunks"] = []
+        state["heard"] = False
+        state["speech_at"] = None
+        state["quiet_since"] = None
+        state["record_t0"] = None
 
     def callback(indata, frames, time_info, status):  # noqa: ANN001
         if status:
@@ -189,28 +250,42 @@ def main() -> int:
         audio = np.asarray(audio, dtype=np.float32)
 
         if state["mode"] == "wake":
+            state["preroll"].append(audio.copy())
             pcm = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
             if pcm.size < block:
                 pcm = np.pad(pcm, (0, block - pcm.size))
             elif pcm.size > block:
                 pcm = pcm[:block]
             scores = model.predict(pcm)
+            hit = False
+            best = 0.0
             for _name, score in scores.items():
+                best = max(best, float(score))
                 if float(score) >= threshold:
-                    state["score"] = float(score)
-                    state["mode"] = "record"
-                    state["record_t0"] = time.perf_counter()
-                    state["chunks"] = []
-                    state["heard"] = False
-                    state["speech_at"] = None
-                    state["quiet_since"] = None
-                    return
+                    hit = True
+            if hit:
+                state["hit_frames"] = int(state["hit_frames"]) + 1
+                state["score"] = best
+                if int(state["hit_frames"]) >= need_frames:
+                    # Snapshot pre-roll for STT; hold mic open during confirm.
+                    if state["preroll"]:
+                        state["preroll_snap"] = np.concatenate(list(state["preroll"]))
+                    else:
+                        state["preroll_snap"] = audio.copy()
+                    state["pending"] = []
+                    state["mode"] = "confirm"
+            else:
+                state["hit_frames"] = 0
+            return
+
+        if state["mode"] == "confirm":
+            # Keep audio so a command spoken during STT confirm is not lost.
+            state["pending"].append(audio.copy())
             return
 
         if state["mode"] != "record":
             return
 
-        # Record follow-up on the SAME open stream (no device handoff).
         state["chunks"].append(audio.copy())
         held = time.perf_counter() - float(state["record_t0"] or time.perf_counter())
         if held >= max_seconds:
@@ -254,30 +329,68 @@ def main() -> int:
             device=device,
             callback=callback,
         ):
-            # Wait for wake → record transition, then beep while mic stays open.
-            while state["mode"] == "wake":
-                time.sleep(0.01)
+            while True:
+                while state["mode"] == "wake":
+                    time.sleep(0.01)
 
-            if state["mode"] == "record":
-                try:
-                    if winsound is not None:
-                        winsound.Beep(1400, 45)
-                        winsound.Beep(1050, 55)
-                    else:
-                        print("\a", flush=True)
-                except Exception:
-                    pass
-                print(f"LISTEN score={state['score']:.3f}", flush=True)
+                if state["mode"] == "confirm":
+                    snap = state.get("preroll_snap")
+                    if snap is None or getattr(snap, "size", 0) == 0:
+                        print("REJECT empty preroll", flush=True)
+                        reset_wake()
+                        continue
+                    preroll_path = Path(os.environ.get("TEMP", ".")) / (
+                        time.strftime("te-wake-pre-%Y%m%d-%H%M%S")
+                        + f"-{os.getpid()}.wav"
+                    )
+                    pre_pcm = np.clip(snap * 32767.0, -32768, 32767).astype(np.int16)
+                    write_wav(preroll_path, pre_pcm, sample_rate)
+                    print(
+                        f"CANDIDATE score={state['score']:.3f} preroll={preroll_path.name}",
+                        flush=True,
+                    )
+                    ok, heard = confirm_hey_jarvis(preroll_path, transcribe_js)
+                    try:
+                        preroll_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    if not ok:
+                        print(f"REJECT not hey-jarvis heard={heard!r}", flush=True)
+                        reset_wake()
+                        continue
 
-            while state["mode"] == "record":
-                time.sleep(0.02)
+                    print(f"CONFIRM heard={heard!r}", flush=True)
+                    try:
+                        if winsound is not None:
+                            winsound.Beep(1400, 45)
+                            winsound.Beep(1050, 55)
+                        else:
+                            print("\a", flush=True)
+                    except Exception:
+                        pass
+                    # Promote audio captured during confirm into the follow-up.
+                    state["chunks"] = list(state.get("pending") or [])
+                    state["pending"] = []
+                    state["heard"] = False
+                    state["speech_at"] = None
+                    state["quiet_since"] = None
+                    state["record_t0"] = time.perf_counter()
+                    state["mode"] = "record"
+                    print(f"LISTEN score={state['score']:.3f}", flush=True)
+
+                while state["mode"] == "record":
+                    time.sleep(0.02)
+
+                if state["mode"] == "done":
+                    break
+                # reject resumed wake — loop
     except sd.CallbackStop:
         pass
     except Exception as exc:
         print(f"ERR {exc}", flush=True)
         return 4
 
-    if state["score"] <= 0:
+    if state["score"] <= 0 or state["mode"] != "done":
         return 1
 
     chunks = state.get("chunks") or []
@@ -286,7 +399,6 @@ def main() -> int:
         return 5
 
     audio = np.concatenate(chunks)
-    # Light gain similar to record-ptt (+12 dB ≈ *4), clip-safe.
     audio = np.clip(audio * 4.0, -1.0, 1.0)
     pcm = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
 

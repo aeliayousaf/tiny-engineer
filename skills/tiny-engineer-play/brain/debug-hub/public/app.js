@@ -342,6 +342,9 @@ const el = {
   opacityCtl: document.getElementById("opacityCtl"),
   opacityRange: document.getElementById("opacityRange"),
   opacityVal: document.getElementById("opacityVal"),
+  volumeCtl: document.getElementById("volumeCtl"),
+  volumeRange: document.getElementById("volumeRange"),
+  volumeVal: document.getElementById("volumeVal"),
   core: document.getElementById("core"),
   coreIco: document.getElementById("coreIco"),
   coreName: document.getElementById("coreName"),
@@ -754,6 +757,10 @@ function applySnapshot(data) {
     setTtsProviderUi(data.ttsProvider, data.ttsProviderLabel);
   }
   if (data.eyesFrame) showEyesFrame(data.eyesFrame);
+  if (data.cameraDesired && typeof data.cameraDesired.on === "boolean") {
+    applyCameraDesired(!!data.cameraDesired.on, data.cameraDesired.seq);
+  }
+  if (data.robotVolume) setRobotVolumeUi(data.robotVolume);
   render();
 }
 
@@ -2017,6 +2024,10 @@ function connect() {
         setTalkModeUi(msg.talkMode);
       } else if (msg.type === "ttsProvider" && msg.ttsProvider) {
         setTtsProviderUi(msg.ttsProvider, msg.label);
+      } else if (msg.type === "camera") {
+        applyCameraDesired(!!msg.on, msg.seq);
+      } else if (msg.type === "robotVolume" && msg.robotVolume) {
+        setRobotVolumeUi(msg.robotVolume);
       }
     } catch {
       /* ignore */
@@ -2328,6 +2339,21 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
+let cameraDesireSeq = 0;
+
+function applyCameraDesired(wantOn, seq) {
+  const n = Number(seq);
+  if (Number.isFinite(n) && n > 0) {
+    if (n <= cameraDesireSeq) return;
+    cameraDesireSeq = n;
+  }
+  if (wantOn) {
+    if (!cameraOn && !cameraBusy) startCamera();
+  } else if (cameraOn || cameraStream) {
+    stopCamera();
+  }
+}
+
 async function startCamera() {
   if (cameraBusy) return;
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -2337,61 +2363,80 @@ async function startCamera() {
   cameraBusy = true;
   if (el.cameraIdle) el.cameraIdle.textContent = "Starting…";
   el.cameraStage?.classList.remove("error");
-  try {
-    // Loose constraints — facingMode/ideal size hang on some Win drivers / WebView2.
-    const stream = await withTimeout(
-      navigator.mediaDevices.getUserMedia({ audio: false, video: true }),
-      12000,
-      "Camera permission timed out"
-    );
-    if (cameraStream) {
-      for (const track of cameraStream.getTracks()) track.stop();
-    }
-    cameraStream = stream;
-    if (el.cameraPreview) {
-      // Must be visible before play() — display:none makes WebView2 hang on play().
-      el.cameraStage?.classList.add("on");
-      el.cameraStage?.classList.remove("off");
-      el.cameraPreview.srcObject = stream;
-      await withTimeout(
-        el.cameraPreview.play().catch(() => {}),
-        4000,
-        "Camera play timed out"
-      );
-    }
-    setCameraUi(true);
+  let lastErr = null;
+  // Retry: wake-local may briefly hold the Logi device; WebView2 can flake once.
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      localStorage.setItem(CAMERA_KEY, "on");
-    } catch {
-      /* ignore */
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 350 * attempt));
+        if (el.cameraIdle) el.cameraIdle.textContent = `Starting… (${attempt + 1})`;
+      }
+      // Loose constraints — facingMode/ideal size hang on some Win drivers / WebView2.
+      const stream = await withTimeout(
+        navigator.mediaDevices.getUserMedia({ audio: false, video: true }),
+        12000,
+        "Camera permission timed out"
+      );
+      if (cameraStream) {
+        for (const track of cameraStream.getTracks()) track.stop();
+      }
+      cameraStream = stream;
+      if (el.cameraPreview) {
+        // Must be visible before play() — display:none makes WebView2 hang on play().
+        el.cameraStage?.classList.add("on");
+        el.cameraStage?.classList.remove("off");
+        el.cameraPreview.srcObject = stream;
+        await withTimeout(
+          el.cameraPreview.play().catch(() => {}),
+          4000,
+          "Camera play timed out"
+        );
+      }
+      setCameraUi(true);
+      try {
+        localStorage.setItem(CAMERA_KEY, "on");
+      } catch {
+        /* ignore */
+      }
+      cameraBusy = false;
+      return;
+    } catch (err) {
+      lastErr = err;
     }
-  } catch (err) {
-    await stopCamera();
-    const name = String(err?.name || "");
-    const msg = String(err?.message || err || "");
-    const denied =
-      name === "NotAllowedError" ||
-      name === "PermissionDeniedError" ||
-      /permission/i.test(msg);
-    const busyCam =
-      name === "NotReadableError" ||
-      name === "AbortError" ||
-      /in use|busy|readable/i.test(msg);
-    const timed = /timed out/i.test(msg);
-    setCameraUi(
-      false,
-      denied
-        ? "Permission denied"
-        : busyCam
-          ? "Camera in use"
-          : timed
-            ? "Camera timed out"
-            : "Camera failed"
-    );
-  } finally {
-    cameraBusy = false;
   }
+  await stopCamera();
+  const name = String(lastErr?.name || "");
+  const msg = String(lastErr?.message || lastErr || "");
+  const denied =
+    name === "NotAllowedError" ||
+    name === "PermissionDeniedError" ||
+    /permission/i.test(msg);
+  const busyCam =
+    name === "NotReadableError" ||
+    name === "AbortError" ||
+    /in use|busy|readable/i.test(msg);
+  const timed = /timed out/i.test(msg);
+  setCameraUi(
+    false,
+    denied
+      ? "Permission denied"
+      : busyCam
+        ? "Camera in use"
+        : timed
+          ? "Camera timed out"
+          : "Camera failed"
+  );
+  cameraBusy = false;
 }
+
+/** Host WebView poll / Jarvis POST /camera bridge. */
+window.__teSetCamera = (on, seq) => {
+  const n = Number(seq);
+  applyCameraDesired(
+    !!on,
+    Number.isFinite(n) && n > 0 ? n : cameraDesireSeq + 1
+  );
+};
 
 el.cameraBtn?.addEventListener("click", () => {
   if (cameraBusy) return;

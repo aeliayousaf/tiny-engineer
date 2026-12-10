@@ -10,23 +10,28 @@ const execFileAsync = promisify(execFile);
 
 const PS = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
+function Sanitize([string]$s) {
+  if ($null -eq $s) { return '' }
+  # Strip C0 controls — window titles can embed them and break ConvertTo-Json / JSON.parse.
+  return ([regex]::Replace([string]$s, '[\u0000-\u001F\u007F]', ' ')).Trim()
+}
 $cpu = 0
 $cpuName = ''
 $cpuCores = 0
 try {
   $procs = @(Get-CimInstance Win32_Processor)
   $cpu = [math]::Round(($procs | Measure-Object -Property LoadPercentage -Average).Average, 1)
-  $cpuName = [string]($procs[0].Name)
+  $cpuName = Sanitize ([string]($procs[0].Name))
   $cpuCores = [int](($procs | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum)
 } catch {}
 $os = Get-CimInstance Win32_OperatingSystem
-$osName = [string]$os.Caption
+$osName = Sanitize ([string]$os.Caption)
 $memTotal = [int64]$os.TotalVisibleMemorySize * 1024
 $memFree = [int64]$os.FreePhysicalMemory * 1024
 $disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
   [ordered]@{
-    id = [string]$_.DeviceID
-    label = [string]($_.VolumeName)
+    id = Sanitize ([string]$_.DeviceID)
+    label = Sanitize ([string]($_.VolumeName))
     size = [int64]$_.Size
     free = [int64]$_.FreeSpace
   }
@@ -36,10 +41,10 @@ try {
   $nets = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 6 | ForEach-Object {
     $s = Get-NetAdapterStatistics -Name $_.Name -ErrorAction SilentlyContinue
     [ordered]@{
-      name = [string]$_.Name
+      name = Sanitize ([string]$_.Name)
       recv = [int64]($s.ReceivedBytes)
       sent = [int64]($s.SentBytes)
-      link = [string]$_.LinkSpeed
+      link = Sanitize ([string]$_.LinkSpeed)
     }
   })
 } catch {}
@@ -51,10 +56,10 @@ try {
       Sort-Object WorkingSet64 -Descending |
       Select-Object -First 24 |
       ForEach-Object {
-        $title = [string]$_.MainWindowTitle
-        if ($title.Length -gt 72) { $title = $title.Substring(0, 69) + '…' }
+        $title = Sanitize ([string]$_.MainWindowTitle)
+        if ($title.Length -gt 72) { $title = $title.Substring(0, 69) + '...' }
         [ordered]@{
-          name = [string]$_.ProcessName
+          name = Sanitize ([string]$_.ProcessName)
           title = $title
           pid = [int]$_.Id
           mem = [int64]$_.WorkingSet64
@@ -62,19 +67,21 @@ try {
       }
   )
 } catch {}
-[ordered]@{
+# -Depth keeps nested disk/net/app objects; wrap singles so JSON stays arrays.
+$payload = [ordered]@{
   cpu = $cpu
   cpuName = $cpuName
   cpuCores = $cpuCores
   osName = $osName
   memTotal = $memTotal
   memFree = $memFree
-  disks = $disks
-  nets = $nets
-  apps = $apps
-  hostname = $env:COMPUTERNAME
+  disks = @($disks)
+  nets = @($nets)
+  apps = @($apps)
+  hostname = Sanitize ([string]$env:COMPUTERNAME)
   t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-} | ConvertTo-Json -Compress -Depth 6
+}
+($payload | ConvertTo-Json -Compress -Depth 6)
 `.trim();
 
 /** @type {null | object} */
@@ -111,6 +118,18 @@ function fmtRate(bytesPerSec) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
+/** PowerShell ConvertTo-Json may unwrap a 1-element array into an object. */
+function asArray(v) {
+  if (Array.isArray(v)) return v;
+  if (v && typeof v === "object") return [v];
+  return [];
+}
+
+function scrubJsonText(text) {
+  // Last-resort: drop literal control chars that PS still emitted inside strings.
+  return String(text || "").replace(/[\u0000-\u001F\u007F]/g, " ");
+}
+
 async function sampleRaw() {
   // Prefer CIM sample; fall back to Node os for memory if PS fails.
   try {
@@ -119,7 +138,11 @@ async function sampleRaw() {
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PS],
       { windowsHide: true, timeout: 12000, maxBuffer: 2 * 1024 * 1024 }
     );
-    return JSON.parse(String(stdout || "{}"));
+    const raw = JSON.parse(scrubJsonText(stdout));
+    raw.disks = asArray(raw.disks);
+    raw.nets = asArray(raw.nets);
+    raw.apps = asArray(raw.apps);
+    return raw;
   } catch {
     const total = os.totalmem();
     const free = os.freemem();

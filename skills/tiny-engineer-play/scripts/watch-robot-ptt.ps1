@@ -13,7 +13,7 @@ param(
 
   [switch]$NoWakeWord,
 
-  [string]$WakeWord = "Jarviis",
+  [string]$WakeWord = "Hey Jarvis",
 
   [int]$PollSeconds = 8,
 

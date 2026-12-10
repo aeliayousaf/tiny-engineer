@@ -25,6 +25,7 @@ import {
   COMMAND_IDS,
   COMMANDS,
 } from "./commands.mjs";
+// setDashboardCamera imported with emit helpers below
 import { speakToRobot } from "./speak.mjs";
 import {
   WORLD_TOOL_DEFS,
@@ -50,6 +51,7 @@ import {
   emitDebugEvent,
   debugTurnId,
   emitEyesFrameBackground,
+  setDashboardCamera,
 } from "./debug-emit.mjs";
 import {
   capturePrimaryScreenshot,
@@ -93,6 +95,7 @@ When a desktop screenshot is attached, describe the screen contents they asked a
 If the thing they asked about is not in the frame (for example hands or fingers while the camera shows only the desk), say that in one short sentence. Do not narrate the desk, tools, keyboard, or workspace unless they asked about those.
 Do not invent a real name from their face; "Boss" or "you" is fine.
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
+For turn on/off my camera / webcam (dashboard live preview), call the dashboard_camera tool with on true or false. Do not describe what you see and do not take a snapshot for that ask.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
 To play a song/artist on Spotify (play X on Spotify, put on X, play the song X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
 To play or search a video/trailer/teaser/clip on YouTube (open YouTube and play X, play the X trailer, watch X on YouTube), call play_youtube with the search query. play_youtube already opens the browser to YouTube search — do not also call play_spotify for trailers or YouTube asks. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
@@ -136,6 +139,25 @@ const TOOLS = [
           },
         },
         required: ["name"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "dashboard_camera",
+      description:
+        "Turn the Tiny Engineer debug dashboard live camera preview on or off (not a vision snapshot).",
+      parameters: {
+        type: "object",
+        properties: {
+          on: {
+            type: "boolean",
+            description: "true to turn the camera on, false to turn it off",
+          },
+        },
+        required: ["on"],
         additionalProperties: false,
       },
     },
@@ -258,7 +280,7 @@ async function speak(text) {
 }
 
 function looksLikeRobotOrAppAction(text) {
-  return /\b(ring(\s+the)?\s*bell|wave|greet|raise|arms?|hands? up|look (up|down|left|right)|twist|spin|blink|close (your )?eyes|fart|burp|dance|open |launch |start |run )\b/i.test(
+  return /\b(ring(\s+the)?\s*bell|wave|greet|raise|arms?|hands? up|look (up|down|left|right)|twist|spin|blink|close (your )?eyes|fart|burp|dance|open |launch |start |run |turn (on|off).{0,24}(camera|webcam)|(camera|webcam) (on|off))\b/i.test(
     text
   );
 }
@@ -938,6 +960,21 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
         } else {
           result = { ok: false, error: "missing name" };
         }
+      } else if (name === "dashboard_camera") {
+        let on = true;
+        try {
+          const args = JSON.parse(call.function?.arguments || "{}");
+          on = args.on !== false && args.on !== 0;
+        } catch {
+          on = true;
+        }
+        const cam = await setDashboardCamera(on);
+        if (cam.ok) {
+          acted = true;
+          result = { ok: true, on: cam.on ?? on };
+        } else {
+          result = { ok: false, error: cam.error || "camera failed" };
+        }
       } else if (name === "play_spotify") {
         let query = "";
         try {
@@ -1216,6 +1253,7 @@ async function handleMessage(
       looksLikeTakeScreenshot(cleaned) ||
       looksLikeWeatherQuestion(cleaned) ||
       looksLikeSpotifyPlay(cleaned) ||
+      looksLikeYouTubePlay(cleaned) ||
       looksLikeReminderQuestion(cleaned) ||
       looksLikeCalendarQuestion(cleaned) ||
       looksLikeNewsQuestion(cleaned) ||
@@ -1319,13 +1357,29 @@ async function handleMessage(
         turnId,
         stage: "tools",
         status: "start",
-        detail: { tool: matched.id, args: { app: matched.app || null } },
+        detail: {
+          tool: matched.id,
+          args: {
+            app: matched.app || null,
+            cameraOn:
+              matched.cameraOn === undefined ? null : !!matched.cameraOn,
+          },
+        },
       });
     }
     try {
-      const result = await executeVoiceCommand(matched.id, {
-        app: matched.app,
-      });
+      let result = null;
+      if (matched.id === "dashboard_camera") {
+        const cam = await setDashboardCamera(matched.cameraOn !== false);
+        if (!cam.ok) {
+          throw new Error(cam.error || "could not control the camera");
+        }
+        result = cam;
+      } else {
+        result = await executeVoiceCommand(matched.id, {
+          app: matched.app,
+        });
+      }
       let reply = matched.spoken;
       if (matched.id === "open_app" && result?.label) {
         reply = `Opening ${result.label}.`;
@@ -1360,7 +1414,9 @@ async function handleMessage(
       const fail = sanitizeForSpeech(
         matched.id === "open_app"
           ? `I could not open ${matched.app || "that"}.`
-          : e?.message || "That did not work."
+          : matched.id === "dashboard_camera"
+            ? "I could not control the camera."
+            : e?.message || "That did not work."
       );
       process.stdout.write(`robot: ${fail}\n`);
       appendHistory(cleaned, fail, imagePath);

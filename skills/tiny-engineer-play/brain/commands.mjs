@@ -408,6 +408,37 @@ export function isCompoundVoiceRequest(text) {
 }
 
 /**
+ * Match "turn on/off my camera" → dashboard live preview (not a vision snap).
+ * @returns {{ on: boolean, spoken: string } | null}
+ */
+export function matchCameraRequest(text) {
+  if (isCompoundVoiceRequest(text)) return null;
+  const t = String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{Nd}\s']/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!t) return null;
+  if (
+    /\b(turn|switch|put)\s+(?:the\s+|my\s+)?(?:camera|webcam)\s+on\b/.test(t) ||
+    /\b(turn|switch|put)\s+on\b.{0,24}\b(camera|webcam)\b/.test(t) ||
+    /\b(camera|webcam)\s+on\b/.test(t) ||
+    /\benable\b.{0,12}\b(camera|webcam)\b/.test(t)
+  ) {
+    return { on: true, spoken: "Turning on the camera." };
+  }
+  if (
+    /\b(turn|switch|put)\s+(?:the\s+|my\s+)?(?:camera|webcam)\s+off\b/.test(t) ||
+    /\b(turn|switch|put)\s+off\b.{0,24}\b(camera|webcam)\b/.test(t) ||
+    /\b(camera|webcam)\s+off\b/.test(t) ||
+    /\bdisable\b.{0,12}\b(camera|webcam)\b/.test(t)
+  ) {
+    return { on: false, spoken: "Turning off the camera." };
+  }
+  return null;
+}
+
+/**
  * Match "open/launch/start &lt;app&gt;" (any installed program by name).
  * Skips eye phrases ("open your eyes").
  * @returns {{ app: string, spoken: string } | null}
@@ -451,6 +482,15 @@ export function matchOpenAppRequest(text) {
 export function matchVoiceCommand(text) {
   // Multi-ask lines go to the LLM so every tool can run.
   if (isCompoundVoiceRequest(text)) return null;
+
+  const camReq = matchCameraRequest(text);
+  if (camReq) {
+    return {
+      id: "dashboard_camera",
+      spoken: camReq.spoken,
+      cameraOn: camReq.on,
+    };
+  }
 
   const openReq = matchOpenAppRequest(text);
   if (openReq) {

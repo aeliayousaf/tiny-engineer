@@ -12,7 +12,7 @@ param(
 
   [switch]$NoWakeWord,
 
-  [string]$WakeWord = "Jarviis",
+  [string]$WakeWord = "Hey Jarvis",
 
   [switch]$Uninstall
 )
@@ -58,7 +58,7 @@ $sc.Description = "Tiny Engineer global PTT — starts when the robot is online"
 $sc.Save()
 
 Write-Host "Installed autostart: $lnkPath"
-Write-Host "At logon, a watcher waits for the robot, then starts global PTT minimized."
+Write-Host "At logon, a watcher starts the borderless debug dashboard, waits for the robot, then starts global PTT minimized."
 Write-Host "Hotkey: $Hotkey · wake: $(if ($NoWakeWord) { 'off' } else { $WakeWord }) · eyes: $(if ($NoEyes) { 'off' } else { 'on (ChatGPT vision)' })"
 Write-Host "Uninstall: install-global-ptt-autostart.ps1 -Uninstall"
 

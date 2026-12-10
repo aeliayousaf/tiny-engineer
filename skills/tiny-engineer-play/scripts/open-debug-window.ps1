@@ -1000,6 +1000,40 @@ try {
   })
 
   $webview.Source = [Uri]$Url
+
+  # Poll hub camera desired-state and drive the page (SSE alone is easy to miss
+  # on a stale WebView tab; getUserMedia also needs a host-triggered script call).
+  $script:lastCameraSeq = -1
+  $camTimer = New-Object System.Windows.Forms.Timer
+  $camTimer.Interval = 700
+  $camTimer.Add_Tick({
+    try {
+      if (-not $webview -or -not $webview.CoreWebView2) { return }
+      $json = & curl.exe -s --connect-timeout 1 --max-time 1 "http://127.0.0.1:8766/camera" 2>$null
+      if (-not $json) { return }
+      $obj = $json | ConvertFrom-Json
+      $seq = 0
+      try { $seq = [int]$obj.seq } catch { $seq = 0 }
+      if ($seq -le $script:lastCameraSeq) { return }
+      $script:lastCameraSeq = $seq
+      $onLit = if ($obj.on) { "true" } else { "false" }
+      $js = "window.__teSetCamera && window.__teSetCamera($onLit, $seq);"
+      [void]$webview.CoreWebView2.ExecuteScriptAsync($js)
+      if ($obj.on) {
+        try {
+          $form.Show()
+          $form.Activate()
+          $form.BringToFront()
+          [void][TeDbgWin]::ShowWindow($form.Handle, 9)
+        } catch {}
+      }
+    } catch {}
+  })
+  $camTimer.Start()
+  $form.Add_FormClosed({
+    try { $camTimer.Stop(); $camTimer.Dispose() } catch {}
+  })
+
   [System.Windows.Forms.Application]::EnableVisualStyles()
   [System.Windows.Forms.Application]::Run($form)
 } finally {
