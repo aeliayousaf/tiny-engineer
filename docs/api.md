@@ -1013,7 +1013,8 @@ Onboard WS2812 on **GPIO10** (`RGB_LED_PIN`). Byte order is the saved `rgb_order
 
 | Animation | LED color |
 | --- | --- |
-| `typing`, `reading`, `thinking`, `talking`, `waiting`, `welcome`, `ring`, `wakeup` | White (full intensity) |
+| `typing`, `reading`, `thinking`, `talking`, `waiting`, `welcome`, `wakeup` | White (full intensity) |
+| `ring` | Green (full intensity, solid) — success bell; next pose restores white/off/red |
 | `attention`, `error`, `dead` | Red pulse: 500 ms 10%→100%, 500 ms hold 100%, 500 ms 100%→10%, repeat |
 | `abort` | Red (full intensity, solid) |
 | `none`, `sleep` | Off |
@@ -1023,7 +1024,7 @@ Temporary evil eyes (idle prank or long coding stretch; see `eyes_style`) overri
 Transitions take **1 s** with smooth fade in/out (pulse modes start immediately, no enter fade):
 
 - **Off ↔ color** — single 1 s fade (e.g. idle → typing fades in white; ring → `none` fades out).
-- **White ↔ solid red** — fade out to black (500 ms), then fade in to the new color (500 ms).
+- **White ↔ green or solid red** — fade out to black (500 ms), then fade in to the new color (500 ms).
 - **Leaving pulse** — 1 s fade from the current pulse brightness to the new target.
 
 Switching between animations that share the same color (e.g. `typing` → `reading`) does not restart a fade.

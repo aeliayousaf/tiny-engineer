@@ -70,7 +70,8 @@ During normal operation the onboard WS2812 tracks the active animation (not boot
 
 | Animation | LED |
 | --- | --- |
-| `typing`, `reading`, `thinking`, `talking`, `waiting`, `welcome`, `ring`, `wakeup` | White |
+| `typing`, `reading`, `thinking`, `talking`, `waiting`, `welcome`, `wakeup` | White |
+| `ring` | Solid green |
 | `attention`, `error`, `dead` | Pulsing red (10%↔100%, 1.5 s cycle) |
 | `abort` | Solid red |
 | `none`, `sleep` | Off |

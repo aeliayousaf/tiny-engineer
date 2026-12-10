@@ -15,6 +15,7 @@ namespace {
 
 constexpr uint8_t RGB_ANIM_WHITE = 255;
 constexpr uint8_t RGB_ANIM_RED = 255;
+constexpr uint8_t RGB_ANIM_GREEN = 255;
 constexpr uint32_t RGB_TRANSITION_MS = 1000;
 
 // Boot-failure blink codes. The gap is 10x the pause between blinks within a
@@ -121,11 +122,16 @@ void resolveAnimationTarget(AnimationId id, uint8_t& r, uint8_t& g, uint8_t& b) 
     case AnimationId::Talking:
     case AnimationId::Waiting:
     case AnimationId::Welcome:
-    case AnimationId::Ring:
     case AnimationId::Wakeup:
       r = RGB_ANIM_WHITE;
       g = RGB_ANIM_WHITE;
       b = RGB_ANIM_WHITE;
+      break;
+    case AnimationId::Ring:
+      // Success bell (push/commit/PR): solid green, then next pose restores normal.
+      r = 0;
+      g = RGB_ANIM_GREEN;
+      b = 0;
       break;
     case AnimationId::Attention:
     case AnimationId::Error:
