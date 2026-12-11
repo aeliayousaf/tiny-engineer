@@ -25,6 +25,42 @@ import {
 } from "./debug-emit.mjs";
 import { isQuietMode } from "./talk-mode.mjs";
 
+/**
+ * /play wall time includes upload + robot prime before audible PCM. The
+ * dashboard wave used to start at emit and end after envDurMs, so it led the
+ * speaker by ~(playWallMs - playedMs) — worse on long Cursor clips.
+ * EMA of that lead-in delays the next envelope clock (persisted — Cursor
+ * hooks spawn a fresh node per speak).
+ */
+const PLAY_LEAD_FILE = path.join(
+  process.env.APPDATA || os.tmpdir(),
+  "tiny-engineer",
+  "play-lead-in.json"
+);
+function loadPlayLeadInMs() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PLAY_LEAD_FILE, "utf8"));
+    const n = Number(raw?.ms);
+    if (Number.isFinite(n) && n >= 0 && n <= 2500) return n;
+  } catch {
+    /* ignore */
+  }
+  return 500;
+}
+function savePlayLeadInMs(ms) {
+  try {
+    fs.mkdirSync(path.dirname(PLAY_LEAD_FILE), { recursive: true });
+    fs.writeFileSync(
+      PLAY_LEAD_FILE,
+      JSON.stringify({ ms: Math.round(ms), t: Date.now() }),
+      "utf8"
+    );
+  } catch {
+    /* ignore */
+  }
+}
+let playLeadInMs = loadPlayLeadInMs();
+
 /** PCM s16le mono WAV → normalized RMS envelope (0..1) at hopMs steps. */
 function wavTalkEnvelope(wavBuf, hopMs = 40) {
   if (!Buffer.isBuffer(wavBuf) || wavBuf.length < 44) return { levels: [], hopMs };
@@ -425,7 +461,9 @@ async function synthesizeFishAudio(text) {
   if (!key) throw new Error("FISH_API_KEY missing");
   if (!voiceId) throw new Error("FISH_VOICE_ID missing");
 
-  const model = env("FISH_TTS_MODEL", "s3-pro").trim() || "s3-pro";
+  // Default free-tier model; paid models need API credit (FISH_TTS_MODEL=s3-pro).
+  const model =
+    env("FISH_TTS_MODEL", "s2.1-pro-free").trim() || "s2.1-pro-free";
   const spoken = text.slice(0, 2500);
   const characters = [...spoken].length;
   // Rough list-price placeholder; override via FISH_TTS_USD_PER_1K.
@@ -807,7 +845,9 @@ export async function speakToRobot(text, animation = "talking") {
   const ampId = `${turnId || "amp"}-${Date.now().toString(36)}-${process.pid}`;
   try {
     const bodyText = await withSpeakLock(async () => {
-      const ampStartedAt = Date.now();
+      const leadInMs = Math.max(0, Math.min(2500, Math.round(playLeadInMs)));
+      // Future startedAt: dashboard stays flat until audible PCM should begin.
+      const ampStartedAt = Date.now() + leadInMs;
       if (envelope.levels.length) {
         emitTalkAmplitude({
           turnId,
@@ -819,7 +859,21 @@ export async function speakToRobot(text, animation = "talking") {
           startedAt: ampStartedAt,
         }).catch(() => {});
       }
-      return postPlayWithRetry(playUrl, headers, clip);
+      const playT0 = Date.now();
+      const out = await postPlayWithRetry(playUrl, headers, clip);
+      const playWallMs = Date.now() - playT0;
+      let playedMs;
+      try {
+        playedMs = JSON.parse(out || "{}")?.played_ms;
+      } catch {
+        playedMs = undefined;
+      }
+      if (playedMs != null && Number(playedMs) >= 0 && playWallMs > 0) {
+        const measured = Math.max(0, playWallMs - Number(playedMs));
+        playLeadInMs = playLeadInMs * 0.55 + measured * 0.45;
+        savePlayLeadInMs(playLeadInMs);
+      }
+      return out;
     });
     let playedMs;
     try {

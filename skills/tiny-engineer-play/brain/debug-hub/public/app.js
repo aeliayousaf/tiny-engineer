@@ -1528,6 +1528,12 @@ function paintTalkFrame() {
   ensureWaveBars();
   const { levels, hopMs, startedAt } = talkAmp;
   const elapsed = Date.now() - startedAt;
+  // Future startedAt = upload/prime lead-in; stay flat until audio should start.
+  if (elapsed < 0) {
+    setBarsFlat();
+    talkAmpRaf = requestAnimationFrame(paintTalkFrame);
+    return;
+  }
   const idx = Math.min(levels.length - 1, Math.max(0, Math.floor(elapsed / hopMs)));
   if (idx >= levels.length - 1 && elapsed > levels.length * hopMs + 120) {
     talkAmp = { ...talkAmp, playing: false };
