@@ -39,6 +39,7 @@ import {
   playYouTube,
   YOUTUBE_TOOL_DEF,
   looksLikeYouTubePlay,
+  youtubeQueryFromText,
 } from "./youtube.mjs";
 import { PC_STATS_TOOL_DEF, runPcStatsTool } from "./pc-stats.mjs";
 import {
@@ -100,7 +101,7 @@ For physical actions (ring bell, raise hands, look around, twist, blink, close e
 For turn on/off my camera / webcam (dashboard live preview), call the dashboard_camera tool with on true or false. Do not describe what you see and do not take a snapshot for that ask.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
 To play a song/artist on Spotify (play X on Spotify, put on X, play the song X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
-To play or search a video/trailer/teaser/clip on YouTube (play X on YouTube, play the X trailer, watch X on YouTube), call play_youtube with the search query. It plays in the debug dashboard camera panel — do not also call play_spotify for trailers or YouTube asks. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
+To play or search a video/trailer/teaser/clip on YouTube (play X on YouTube, play the X trailer, watch X on YouTube), call play_youtube with the search query. It plays in the debug dashboard camera panel (over the live webcam if that is on) — do not also call play_spotify for trailers or YouTube asks. Always call play_youtube for a new ask; it replaces whatever is in the panel. Never say a video is already playing instead of calling the tool. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
 When the user packs several asks into one sentence (open X and play Y, remind me and what's the weather, ring the bell then open Chrome), call EVERY needed tool in that same turn — multiple tool calls together. Do not stop after the first ask. If open + play is really one media ask (YouTube trailer, Spotify song), prefer the single play_* tool for that service.
 Spoken replies must be ONE short sentence covering all of it (two only if needed). Aim for under ~8 seconds of speech. No long explanations, no filler, no "you might want to check…".
 Be helpful, curious, and a little cheeky. Occasionally call the user Boss.
@@ -1337,6 +1338,68 @@ async function handleMessage(
       if (speakReply) await speak(fail);
       return fail;
     }
+  }
+
+  // Deterministic YouTube — the LLM often says "Playing…" without calling the tool.
+  if (
+    looksLikeYouTubePlay(cleaned) &&
+    !lastAssistantAskedQuestion(history) &&
+    !looksLikeFollowUp(cleaned)
+  ) {
+    const query = youtubeQueryFromText(cleaned) || cleaned;
+    const ytT0 = Date.now();
+    if (turnId) {
+      await emitDebugEvent({
+        turnId,
+        stage: "brain",
+        status: "start",
+        detail: { deterministic: "play_youtube" },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "tools",
+        status: "start",
+        detail: { tool: "play_youtube", args: { query } },
+      });
+    }
+    const result = await playYouTube({ query });
+    const reply = sanitizeForSpeech(
+      result.ok
+        ? result.hint || `Playing ${query} on YouTube.`
+        : result.error || "I could not open that on YouTube."
+    );
+    process.stdout.write(
+      `robot: ${reply}${result.ok ? " [youtube]" : " [youtube-fail]"}\n`
+    );
+    appendHistory(cleaned, reply, imagePath);
+    if (turnId) {
+      await emitDebugEvent({
+        turnId,
+        stage: "tools",
+        status: result.ok ? "end" : "error",
+        ms: Date.now() - ytT0,
+        detail: {
+          tool: "play_youtube",
+          ok: !!result.ok,
+          where: result.where || null,
+          videoId: result.videoId || null,
+        },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "brain",
+        status: "end",
+        ms: Date.now() - ytT0,
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "answer",
+        status: "end",
+        detail: { reply },
+      });
+    }
+    if (speakReply) await speak(reply);
+    return reply;
   }
 
   // Deterministic voice commands (no LLM needed).

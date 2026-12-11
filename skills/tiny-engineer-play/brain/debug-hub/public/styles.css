@@ -2678,6 +2678,11 @@ html[data-theme="mono"] .stage.longest .stage-ms {
   opacity: 1;
 }
 
+/* Keep the stream alive under YouTube for vision grabs, but don't show it. */
+.camera-stage.yt-on > video {
+  opacity: 0 !important;
+}
+
 .camera-idle {
   position: absolute;
   inset: 0;

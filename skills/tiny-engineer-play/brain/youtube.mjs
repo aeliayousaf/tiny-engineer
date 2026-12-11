@@ -172,11 +172,11 @@ export function looksLikeYouTubePlay(text) {
   const t = String(text || "");
   if (!t.trim()) return false;
   if (/\bon\s+youtube\b/i.test(t)) return true;
-  if (/\byoutube\b/i.test(t) && /\b(play|watch|open|search|find|put on)\b/i.test(t)) {
+  if (/\byoutube\b/i.test(t) && /\b(play|watch|open|search|find|put on|show)\b/i.test(t)) {
     return true;
   }
   if (
-    /\b(play|watch|open)\b.{0,60}\b(trailer|teaser|music video|official video|clip)\b/i.test(
+    /\b(play|watch|open|show)\b.{0,60}\b(trailer|teaser|music video|official video|clip)\b/i.test(
       t
     )
   ) {
@@ -188,12 +188,27 @@ export function looksLikeYouTubePlay(text) {
   return false;
 }
 
+/** Strip wake fluff / verbs into a YouTube search query. */
+export function youtubeQueryFromText(text) {
+  let q = String(text || "").trim();
+  q = q.replace(
+    /^(hey[\s,.\-!?]+)?(?:jarvis|jarviis|jarves|jarvey)[\s,.\-!]*/i,
+    ""
+  );
+  q = q.replace(/\b(on\s+)?youtube\b/gi, " ");
+  q = q.replace(/\b(please|now|for me)\b/gi, " ");
+  q = q.replace(/^\s*(can you|could you|would you)\s+/i, "");
+  q = q.replace(/^\s*(play|watch|open|put on|find|search|show)\s+/i, "");
+  q = q.replace(/\s+/g, " ").trim();
+  return q;
+}
+
 export const YOUTUBE_TOOL_DEF = {
   type: "function",
   function: {
     name: "play_youtube",
     description:
-      "Play a YouTube video, trailer, teaser, clip, or music video in the Tiny Engineer debug dashboard camera panel (embedded player). Use this (not Spotify) whenever they say YouTube, trailer, teaser, or watch a video. Falls back to the browser if the dashboard is unavailable.",
+      "Play a YouTube video, trailer, teaser, clip, or music video in the Tiny Engineer debug dashboard camera panel (embedded player, overlays the webcam). Always call this for a new play request — it replaces any current video. Use this (not Spotify) whenever they say YouTube, trailer, teaser, or watch a video. Falls back to the browser if the dashboard is unavailable.",
     parameters: {
       type: "object",
       properties: {

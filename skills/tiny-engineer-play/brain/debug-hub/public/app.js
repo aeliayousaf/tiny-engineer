@@ -798,10 +798,38 @@ function applySnapshot(data) {
   if (data.cameraDesired && typeof data.cameraDesired.on === "boolean") {
     applyCameraDesired(!!data.cameraDesired.on, data.cameraDesired.seq);
   }
+  // After camera sync so a redundant "on" cannot clear a just-applied player.
   if ("youtubePlayer" in data) showYoutubePlayer(data.youtubePlayer);
   if (data.robotVolume) setRobotVolumeUi(data.robotVolume);
   render();
 }
+
+/** WebView can miss SSE — poll hub YouTube state (same idea as camera poll). */
+async function pollYoutubePlayer() {
+  try {
+    const res = await fetch("/youtube", { cache: "no-store" });
+    if (!res.ok) return;
+    const body = await res.json();
+    const player = body?.youtubePlayer || null;
+    const key = player?.videoId
+      ? `${player.videoId}|${player.t || 0}`
+      : "";
+    if (key === youtubePollKey) return;
+    youtubePollKey = key;
+    if (player?.videoId) {
+      if (youtubeActiveId !== player.videoId || el.ytLayer?.hidden) {
+        showYoutubePlayer(player);
+      }
+    } else if (youtubeActiveId) {
+      showYoutubePlayer(null);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+setInterval(() => {
+  pollYoutubePlayer().catch(() => {});
+}, 1000);
 
 function mergeEvent(msg) {
   if (msg.event) {
@@ -2633,6 +2661,7 @@ async function stopCamera() {
 }
 
 let youtubeActiveId = "";
+let youtubePollKey = "";
 
 function showYoutubePlayer(player) {
   const layer = el.ytLayer;
@@ -2641,6 +2670,13 @@ function showYoutubePlayer(player) {
   if (!layer || !frame || !stage) return;
   if (!player?.videoId || !player?.embedUrl) {
     youtubeActiveId = "";
+    youtubePollKey = "";
+    // Unload embed so WebView2 releases media before the next getUserMedia.
+    try {
+      frame.src = "about:blank";
+    } catch {
+      /* ignore */
+    }
     frame.removeAttribute("src");
     layer.hidden = true;
     stage.classList.remove("yt-on");
@@ -2657,13 +2693,22 @@ function showYoutubePlayer(player) {
   }
 }
 
-el.ytClose?.addEventListener("click", async () => {
+async function dismissYoutubePlayer() {
+  const hadYt = Boolean(youtubeActiveId) || Boolean(el.ytLayer && !el.ytLayer.hidden);
   showYoutubePlayer(null);
   try {
     await fetch("/youtube/stop", { method: "POST" });
   } catch {
     /* ignore */
   }
+  // Brief settle after tearing down the embed (WebView2 / exclusive cam).
+  if (hadYt) {
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+el.ytClose?.addEventListener("click", () => {
+  dismissYoutubePlayer().catch(() => {});
 });
 
 /** Still from the live <video> for Jarvis vision while getUserMedia holds the cam. */
@@ -2720,12 +2765,35 @@ let cameraDesireSeq = 0;
 
 function applyCameraDesired(wantOn, seq) {
   const n = Number(seq);
+  const ytShowing =
+    Boolean(youtubeActiveId) || Boolean(el.ytLayer && !el.ytLayer.hidden);
+  // Visual "camera on" means live preview, not stream-under-YouTube.
+  const previewShowing = !!(cameraOn && cameraStream && !ytShowing);
+  const already = wantOn ? previewShowing : !cameraOn && !cameraStream;
   if (Number.isFinite(n) && n > 0) {
-    if (n <= cameraDesireSeq) return;
-    cameraDesireSeq = n;
+    // Only ignore a stale/equal seq when the UI already matches. After a hub
+    // restart, client desireSeq can sit ahead of hub seq and used to drop the
+    // first real "turn camera on".
+    if (n <= cameraDesireSeq && already) return;
+    if (n > cameraDesireSeq) cameraDesireSeq = n;
   }
   if (wantOn) {
-    if (!cameraOn && !cameraBusy) startCamera();
+    // Stream still open under YouTube: voice "camera on" must dismiss the
+    // overlay (same as the Camera button), not treat it as already showing.
+    if (cameraOn && cameraStream && ytShowing) {
+      dismissYoutubePlayer()
+        .catch(() => {})
+        .finally(() => setCameraUi(true));
+      return;
+    }
+    // Already live with preview visible: leave alone (hub re-syncs often).
+    if (cameraOn && cameraStream) return;
+    // Turning on from off — clear YouTube so the preview is visible.
+    dismissYoutubePlayer()
+      .catch(() => {})
+      .finally(() => {
+        if (!cameraBusy) startCamera();
+      });
   } else if (cameraOn || cameraStream) {
     stopCamera();
   }
@@ -2738,8 +2806,22 @@ async function startCamera() {
     return;
   }
   cameraBusy = true;
+  // Voice "turn on camera" after a video must clear the embed first.
+  await dismissYoutubePlayer().catch(() => {});
   if (el.cameraIdle) el.cameraIdle.textContent = "Starting…";
   el.cameraStage?.classList.remove("error");
+  // Drop any half-dead tracks before requesting exclusive access again.
+  if (cameraStream) {
+    for (const track of cameraStream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    cameraStream = null;
+  }
+  if (el.cameraPreview) el.cameraPreview.srcObject = null;
   let lastErr = null;
   // Retry: wake-local may briefly hold the Logi device; WebView2 can flake once.
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -2823,8 +2905,16 @@ window.__teSetCamera = (on, seq) => {
 
 el.cameraBtn?.addEventListener("click", () => {
   if (cameraBusy) return;
-  if (cameraOn) stopCamera();
-  else startCamera();
+  if (cameraOn) {
+    // If YouTube is covering a live preview, first tap returns to the camera.
+    if (el.ytLayer && !el.ytLayer.hidden) {
+      dismissYoutubePlayer()
+        .catch(() => {})
+        .finally(() => setCameraUi(true));
+      return;
+    }
+    stopCamera();
+  } else startCamera();
 });
 
 window.addEventListener("beforeunload", () => {

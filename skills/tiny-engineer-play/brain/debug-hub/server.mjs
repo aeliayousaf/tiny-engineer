@@ -858,6 +858,14 @@ const server = http.createServer(async (req, res) => {
           String(raw.on ?? raw.state ?? "")
         );
       const enabled = off ? false : on;
+      const prevOn = !!cameraDesired.on;
+      // Already off → no-op. Already on → still bump seq so a dead WebView
+      // preview can recover (applyCameraDesired no-ops only if stream is live).
+      if (prevOn === enabled && !enabled) {
+        cameraDesired = { ...cameraDesired, t: Date.now() };
+        send(res, 200, { ok: true, ...cameraDesired, unchanged: true });
+        return;
+      }
       cameraDesired = {
         on: enabled,
         seq: (Number(cameraDesired.seq) || 0) + 1,
