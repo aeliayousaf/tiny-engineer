@@ -771,11 +771,11 @@ button.talk-mode-btn.quiet {
     minmax(0, 1.1fr)
     minmax(0, 1.18fr);
   grid-template-areas:
-    "machine  gauges   hero     camera"
-    "machine  source   hero     camera"
-    "machine  today    hero     spend"
-    "machine  week     timings  log"
-    "machine  spendlog timings  history"
+    "machine  gauges   center   camera"
+    "machine  source   center   camera"
+    "machine  today    center   spend"
+    "machine  week     center   log"
+    "machine  spendlog center   history"
     "machine  wave     wave     history";
   gap: 0.55rem;
   align-items: stretch;
@@ -797,8 +797,15 @@ button.talk-mode-btn.quiet {
 .source-card { grid-area: source; }
 .totals-card { grid-area: today; }
 .week-card { grid-area: week; }
-.hero { grid-area: hero; }
-.timings-card { grid-area: timings; }
+.center-stack {
+  grid-area: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
 .spend-card { grid-area: spend; }
 .log-card { grid-area: log; }
 .camera-card { grid-area: camera; }
@@ -918,8 +925,8 @@ html[data-theme="mono"] .history-total strong {
 }
 
 .spend-graph-legend .lg-fish {
-  background: #38bdf8;
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.55);
+  background: #2dd4bf;
+  box-shadow: 0 0 6px rgba(45, 212, 191, 0.55);
 }
 
 .spend-graph {
@@ -936,6 +943,10 @@ html[data-theme="mono"] .history-total strong {
 
 .spend-graph .sg-el {
   fill: rgba(94, 240, 255, 0.55);
+}
+
+.spend-graph .sg-fish {
+  fill: rgba(45, 212, 191, 0.78);
 }
 
 .spend-graph .sg-dg {
@@ -1634,11 +1645,13 @@ html[data-theme="mono"] .gauge-ring .hud-node {
   font-weight: 600;
 }
 
-/* Hero / center — height tracks pipeline stage count (animated in JS). */
+/* Hero / center — height tracks pipeline stage count (animated in JS).
+   Shares .center-stack with timings; growing hero smoothly shrinks timings. */
 .hero {
   display: flex;
   flex-direction: column;
-  align-self: start;
+  flex: 0 1 auto;
+  align-self: stretch;
   width: 100%;
   min-height: 10.5rem;
   height: auto;
@@ -2405,11 +2418,33 @@ html[data-theme="mono"] .stage.longest .stage-ms {
   display: none;
 }
 
-/* Timing bars */
+/* Timing bars — flex remainder of center column; shrinks as hero grows. */
 .timings-card {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+  flex: 1 1 0;
+  min-height: 6.5rem;
+  max-height: 100%;
+  transition:
+    min-height 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+    max-height 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+    flex-basis 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+    padding 0.45s ease,
+    gap 0.45s ease;
+}
+
+.timings-card.timings-compressed {
+  min-height: 5.25rem;
+  gap: 0.22rem;
+}
+
+.timings-card.timings-compressed .timing-bars {
+  max-height: 28%;
+}
+
+.timings-card.timings-compressed h2 {
+  margin-bottom: 0.1rem;
 }
 
 .timing-bars {
@@ -2701,6 +2736,73 @@ html[data-theme="mono"] .stage.longest .stage-ms {
   background: rgba(94, 240, 255, 0.88);
   box-shadow: 0 0 10px rgba(61, 214, 255, 0.35);
   pointer-events: none;
+}
+
+.yt-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+}
+
+.yt-layer[hidden] {
+  display: none !important;
+}
+
+.yt-layer iframe {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: #000;
+}
+
+.yt-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.45rem;
+  background: rgba(4, 10, 18, 0.92);
+  border-top: 1px solid rgba(61, 214, 255, 0.18);
+}
+
+.yt-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.03em;
+  color: var(--text);
+}
+
+.yt-close {
+  flex: 0 0 auto;
+  padding: 0.18rem 0.5rem;
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: rgba(8, 18, 32, 0.7);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.yt-close:hover {
+  color: var(--text);
+  border-color: rgba(61, 214, 255, 0.45);
+}
+
+.camera-stage.yt-on .camera-idle,
+.camera-stage.yt-on .camera-snap-badge {
+  display: none;
 }
 
 /* Activity strip — full-width equalizer + ambient motion */
@@ -3063,11 +3165,11 @@ html[data-theme="mono"] .turn-chip .cost-total {
   .bento {
     grid-template-columns: minmax(200px, 1fr) minmax(280px, 1.5fr) minmax(180px, 0.95fr);
     grid-template-areas:
-      "machine  hero     camera"
-      "machine  hero     camera"
-      "gauges   hero     spend"
-      "source   timings  log"
-      "today    timings  history"
+      "machine  center   camera"
+      "machine  center   camera"
+      "gauges   center   spend"
+      "source   center   log"
+      "today    center   history"
       "week     wave     history";
   }
   .spendlog-card {
@@ -3086,6 +3188,10 @@ html[data-theme="mono"] .turn-chip .cost-total {
     height: auto;
     min-height: 100dvh;
     overflow: visible;
+  }
+  /* Flatten stack so hero/timings can sit in separate grid cells again. */
+  .center-stack {
+    display: contents;
   }
   .bento {
     height: auto;
@@ -3110,10 +3216,17 @@ html[data-theme="mono"] .turn-chip .cost-total {
     display: flex;
   }
   .hero {
+    grid-area: hero;
     align-self: stretch;
     min-height: 220px;
     max-height: none;
     height: auto;
+  }
+  .timings-card {
+    grid-area: timings;
+    flex: none;
+    min-height: 10rem;
+    max-height: none;
   }
   .hero-body {
     height: 64px;
@@ -3130,6 +3243,9 @@ html[data-theme="mono"] .turn-chip .cost-total {
 }
 
 @media (max-width: 720px) {
+  .center-stack {
+    display: contents;
+  }
   .bento {
     grid-template-columns: 1fr;
     grid-template-areas:
@@ -3146,6 +3262,12 @@ html[data-theme="mono"] .turn-chip .cost-total {
       "week"
       "spendlog"
       "wave";
+  }
+  .hero {
+    grid-area: hero;
+  }
+  .timings-card {
+    grid-area: timings;
   }
   .camera-card {
     min-height: 180px;

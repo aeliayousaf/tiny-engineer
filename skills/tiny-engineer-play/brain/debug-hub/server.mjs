@@ -38,7 +38,7 @@ const HOST = "127.0.0.1";
 const MAX_TURNS = 40;
 const MAX_EVENTS = 2000;
 const BOOT_SPEAK_COOLDOWN_MS = 8_000;
-const BOOT_SPEAK_TEXT = "Starting system core.";
+const BOOT_SPEAK_TEXT = "Welcome Back Sir - All systems are online";
 let lastBootSpeakAt = 0;
 /** @type {{ volume: number, ok: boolean, error?: string, t: number }} */
 let robotVolumeState = { volume: 70, ok: false, t: 0 };
@@ -158,25 +158,31 @@ async function setRobotVolume(volume) {
 }
 
 /** Fire-and-forget robot TTS for the dashboard boot reactor. */
-function speakBootLine(text = BOOT_SPEAK_TEXT) {
+function speakBootLine(text = BOOT_SPEAK_TEXT, { force = false } = {}) {
+  const line = String(text || BOOT_SPEAK_TEXT).trim() || BOOT_SPEAK_TEXT;
   const now = Date.now();
-  if (now - lastBootSpeakAt < BOOT_SPEAK_COOLDOWN_MS) {
-    return { ok: false, skipped: "cooldown" };
+  if (!force && now - lastBootSpeakAt < BOOT_SPEAK_COOLDOWN_MS) {
+    return { ok: false, skipped: "cooldown", text: line };
   }
   if (!fs.existsSync(SPEAK_JS)) {
-    return { ok: false, error: "speak.mjs missing" };
+    return { ok: false, error: "speak.mjs missing", text: line };
   }
   lastBootSpeakAt = now;
   try {
-    const child = spawn(process.execPath, [SPEAK_JS, text, "talking"], {
+    const child = spawn(process.execPath, [SPEAK_JS, line, "talking"], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
+      env: {
+        ...process.env,
+        // Ensure boot line is never treated as Cursor quiet-mode chatter.
+        TINY_ENGINEER_DEBUG_SOURCE: "speak",
+      },
     });
     child.unref();
-    return { ok: true };
+    return { ok: true, text: line };
   } catch (err) {
-    return { ok: false, error: String(err?.message || err) };
+    return { ok: false, error: String(err?.message || err), text: line };
   }
 }
 
@@ -186,6 +192,9 @@ const MIME = {
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
+  ".wav": "audio/wav",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
 };
 
 /** @type {Map<string, object>} */
@@ -203,6 +212,14 @@ let eyesFrame = null;
 let eyesFrameBuf = null;
 /** Desired live camera preview (Jarvis voice / POST /camera). */
 let cameraDesired = { on: false, seq: 0, t: 0 };
+/** Embedded YouTube player in the camera panel (null when stopped). */
+let youtubePlayer = null;
+/**
+ * On-demand still from the live dashboard camera (WebView holds the device,
+ * so ffmpeg dshow cannot open it). Resolved when POST /eyes-frame carries X-Grab-Id.
+ * @type {Map<string, { resolve: (v: any) => void, timer: NodeJS.Timeout }>}
+ */
+const pendingCameraGrabs = new Map();
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
   res.writeHead(status, {
@@ -569,6 +586,7 @@ function snapshot() {
     ttsProviderLabel: ttsProviderLabel(),
     eyesFrame,
     cameraDesired,
+    youtubePlayer,
     robotVolume: robotVolumeState,
   };
 }
@@ -615,6 +633,7 @@ const server = http.createServer(async (req, res) => {
         .trim()
         .toLowerCase();
       const turnId = String(req.headers["x-turn-id"] || "").trim() || null;
+      const grabId = String(req.headers["x-grab-id"] || "").trim() || null;
       const sticky =
         String(req.headers["x-sticky"] || "").trim() === "1" ||
         String(req.headers["x-sticky"] || "").toLowerCase() === "true";
@@ -622,12 +641,23 @@ const server = http.createServer(async (req, res) => {
       eyesFrame = {
         turnId,
         sticky,
+        grabId,
         contentType: ctype.startsWith("image/") ? ctype : "image/jpeg",
         bytes: buf.length,
         t: Date.now(),
         url: `/eyes-frame?t=${Date.now()}`,
       };
       broadcast({ type: "eyesFrame", eyesFrame });
+      if (grabId && pendingCameraGrabs.has(grabId)) {
+        const pending = pendingCameraGrabs.get(grabId);
+        pendingCameraGrabs.delete(grabId);
+        clearTimeout(pending.timer);
+        pending.resolve({
+          ok: true,
+          buf,
+          contentType: eyesFrame.contentType,
+        });
+      }
       send(res, 200, { ok: true, ...eyesFrame });
     } catch (err) {
       send(res, 400, { ok: false, error: String(err?.message || err) });
@@ -646,6 +676,77 @@ const server = http.createServer(async (req, res) => {
       eyesFrameBuf,
       eyesFrame.contentType || "image/jpeg"
     );
+    return;
+  }
+
+  if (req.method === "GET" && p === "/youtube") {
+    send(res, 200, { ok: true, youtubePlayer });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/youtube/play") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const videoId = String(raw.videoId || "")
+        .trim()
+        .match(/^[a-zA-Z0-9_-]{11}$/)?.[0];
+      if (!videoId) {
+        send(res, 400, { ok: false, error: "videoId required (11 chars)" });
+        return;
+      }
+      const title = String(raw.title || "").trim().slice(0, 200) || null;
+      const query = String(raw.query || "").trim().slice(0, 200) || null;
+      const embedUrl =
+        `https://www.youtube.com/embed/${videoId}` +
+        `?autoplay=1&rel=0&modestbranding=1&playsinline=1`;
+      youtubePlayer = {
+        videoId,
+        title,
+        query,
+        embedUrl,
+        t: Date.now(),
+      };
+      broadcast({ type: "youtube", youtubePlayer });
+      send(res, 200, { ok: true, ...youtubePlayer });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && p === "/youtube/stop") {
+    youtubePlayer = null;
+    broadcast({ type: "youtube", youtubePlayer: null });
+    send(res, 200, { ok: true, youtubePlayer: null });
+    return;
+  }
+
+  // Ask the live dashboard WebView for one JPEG from its open camera stream.
+  // Used when the device is busy with getUserMedia (ffmpeg dshow would fail).
+  // Broadcast even if cameraDesired is stale — the WebView only answers when
+  // its local preview is actually running.
+  if (req.method === "POST" && p === "/camera/grab") {
+    const grabId = `grab-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+    const result = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingCameraGrabs.delete(grabId);
+        resolve({ ok: false, error: "timeout" });
+      }, 2800);
+      pendingCameraGrabs.set(grabId, { resolve, timer });
+      broadcast({ type: "cameraGrab", id: grabId, t: Date.now() });
+    });
+    if (!result?.ok || !result.buf) {
+      send(res, 504, {
+        ok: false,
+        error: result?.error || "no_frame",
+        cameraDesired: !!cameraDesired.on,
+      });
+      return;
+    }
+    send(res, 200, result.buf, result.contentType || "image/jpeg");
     return;
   }
 
@@ -684,7 +785,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "POST" && p === "/boot-speak") {
-    send(res, 200, speakBootLine(BOOT_SPEAK_TEXT));
+    const force =
+      url.searchParams.get("force") === "1" ||
+      url.searchParams.get("force") === "true";
+    send(res, 200, speakBootLine(BOOT_SPEAK_TEXT, { force }));
     return;
   }
 

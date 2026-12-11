@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=fish4" />
+    <link rel="stylesheet" href="/styles.css?v=boot-sfx1" />
   </head>
   <body>
     <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
@@ -297,54 +297,55 @@
           <div class="spend" id="totalsWeek">—</div>
         </section>
 
-        <!-- CENTER HERO -->
-        <section class="glass card hero" id="hero">
-          <div class="hero-head">
-            <h2 id="flowTitle">Current turn</h2>
-            <span class="hero-status" id="heroStatus">Idle</span>
-          </div>
-          <div class="hero-body">
-            <div class="core" id="core" aria-hidden="true">
-              <div class="core-ring r1"></div>
-              <div class="core-ring r2"></div>
-              <div class="core-ring r3"></div>
-              <div class="core-orb">
-                <span class="core-ico" id="coreIco">◆</span>
-                <span class="core-name" id="coreName">STANDBY</span>
+        <!-- CENTER: Jarvis turn + stage timings share one column (timings shrinks as turn grows). -->
+        <div class="center-stack" id="centerStack">
+          <section class="glass card hero" id="hero">
+            <div class="hero-head">
+              <h2 id="flowTitle">Current turn</h2>
+              <span class="hero-status" id="heroStatus">Idle</span>
+            </div>
+            <div class="hero-body">
+              <div class="core" id="core" aria-hidden="true">
+                <div class="core-ring r1"></div>
+                <div class="core-ring r2"></div>
+                <div class="core-ring r3"></div>
+                <div class="core-orb">
+                  <span class="core-ico" id="coreIco">◆</span>
+                  <span class="core-name" id="coreName">STANDBY</span>
+                </div>
+              </div>
+              <div class="hero-answer-row">
+                <div class="hero-answer">
+                  <span class="qa-label">Answer / line</span>
+                  <p id="answer">—</p>
+                </div>
+                <div class="hero-total" title="Time until answer is ready (excludes spoken playback)">
+                  <span class="qa-label">Total</span>
+                  <p id="turnTotal">—</p>
+                </div>
               </div>
             </div>
-            <div class="hero-answer-row">
-              <div class="hero-answer">
-                <span class="qa-label">Answer / line</span>
-                <p id="answer">—</p>
-              </div>
-              <div class="hero-total" title="Time until answer is ready (excludes spoken playback)">
-                <span class="qa-label">Total</span>
-                <p id="turnTotal">—</p>
-              </div>
-            </div>
-          </div>
-          <div class="flow" id="flow" aria-label="Pipeline stages"></div>
-          <p class="idle-hint" id="idleHint">
-            Waiting… Hey Jarvis, Cursor hooks, or robot speak will light this up.
-          </p>
-        </section>
+            <div class="flow" id="flow" aria-label="Pipeline stages"></div>
+            <p class="idle-hint" id="idleHint">
+              Waiting… Hey Jarvis, Cursor hooks, or robot speak will light this up.
+            </p>
+          </section>
 
-        <!-- RIGHT -->
-        <section class="glass card timings-card">
-          <h2><span class="ico" aria-hidden="true">▥</span> Stage timings</h2>
-          <div class="timing-bars" id="timingBars"></div>
-          <table class="timings" id="timings">
-            <thead>
-              <tr>
-                <th>Stage</th>
-                <th>Status</th>
-                <th>ms</th>
-              </tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </section>
+          <section class="glass card timings-card" id="timingsCard">
+            <h2><span class="ico" aria-hidden="true">▥</span> Stage timings</h2>
+            <div class="timing-bars" id="timingBars"></div>
+            <table class="timings" id="timings">
+              <thead>
+                <tr>
+                  <th>Stage</th>
+                  <th>Status</th>
+                  <th>ms</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </section>
+        </div>
 
         <section class="glass card camera-card">
           <div class="camera-head">
@@ -365,6 +366,21 @@
             <img id="cameraSnap" class="camera-snap" alt="Jarvis eyes snapshot" />
             <p class="camera-idle" id="cameraIdle">Camera off</p>
             <span class="camera-snap-badge" id="cameraSnapBadge" hidden>Snap</span>
+            <div class="yt-layer" id="ytLayer" hidden>
+              <iframe
+                id="ytFrame"
+                title="YouTube"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowfullscreen
+                referrerpolicy="strict-origin-when-cross-origin"
+              ></iframe>
+              <div class="yt-bar">
+                <span class="yt-title" id="ytTitle">YouTube</span>
+                <button type="button" class="yt-close" id="ytClose" title="Close video">
+                  Close
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -441,6 +457,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js?v=fish4" type="module"></script>
+    <script src="/app.js?v=yt-panel1" type="module"></script>
   </body>
 </html>

@@ -346,6 +346,8 @@ const el = {
   totalsWeek: document.getElementById("totalsWeek"),
   spendLog: document.getElementById("spendLog"),
   timings: document.querySelector("#timings tbody"),
+  timingsCard: document.getElementById("timingsCard"),
+  centerStack: document.getElementById("centerStack"),
   timingBars: document.getElementById("timingBars"),
   log: document.getElementById("log"),
   turnStrip: document.getElementById("turnStrip"),
@@ -378,6 +380,10 @@ const el = {
   cameraBtnLabel: document.getElementById("cameraBtnLabel"),
   cameraStage: document.getElementById("cameraStage"),
   cameraPreview: document.getElementById("cameraPreview"),
+  ytLayer: document.getElementById("ytLayer"),
+  ytFrame: document.getElementById("ytFrame"),
+  ytTitle: document.getElementById("ytTitle"),
+  ytClose: document.getElementById("ytClose"),
   cameraSnap: document.getElementById("cameraSnap"),
   cameraSnapBadge: document.getElementById("cameraSnapBadge"),
   cameraIdle: document.getElementById("cameraIdle"),
@@ -792,6 +798,7 @@ function applySnapshot(data) {
   if (data.cameraDesired && typeof data.cameraDesired.on === "boolean") {
     applyCameraDesired(!!data.cameraDesired.on, data.cameraDesired.seq);
   }
+  if ("youtubePlayer" in data) showYoutubePlayer(data.youtubePlayer);
   if (data.robotVolume) setRobotVolumeUi(data.robotVolume);
   render();
 }
@@ -1096,6 +1103,7 @@ function syncHeroFlowMeta(stageCount) {
   el.hero.dataset.flowRows = String(rows);
 }
 
+const TIMINGS_MIN_PX = 104; // keep Stage timings usable while hero expands
 let heroResizeRaf = 0;
 function scheduleHeroResize() {
   if (!el.hero) return;
@@ -1103,15 +1111,25 @@ function scheduleHeroResize() {
   heroResizeRaf = requestAnimationFrame(() => {
     heroResizeRaf = 0;
     const hero = el.hero;
-    const cell = hero.parentElement;
-    const cap = cell ? cell.clientHeight : window.innerHeight;
+    const stack = el.centerStack || hero.parentElement;
+    const stacked =
+      stack &&
+      stack.classList?.contains("center-stack") &&
+      getComputedStyle(stack).display !== "contents";
+    const stackH = stack ? stack.clientHeight : window.innerHeight;
+    const gap = stacked ? 9 : 0; // ~0.55rem column gap
+    const timingsReserve = stacked ? TIMINGS_MIN_PX + gap : 0;
+    const cap = Math.max(168, stackH - timingsReserve);
     // Natural content height (ignore current max-height clamp).
     const prevMax = hero.style.maxHeight;
     hero.style.maxHeight = "none";
     const natural = Math.ceil(hero.scrollHeight);
     hero.style.maxHeight = prevMax || "";
-    const target = Math.min(Math.max(natural, 168), Math.max(168, cap));
+    const target = Math.min(Math.max(natural, 168), cap);
     const current = Math.round(hero.getBoundingClientRect().height) || target;
+    if (el.timingsCard && stacked) {
+      el.timingsCard.classList.toggle("timings-compressed", target > stackH * 0.62);
+    }
     if (Math.abs(current - target) < 2) {
       hero.style.maxHeight = `${target}px`;
       hero.classList.remove("hero-resizing");
@@ -2161,6 +2179,10 @@ function connect() {
         setTtsProviderUi(msg.ttsProvider, msg.label);
       } else if (msg.type === "camera") {
         applyCameraDesired(!!msg.on, msg.seq);
+      } else if (msg.type === "cameraGrab" && msg.id) {
+        grabLiveCameraFrame(String(msg.id));
+      } else if (msg.type === "youtube") {
+        showYoutubePlayer(msg.youtubePlayer);
       } else if (msg.type === "robotVolume" && msg.robotVolume) {
         setRobotVolumeUi(msg.robotVolume);
       }
@@ -2403,6 +2425,33 @@ fetch("/robot-volume")
   .then((body) => setRobotVolumeUi(body, { force: true }))
   .catch(() => {});
 
+function playBootComputerSound() {
+  // PC speakers only (HTMLAudio in this WebView) — never robot /play.
+  try {
+    const audio = new Audio("/sounds/boot-computer.wav?v=1");
+    audio.preload = "auto";
+    audio.volume = 0.85;
+    audio._teBlocked = false;
+    const tryPlay = () => {
+      const play = audio.play();
+      if (play && typeof play.catch === "function") {
+        play
+          .then(() => {
+            audio._teBlocked = false;
+          })
+          .catch(() => {
+            audio._teBlocked = true;
+          });
+      }
+    };
+    tryPlay();
+    audio._teRetry = tryPlay;
+    return audio;
+  } catch {
+    return null;
+  }
+}
+
 function runBootSequence() {
   const boot = document.getElementById("boot");
   if (!boot) return;
@@ -2414,6 +2463,9 @@ function runBootSequence() {
     boot.remove();
     return;
   }
+
+  // Local PC SFX on the host speakers (not the robot).
+  const bootSfx = playBootComputerSound();
 
   // Robot announces while the reactor boots (hub → speak.mjs → /play).
   fetch("/boot-speak", { method: "POST" }).catch(() => {});
@@ -2432,9 +2484,20 @@ function runBootSequence() {
   let start = 0;
   let finished = false;
 
+  const stopBootSfx = () => {
+    if (!bootSfx) return;
+    try {
+      bootSfx.pause();
+      bootSfx.currentTime = 0;
+    } catch {
+      /* ignore */
+    }
+  };
+
   const finish = () => {
     if (finished) return;
     finished = true;
+    // Let the computer sting finish; only cut it if the user skipped early.
     if (pctEl) pctEl.textContent = "100";
     if (bar) bar.style.width = "100%";
     if (status) status.textContent = lines[lines.length - 1];
@@ -2460,6 +2523,12 @@ function runBootSequence() {
   boot.addEventListener(
     "click",
     () => {
+      // If autoplay was blocked, a click unlocks PC audio — play then skip UI.
+      if (bootSfx?._teBlocked && typeof bootSfx._teRetry === "function") {
+        bootSfx._teRetry();
+      } else {
+        stopBootSfx();
+      }
       finish();
     },
     { once: true }
@@ -2556,6 +2625,82 @@ async function stopCamera() {
   } catch {
     /* ignore */
   }
+  fetch("/camera", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ on: false }),
+  }).catch(() => {});
+}
+
+let youtubeActiveId = "";
+
+function showYoutubePlayer(player) {
+  const layer = el.ytLayer;
+  const frame = el.ytFrame;
+  const stage = el.cameraStage;
+  if (!layer || !frame || !stage) return;
+  if (!player?.videoId || !player?.embedUrl) {
+    youtubeActiveId = "";
+    frame.removeAttribute("src");
+    layer.hidden = true;
+    stage.classList.remove("yt-on");
+    if (el.ytTitle) el.ytTitle.textContent = "YouTube";
+    return;
+  }
+  const label = player.title || player.query || player.videoId;
+  if (el.ytTitle) el.ytTitle.textContent = label;
+  stage.classList.add("yt-on");
+  layer.hidden = false;
+  if (youtubeActiveId !== player.videoId || frame.getAttribute("src") !== player.embedUrl) {
+    youtubeActiveId = player.videoId;
+    frame.src = player.embedUrl;
+  }
+}
+
+el.ytClose?.addEventListener("click", async () => {
+  showYoutubePlayer(null);
+  try {
+    await fetch("/youtube/stop", { method: "POST" });
+  } catch {
+    /* ignore */
+  }
+});
+
+/** Still from the live <video> for Jarvis vision while getUserMedia holds the cam. */
+async function grabLiveCameraFrame(grabId) {
+  const id = String(grabId || "").trim();
+  if (!id) return;
+  const video = el.cameraPreview;
+  if (!cameraOn || !video || video.readyState < 2) return;
+  try {
+    const w = video.videoWidth || 640;
+    const h = video.videoHeight || 480;
+    if (w < 16 || h < 16) return;
+    const canvas = document.createElement("canvas");
+    // Keep vision uploads snappy — fingers/shirt don't need full HD.
+    const maxW = 960;
+    const scale = w > maxW ? maxW / w : 1;
+    canvas.width = Math.round(w * scale);
+    canvas.height = Math.round(h * scale);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob((b) => resolve(b), "image/jpeg", 0.82)
+    );
+    if (!blob || blob.size < 200) return;
+    await fetch("/eyes-frame", {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/jpeg",
+        "X-Grab-Id": id,
+        "X-Sticky": "1",
+      },
+      body: blob,
+    });
+  } catch {
+    /* hub grab times out; PTT falls back to ffmpeg */
+  }
 }
 
 function withTimeout(promise, ms, label) {
@@ -2630,6 +2775,12 @@ async function startCamera() {
       } catch {
         /* ignore */
       }
+      // Keep hub cameraDesired in sync so Jarvis/PTT know the preview owns the cam.
+      fetch("/camera", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ on: true }),
+      }).catch(() => {});
       cameraBusy = false;
       return;
     } catch (err) {

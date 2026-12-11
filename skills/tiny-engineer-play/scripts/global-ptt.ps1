@@ -313,7 +313,7 @@ function Start-WakeListener {
   Remove-Item -LiteralPath $script:wakeOut, $script:wakeErr, $script:wakeSignal -Force -ErrorAction SilentlyContinue
 
   $pref = if ($script:AudioDevice) { $script:AudioDevice } else { "Logi" }
-  # 0.5 + STT confirm in wake-local.py — bare "Jarvis" is rejected.
+  # Local hey_jarvis model (instant beep) — bare "Jarvis" rarely scores.
   $argLine = "-u `"$wakeLocalPy`" `"$pref`" 0.5 `"$($script:wakeSignal)`""
   $script:wakeProc = Start-Process -FilePath $pyExe `
     -ArgumentList $argLine `
@@ -473,8 +473,52 @@ function Test-NeedsEyes([string]$Text) {
   ))
 }
 
+function Test-DashboardCameraOn {
+  try {
+    $cam = Invoke-RestMethod -Uri "http://127.0.0.1:8766/camera" -TimeoutSec 1
+    return [bool]$cam.on
+  } catch {
+    return $false
+  }
+}
+
+# When the debug dashboard holds the webcam (getUserMedia), ffmpeg cannot open it.
+# Ask the WebView to JPEG the live <video> and return the bytes.
+function Get-DashboardCameraFrame([string]$OutPath) {
+  try {
+    $outDir = Split-Path -Parent $OutPath
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
+      New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    }
+    # Always try — WebView answers only if its preview is actually running.
+    Invoke-WebRequest -Uri "http://127.0.0.1:8766/camera/grab" -Method POST `
+      -TimeoutSec 4 -OutFile $OutPath -UseBasicParsing | Out-Null
+    $len = 0
+    if (Test-Path -LiteralPath $OutPath) {
+      $len = (Get-Item -LiteralPath $OutPath).Length
+    }
+    if ($len -gt 1000) {
+      return $OutPath
+    }
+  } catch {
+    Write-PttLog ("dashboard camera grab failed: " + $_.Exception.Message)
+  }
+  return $null
+}
+
 function Start-EyeCaptureAsync {
   $out = Join-Path $env:TEMP ("te-eye-{0:yyyyMMdd-HHmmss-fff}.jpg" -f (Get-Date))
+  # Prefer a live dashboard still when the preview owns the device.
+  if (Test-DashboardCameraOn) {
+    return @{
+      Proc       = $null
+      OutPath    = $out
+      OutLog     = $null
+      Err        = $null
+      Started    = Get-Date
+      Dashboard  = $true
+    }
+  }
   $err = Join-Path $env:TEMP ("te-eye-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
   $outLog = Join-Path $env:TEMP ("te-eye-out-{0}.txt" -f [guid]::NewGuid().ToString("n"))
   # Single argument string — array ArgumentList breaks -Device names with spaces.
@@ -487,17 +531,23 @@ function Start-EyeCaptureAsync {
     -RedirectStandardOutput $outLog `
     -RedirectStandardError $err
   return @{
-    Proc    = $p
-    OutPath = $out
-    OutLog  = $outLog
-    Err     = $err
-    Started = Get-Date
+    Proc       = $p
+    OutPath    = $out
+    OutLog     = $outLog
+    Err        = $err
+    Started    = Get-Date
+    Dashboard  = $false
   }
 }
 
 function Complete-EyeCapture($Job, [int]$TimeoutMs = 5000) {
   if (-not $Job) { return $null }
   try {
+    if ($Job.Dashboard) {
+      $got = Get-DashboardCameraFrame -OutPath $Job.OutPath
+      if ($got) { return $got }
+      return $null
+    }
     if ($Job.Proc -and -not $Job.Proc.HasExited) {
       if (-not $Job.Proc.WaitForExit($TimeoutMs)) {
         try { Stop-Process -Id $Job.Proc.Id -Force -ErrorAction SilentlyContinue } catch {}
@@ -507,8 +557,13 @@ function Complete-EyeCapture($Job, [int]$TimeoutMs = 5000) {
     if ((Test-Path -LiteralPath $Job.OutPath) -and ((Get-Item -LiteralPath $Job.OutPath).Length -gt 1000)) {
       return $Job.OutPath
     }
+    # ffmpeg often fails while the dashboard preview holds the device — last chance.
+    $got = Get-DashboardCameraFrame -OutPath $Job.OutPath
+    if ($got) { return $got }
   } finally {
-    Remove-Item -LiteralPath @($Job.OutLog, $Job.Err) -Force -ErrorAction SilentlyContinue
+    if ($Job.OutLog -or $Job.Err) {
+      Remove-Item -LiteralPath @($Job.OutLog, $Job.Err) -Force -ErrorAction SilentlyContinue
+    }
   }
   return $null
 }
@@ -520,7 +575,10 @@ function Stop-EyeCaptureAsync($Job) {
       Stop-Process -Id $Job.Proc.Id -Force -ErrorAction SilentlyContinue
     }
   } catch {}
-  Remove-Item -LiteralPath @($Job.OutPath, $Job.OutLog, $Job.Err) -Force -ErrorAction SilentlyContinue
+  $cleanup = @($Job.OutPath)
+  if ($Job.OutLog) { $cleanup += $Job.OutLog }
+  if ($Job.Err) { $cleanup += $Job.Err }
+  Remove-Item -LiteralPath $cleanup -Force -ErrorAction SilentlyContinue
 }
 
 function Invoke-BrainTurn {
@@ -551,14 +609,21 @@ function Invoke-BrainTurn {
       if ($TurnId) { Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "start" }
       $capErr = Join-Path $env:TEMP ("te-gptt-cap-err-{0}.txt" -f [guid]::NewGuid().ToString("n"))
       try {
-        if ($script:VideoDevice) {
-          $jpgOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:captureScript -Device $script:VideoDevice 2>$capErr
-        } else {
-          $jpgOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:captureScript 2>$capErr
-        }
-        if ($LASTEXITCODE -eq 0) {
-          $jpg = ($jpgOut | Where-Object { $_ -match '\.jpe?g$' } | Select-Object -Last 1)
+        # Live dashboard preview owns the device — grab from WebView first.
+        $dashJpg = Join-Path $env:TEMP ("te-eye-dash-{0:yyyyMMdd-HHmmss-fff}.jpg" -f (Get-Date))
+        $jpg = Get-DashboardCameraFrame -OutPath $dashJpg
+        if ($jpg) {
           $ownsJpg = $true
+        } else {
+          if ($script:VideoDevice) {
+            $jpgOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:captureScript -Device $script:VideoDevice 2>$capErr
+          } else {
+            $jpgOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:captureScript 2>$capErr
+          }
+          if ($LASTEXITCODE -eq 0) {
+            $jpg = ($jpgOut | Where-Object { $_ -match '\.jpe?g$' } | Select-Object -Last 1)
+            $ownsJpg = $true
+          }
         }
       } finally {
         Remove-Item -LiteralPath $capErr -Force -ErrorAction SilentlyContinue
@@ -574,6 +639,7 @@ function Invoke-BrainTurn {
         if ($TurnId) {
           Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "error" -Detail @{ error = "webcam unavailable" }
         }
+        Invoke-Speak "I couldn't see — turn the dashboard camera toward your hands, or free the webcam."
         & node.exe $script:chatJs @chatArgs $Transcript
       }
     } else {
