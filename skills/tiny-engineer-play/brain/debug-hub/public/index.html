@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=boot-sfx1" />
+    <link rel="stylesheet" href="/styles.css?v=hero-vert2" />
   </head>
   <body>
     <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
@@ -163,6 +163,13 @@
           </button>
           <button type="button" id="resetSpendBtn" title="Reset today/week totals">
             <span class="btn-ico" aria-hidden="true">↺</span> Totals
+          </button>
+          <button
+            type="button"
+            id="rebootBtn"
+            title="Shut down hub + window and relaunch (hard restart)"
+          >
+            <span class="btn-ico" aria-hidden="true">⏻</span> Reboot
           </button>
         </div>
       </header>
@@ -437,12 +444,14 @@
           <div class="spend-graph-wrap">
             <div class="spend-graph-head">
               <span class="qa-label">30-day spend</span>
-              <span class="spend-graph-legend">
-                <i class="lg-gpt"></i> GPT
-                <i class="lg-dg"></i> Deepgram
-                <i class="lg-el"></i> ElevenLabs
-                <i class="lg-fish"></i> Fish
-              </span>
+              <strong class="spend-graph-totals" id="spendGraphTotals"></strong>
+            </div>
+            <div class="spend-graph-legend" aria-hidden="true">
+              <span><i class="lg-gpt"></i> GPT</span>
+              <span><i class="lg-dg"></i> Deepgram</span>
+              <span><i class="lg-el"></i> ElevenLabs</span>
+              <span><i class="lg-oai"></i> OpenAI</span>
+              <span><i class="lg-fish"></i> Fish</span>
             </div>
             <svg
               class="spend-graph"
@@ -457,6 +466,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js?v=yt-dbg2" type="module"></script>
+    <script src="/app.js?v=spend-graph2" type="module"></script>
   </body>
 </html>

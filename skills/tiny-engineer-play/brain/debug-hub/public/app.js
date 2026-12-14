@@ -325,6 +325,8 @@ let followLive = true;
 let recentEvents = [];
 /** @type {any} */
 let ledger = null;
+/** Soft daily ChatGPT token budget for the GPT tok ring (from hub env). */
+let openaiTokenBudget = 500_000;
 /** @type {any} */
 let elevenlabsQuota = null;
 
@@ -355,8 +357,10 @@ const el = {
   historyTotal: document.getElementById("historyTotal"),
   spendGraph: document.getElementById("spendGraph"),
   spendGraphAxis: document.getElementById("spendGraphAxis"),
+  spendGraphTotals: document.getElementById("spendGraphTotals"),
   clearBtn: document.getElementById("clearBtn"),
   resetSpendBtn: document.getElementById("resetSpendBtn"),
+  rebootBtn: document.getElementById("rebootBtn"),
   themeBtn: document.getElementById("themeBtn"),
   talkModeBtn: document.getElementById("talkModeBtn"),
   talkModeLabel: document.getElementById("talkModeLabel"),
@@ -787,6 +791,10 @@ function applySnapshot(data) {
   }
   recentEvents = data.recentEvents || [];
   if (data.ledger) ledger = data.ledger;
+  if (data.openaiTokenBudget != null) {
+    const n = Number(data.openaiTokenBudget);
+    if (Number.isFinite(n) && n > 0) openaiTokenBudget = n;
+  }
   if (data.elevenlabsQuota) elevenlabsQuota = data.elevenlabsQuota;
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
@@ -1144,9 +1152,17 @@ function scheduleHeroResize() {
       stack &&
       stack.classList?.contains("center-stack") &&
       getComputedStyle(stack).display !== "contents";
-    const stackH = stack ? stack.clientHeight : window.innerHeight;
-    const gap = stacked ? 9 : 0; // ~0.55rem column gap
-    const timingsReserve = stacked ? TIMINGS_MIN_PX + gap : 0;
+    // Vertical / flattened grid uses display:contents — grid rows own height.
+    // Clear any JS clamp so CSS minmax(0, fr) can shrink the cell.
+    if (!stacked) {
+      hero.style.maxHeight = "";
+      hero.classList.remove("hero-resizing");
+      el.timingsCard?.classList.remove("timings-compressed");
+      return;
+    }
+    const stackH = stack.clientHeight || window.innerHeight;
+    const gap = 9; // ~0.55rem column gap
+    const timingsReserve = TIMINGS_MIN_PX + gap;
     const cap = Math.max(168, stackH - timingsReserve);
     // Natural content height (ignore current max-height clamp).
     const prevMax = hero.style.maxHeight;
@@ -1155,7 +1171,7 @@ function scheduleHeroResize() {
     hero.style.maxHeight = prevMax || "";
     const target = Math.min(Math.max(natural, 168), cap);
     const current = Math.round(hero.getBoundingClientRect().height) || target;
-    if (el.timingsCard && stacked) {
+    if (el.timingsCard) {
       el.timingsCard.classList.toggle("timings-compressed", target > stackH * 0.62);
     }
     if (Math.abs(current - target) < 2) {
@@ -1338,11 +1354,26 @@ function renderGauges(turn) {
   const tok =
     turn?.spend?.chatgpt?.total_tokens ??
     ledger?.today?.chatgpt?.total_tokens;
+  // OpenAI has no prepaid "tokens left" wallet on a normal API key (unlike
+  // ElevenLabs). The number is today's real usage from chat `usage` totals;
+  // the ring is vs a soft daily budget (hub OPENAI_DAILY_TOKEN_BUDGET).
+  const tokCap = Math.max(
+    1,
+    Number(openaiTokenBudget) > 0 ? Number(openaiTokenBudget) : 500_000
+  );
+  const tokN = tok != null ? Number(tok) : null;
   setGauge(
     "tokens",
-    tok != null ? Math.min(1, Number(tok) / 8000) : 0,
-    tok != null ? fmtCompact(tok) : "—"
+    tokN != null ? Math.min(1, tokN / tokCap) : 0,
+    tokN != null ? fmtCompact(tokN) : "—"
   );
+  const tokGauge = document.querySelector('.gauge[data-gauge="tokens"]');
+  if (tokGauge) {
+    tokGauge.title =
+      tokN != null
+        ? `ChatGPT today · ${fmtInt(tokN)} tokens (API usage) · ring vs ${fmtCompact(tokCap)} daily budget`
+        : `ChatGPT tokens today · ring vs ${fmtCompact(tokCap)} daily budget`;
+  }
 
   // Voice gauge follows active TTS voice (EL quota / Fable today).
   // ChatGPT tokens stay on the middle gauge. Deepgram is STT-only.
@@ -1874,6 +1905,34 @@ function dayDeepgramUsd(d) {
   );
 }
 
+function dayTtsUsd(d) {
+  return (
+    Math.max(0, Number(d?.elevenUsd) || 0) +
+    Math.max(0, Number(d?.fishTtsUsd) || 0) +
+    Math.max(0, Number(d?.openaiTtsUsd) || 0) +
+    Math.max(0, Number(d?.deepgramTtsUsd) || 0) +
+    Math.max(0, Number(d?.deepgramSttUsd) || 0)
+  );
+}
+
+function dayPartsUsd(d) {
+  return {
+    gpt: Math.max(0, Number(d?.chatgptUsd) || 0),
+    elu: Math.max(0, Number(d?.elevenUsd) || 0),
+    fish: Math.max(0, Number(d?.fishTtsUsd) || 0),
+    oai: Math.max(0, Number(d?.openaiTtsUsd) || 0),
+    dg: dayDeepgramUsd(d),
+    total: Math.max(0, Number(d?.totalUsd) || 0),
+  };
+}
+
+/** Sqrt scale so a $1.50 peak does not hide $0.01 days. */
+function spendVisual(v, max) {
+  const m = Math.max(0.0001, Number(max) || 0.0001);
+  const n = Math.max(0, Number(v) || 0);
+  return Math.sqrt(n) / Math.sqrt(m);
+}
+
 function renderSpendGraph() {
   const svg = el.spendGraph;
   if (!svg) return;
@@ -1886,6 +1945,27 @@ function renderSpendGraph() {
   const padB = 4;
   const innerW = W - padL - padR;
   const innerH = H - padT - padB;
+  const MIN_SEG = 2.2; // px — keep small spend days readable
+  const MIN_DAY = 4;
+
+  if (el.spendGraphTotals) {
+    if (!series.length) {
+      el.spendGraphTotals.textContent = "";
+    } else {
+      const gptSum = series.reduce(
+        (s, d) => s + (Number(d.chatgptUsd) || 0),
+        0
+      );
+      const ttsSum = series.reduce((s, d) => s + dayTtsUsd(d), 0);
+      const allSum = series.reduce((s, d) => s + (Number(d.totalUsd) || 0), 0);
+      el.spendGraphTotals.textContent =
+        `GPT ${fmtUsd(gptSum)} · TTS ${fmtUsd(ttsSum)} · Σ ${fmtUsd(allSum)}`;
+      el.spendGraphTotals.title =
+        `Last ${series.length} days · ChatGPT ${fmtUsd(gptSum)} · ` +
+        `TTS (ElevenLabs + Fish + OpenAI + Deepgram) ${fmtUsd(ttsSum)} · ` +
+        `all ${fmtUsd(allSum)}`;
+    }
+  }
 
   if (!series.length) {
     svg.innerHTML = "";
@@ -1895,20 +1975,14 @@ function renderSpendGraph() {
 
   const max = Math.max(
     0.0001,
-    ...series.map((d) =>
-      Math.max(
-        Number(d.totalUsd) || 0,
-        Number(d.chatgptUsd) || 0,
-        Number(d.elevenUsd) || 0,
-        dayDeepgramUsd(d),
-        Number(d.openaiTtsUsd) || 0,
-        Number(d.fishTtsUsd) || 0
-      )
-    )
+    ...series.map((d) => {
+      const p = dayPartsUsd(d);
+      return Math.max(p.total, p.gpt, p.elu, p.fish, p.oai, p.dg);
+    })
   );
   const n = series.length;
-  const gap = 1.5;
-  const barW = Math.max(2, (innerW - gap * (n - 1)) / n);
+  const gap = 1.2;
+  const barW = Math.max(2.5, (innerW - gap * (n - 1)) / n);
 
   const parts = [];
   parts.push(
@@ -1917,56 +1991,61 @@ function renderSpendGraph() {
 
   series.forEach((d, i) => {
     const x = padL + i * (barW + gap);
-    const gpt = Math.max(0, Number(d.chatgptUsd) || 0);
-    const elu = Math.max(0, Number(d.elevenUsd) || 0);
-    const fish = Math.max(0, Number(d.fishTtsUsd) || 0);
-    const oai = Math.max(0, Number(d.openaiTtsUsd) || 0);
-    const dg = dayDeepgramUsd(d);
-    const gptH = (gpt / max) * innerH;
-    const elH = (elu / max) * innerH;
-    const fishH = (fish / max) * innerH;
-    const dgH = (dg / max) * innerH;
-    // Stack: ElevenLabs → Fish → Deepgram → GPT (top).
-    const yEl = H - padB - elH;
-    const yFish = yEl - fishH;
-    const yDg = yFish - dgH;
-    const yGpt = yDg - gptH;
+    const { gpt, elu, fish, oai, dg, total } = dayPartsUsd(d);
+    const raw = [
+      { cls: "sg-el", v: elu },
+      { cls: "sg-oai", v: oai },
+      { cls: "sg-fish", v: fish },
+      { cls: "sg-dg", v: dg },
+      { cls: "sg-gpt", v: gpt },
+    ];
+    const active = raw.filter((s) => s.v > 0);
     const title =
-      `${d.day}: total ${fmtUsd(d.totalUsd)}` +
-      ` (GPT ${fmtUsd(gpt)} · DG ${fmtUsd(dg)} · EL ${fmtUsd(elu)}` +
-      ` · Fish ${fmtUsd(fish)} · Fable ${fmtUsd(oai)})`;
-    if (elH > 0.3) {
-      parts.push(
-        `<rect class="sg-el" x="${x.toFixed(2)}" y="${yEl.toFixed(2)}" width="${barW.toFixed(2)}" height="${elH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
-      );
-    }
-    if (fishH > 0.3) {
-      parts.push(
-        `<rect class="sg-fish" x="${x.toFixed(2)}" y="${yFish.toFixed(2)}" width="${barW.toFixed(2)}" height="${fishH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
-      );
-    }
-    if (dgH > 0.3) {
-      parts.push(
-        `<rect class="sg-dg" x="${x.toFixed(2)}" y="${yDg.toFixed(2)}" width="${barW.toFixed(2)}" height="${dgH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
-      );
-    }
-    if (gptH > 0.3) {
-      parts.push(
-        `<rect class="sg-gpt" x="${x.toFixed(2)}" y="${yGpt.toFixed(2)}" width="${barW.toFixed(2)}" height="${gptH.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
-      );
-    }
-    if (gptH + elH + fishH + dgH < 0.3) {
+      `${d.label || d.day}: total ${fmtUsd(total)}` +
+      ` · GPT ${fmtUsd(gpt)} · TTS ${fmtUsd(dayTtsUsd(d))}` +
+      ` (EL ${fmtUsd(elu)} · Fish ${fmtUsd(fish)} · OAI ${fmtUsd(oai)} · DG ${fmtUsd(dg)})`;
+
+    if (!active.length) {
       parts.push(
         `<rect class="sg-empty" x="${x.toFixed(2)}" y="${(H - padB - 1).toFixed(2)}" width="${barW.toFixed(2)}" height="1"><title>${escapeHtml(title)}</title></rect>`
       );
+      return;
     }
+
+    // Proportional stack with a floor so tiny days stay visible under a big peak.
+    let heights = active.map((s) => spendVisual(s.v, max) * innerH);
+    let sumH = heights.reduce((a, b) => a + b, 0);
+    if (sumH < MIN_DAY) {
+      const scale = MIN_DAY / Math.max(sumH, 0.001);
+      heights = heights.map((h) => h * scale);
+      sumH = MIN_DAY;
+    }
+    heights = heights.map((h) => Math.max(h, MIN_SEG));
+    // Re-fit if floors pushed the stack past the plot.
+    sumH = heights.reduce((a, b) => a + b, 0);
+    if (sumH > innerH) {
+      const scale = innerH / sumH;
+      heights = heights.map((h) => h * scale);
+    }
+
+    let y = H - padB;
+    active.forEach((s, idx) => {
+      const h = heights[idx];
+      y -= h;
+      parts.push(
+        `<rect class="${s.cls}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barW.toFixed(2)}" height="${h.toFixed(2)}"><title>${escapeHtml(title)}</title></rect>`
+      );
+    });
   });
 
-  // Total line
+  // Total line (same sqrt scale as bars).
   const pts = series
     .map((d, i) => {
       const x = padL + i * (barW + gap) + barW / 2;
-      const y = H - padB - ((Number(d.totalUsd) || 0) / max) * innerH;
+      const t = Number(d.totalUsd) || 0;
+      let h = spendVisual(t, max) * innerH;
+      if (t > 0 && h < MIN_DAY) h = MIN_DAY;
+      const y = H - padB - h;
       return `${x.toFixed(2)},${y.toFixed(2)}`;
     })
     .join(" ");
@@ -1982,9 +2061,10 @@ function renderSpendGraph() {
       (a, d) => (Number(d.totalUsd) > Number(a.totalUsd) ? d : a),
       series[0]
     );
+    const spendDays = series.filter((d) => (Number(d.totalUsd) || 0) > 0).length;
     el.spendGraphAxis.innerHTML =
       `<span>${escapeHtml(first)}</span>` +
-      `<span>peak ${escapeHtml(peak?.day || "")} · ${escapeHtml(fmtUsd(peak?.totalUsd || 0))}</span>` +
+      `<span>${spendDays} day${spendDays === 1 ? "" : "s"} · peak ${escapeHtml(peak?.label || "")} ${escapeHtml(fmtUsd(peak?.totalUsd || 0))}</span>` +
       `<span>${escapeHtml(last)}</span>`;
   }
 }
@@ -2286,6 +2366,41 @@ el.resetSpendBtn?.addEventListener("click", async () => {
   if (body.ledger) ledger = body.ledger;
   renderTotals();
   renderStrip();
+});
+
+el.rebootBtn?.addEventListener("click", async () => {
+  if (el.rebootBtn.disabled) return;
+  el.rebootBtn.disabled = true;
+  el.rebootBtn.classList.add("busy");
+  if (el.conn) {
+    el.conn.textContent = "Rebooting…";
+    el.conn.classList.remove("ok", "bad");
+  }
+  try {
+    await fetch("/reboot", { method: "POST" });
+  } catch {
+    /* hub dies mid-request — expected */
+  }
+  // Window is usually killed + relaunched by -Restart. If this page survives
+  // (browser tab), poll until the hub is back then hard-reload.
+  for (let i = 0; i < 50; i++) {
+    await new Promise((r) => setTimeout(r, 400));
+    try {
+      const res = await fetch(`/?_reboot=${Date.now()}`, { cache: "no-store" });
+      if (res.ok) {
+        location.reload();
+        return;
+      }
+    } catch {
+      /* still down */
+    }
+  }
+  el.rebootBtn.disabled = false;
+  el.rebootBtn.classList.remove("busy");
+  if (el.conn) {
+    el.conn.textContent = "Reboot timed out";
+    el.conn.classList.add("bad");
+  }
 });
 
 const THEME_KEY = "te-debug-theme";

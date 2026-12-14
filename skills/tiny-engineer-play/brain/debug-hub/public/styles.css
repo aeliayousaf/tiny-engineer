@@ -541,11 +541,14 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0.55rem 0.75rem;
   padding: 0.45rem 0.9rem;
   margin-bottom: 0.55rem;
   flex: 0 0 auto;
   width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .brand {
@@ -593,8 +596,12 @@ h1 .ver {
 
 .top-right {
   display: flex;
-  gap: 0.55rem;
+  flex-wrap: wrap;
+  gap: 0.45rem;
   align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .opacity-ctl {
@@ -683,6 +690,12 @@ button {
 button:hover {
   border-color: var(--accent);
   box-shadow: 0 0 14px rgba(61, 214, 255, 0.2);
+}
+
+button#rebootBtn.busy,
+button#rebootBtn:disabled {
+  opacity: 0.65;
+  pointer-events: none;
 }
 
 button.talk-mode-btn.quiet {
@@ -889,17 +902,37 @@ html[data-theme="mono"] .history-total strong {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  margin-bottom: 0.25rem;
+  margin-bottom: 0.2rem;
+}
+
+.spend-graph-totals {
+  font-size: 0.62rem;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 70%;
 }
 
 .spend-graph-legend {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.35rem;
-  font-size: 0.58rem;
+  gap: 0.35rem 0.55rem;
+  margin-bottom: 0.2rem;
+  font-size: 0.52rem;
   color: var(--muted);
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+
+.spend-graph-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
 }
 
 .spend-graph-legend i {
@@ -922,6 +955,11 @@ html[data-theme="mono"] .history-total strong {
 .spend-graph-legend .lg-dg {
   background: var(--gauge-dg, #a78bfa);
   box-shadow: 0 0 6px rgba(167, 139, 250, 0.55);
+}
+
+.spend-graph-legend .lg-oai {
+  background: #fb923c;
+  box-shadow: 0 0 6px rgba(251, 146, 60, 0.5);
 }
 
 .spend-graph-legend .lg-fish {
@@ -947,6 +985,10 @@ html[data-theme="mono"] .history-total strong {
 
 .spend-graph .sg-fish {
   fill: rgba(45, 212, 191, 0.78);
+}
+
+.spend-graph .sg-oai {
+  fill: rgba(251, 146, 60, 0.78);
 }
 
 .spend-graph .sg-dg {
@@ -2654,7 +2696,9 @@ html[data-theme="mono"] .stage.longest .stage-ms {
 .camera-stage {
   position: relative;
   flex: 1 1 auto;
-  min-height: 0;
+  /* Video is position:absolute — without a floor the stage collapses when the
+     grid row is content-sized (narrow / vertical stack). */
+  min-height: 140px;
   border-radius: calc(var(--radius) - 4px);
   overflow: hidden;
   background: rgba(4, 10, 18, 0.72);
@@ -3182,27 +3226,57 @@ html[data-theme="mono"] .turn-chip .cost-total {
   }
 }
 
-@media (max-width: 1100px) {
+/* Tall / narrow: still locked to the window — never page-scroll. Cards share
+   fractional rows; only inner panes (log, history, machine apps) scroll. */
+@media (max-width: 1100px), (max-height: 720px), (orientation: portrait) {
   html,
   body {
-    overflow: auto;
+    overflow: hidden;
+    height: 100%;
   }
   .app {
-    position: relative;
-    inset: auto;
+    position: fixed;
+    inset: 0;
     height: auto;
-    min-height: 100dvh;
-    overflow: visible;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .top {
+    flex: 0 0 auto;
+    row-gap: 0.35rem;
+  }
+  .top-right {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .brand {
+    min-width: 0;
+  }
+  .brand .sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: min(42vw, 16rem);
   }
   /* Flatten stack so hero/timings can sit in separate grid cells again. */
   .center-stack {
     display: contents;
   }
   .bento {
-    height: auto;
-    overflow: visible;
+    flex: 1 1 auto;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
     grid-template-columns: 1fr 1fr;
-    grid-template-rows: none;
+    grid-template-rows:
+      minmax(0, 0.72fr)
+      minmax(0, 1fr)
+      minmax(0, 1.35fr)
+      minmax(0, 0.85fr)
+      minmax(0, 1fr)
+      minmax(0, 0.7fr)
+      minmax(0, 1.05fr)
+      minmax(0, 0.62fr);
     grid-template-areas:
       "machine machine"
       "gauges source"
@@ -3213,9 +3287,10 @@ html[data-theme="mono"] .turn-chip .cost-total {
       "history history"
       "spendlog wave";
   }
-  .bento > *,
-  .card {
-    overflow: auto;
+  .bento > .card,
+  .bento > .hero {
+    min-height: 0;
+    overflow: hidden;
   }
   .spendlog-card {
     display: flex;
@@ -3223,27 +3298,50 @@ html[data-theme="mono"] .turn-chip .cost-total {
   .hero {
     grid-area: hero;
     align-self: stretch;
-    min-height: 220px;
+    min-height: 0;
     max-height: none;
     height: auto;
+    overflow: hidden;
   }
   .timings-card {
     grid-area: timings;
     flex: none;
-    min-height: 10rem;
+    min-height: 0;
     max-height: none;
   }
   .hero-body {
-    height: 64px;
-    max-height: 64px;
+    height: auto;
+    max-height: none;
+    min-height: 0;
+    overflow: hidden;
+    align-items: start;
+  }
+  .hero-answer {
+    max-height: 100%;
+    overflow: hidden;
+  }
+  .hero-answer p {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 5;
+    line-clamp: 5;
+    overflow: hidden;
   }
   .stage {
     height: auto;
-    max-height: none;
-    min-height: 110px;
+    max-height: 100%;
+    min-height: 0;
   }
   .machine-card {
-    max-height: 280px;
+    max-height: none;
+    min-height: 0;
+  }
+  .camera-card {
+    min-height: 0;
+  }
+  .camera-stage {
+    min-height: 0;
+    aspect-ratio: auto;
   }
 }
 
@@ -3252,7 +3350,25 @@ html[data-theme="mono"] .turn-chip .cost-total {
     display: contents;
   }
   .bento {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
     grid-template-columns: 1fr;
+    grid-template-rows:
+      minmax(0, 0.7fr)
+      minmax(0, 0.85fr)
+      minmax(0, 1.15fr)
+      minmax(0, 0.9fr)
+      minmax(0, 1.05fr)
+      minmax(0, 0.65fr)
+      minmax(0, 0.85fr)
+      minmax(0, 0.9fr)
+      minmax(0, 0.7fr)
+      minmax(0, 0.55fr)
+      minmax(0, 0.55fr)
+      minmax(0, 0.5fr)
+      minmax(0, 0.55fr);
     grid-template-areas:
       "machine"
       "gauges"
@@ -3270,12 +3386,19 @@ html[data-theme="mono"] .turn-chip .cost-total {
   }
   .hero {
     grid-area: hero;
+    min-height: 0;
+    overflow: hidden;
   }
   .timings-card {
     grid-area: timings;
+    min-height: 0;
   }
   .camera-card {
-    min-height: 180px;
+    min-height: 0;
+  }
+  .camera-stage {
+    min-height: 0;
+    aspect-ratio: auto;
   }
   .top {
     flex-wrap: wrap;
@@ -3291,6 +3414,7 @@ html[data-theme="mono"] .turn-chip .cost-total {
     min-width: 4.2rem;
   }
   .stage {
-    max-height: none;
+    max-height: 100%;
+    min-height: 0;
   }
 }

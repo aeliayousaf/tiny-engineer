@@ -32,7 +32,15 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
 const SPEAK_JS = path.join(__dirname, "..", "speak.mjs");
+const RESTART_DASHBOARD_PS1 = path.join(
+  __dirname,
+  "..",
+  "..",
+  "scripts",
+  "start-debug-dashboard.ps1"
+);
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
+let rebootArmed = false;
 const PORT = Number(process.env.TINY_ENGINEER_DEBUG_PORT || 8766);
 const HOST = "127.0.0.1";
 const MAX_TURNS = 40;
@@ -569,6 +577,11 @@ function pruneTurnsToToday(now = Date.now()) {
 
 let lastSpendDayKey = dayKey();
 
+function openaiDailyTokenBudget() {
+  const n = Number(env("OPENAI_DAILY_TOKEN_BUDGET", "500000"));
+  return Number.isFinite(n) && n > 0 ? n : 500_000;
+}
+
 function snapshot() {
   pruneTurnsToToday();
   for (const turn of turns.values()) healSpeechStages(turn);
@@ -578,6 +591,7 @@ function snapshot() {
     turns: list.slice(0, MAX_TURNS),
     recentEvents: eventLog.slice(-200),
     ledger: ledgerSummary(),
+    openaiTokenBudget: openaiDailyTokenBudget(),
     elevenlabsQuota: getElevenQuotaCached(),
     systemStats: getSystemStatsCached(),
     talkAmplitude,
@@ -892,6 +906,48 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       send(res, 400, { ok: false, error: String(err?.message || err) });
     }
+    return;
+  }
+
+  // Kill hub + WebView and relaunch via start-debug-dashboard.ps1 -Restart.
+  if (req.method === "POST" && p === "/reboot") {
+    if (rebootArmed) {
+      send(res, 200, { ok: true, rebooting: true, already: true });
+      return;
+    }
+    if (!fs.existsSync(RESTART_DASHBOARD_PS1)) {
+      send(res, 500, {
+        ok: false,
+        error: `restart script missing: ${RESTART_DASHBOARD_PS1}`,
+      });
+      return;
+    }
+    rebootArmed = true;
+    send(res, 200, { ok: true, rebooting: true });
+    setTimeout(() => {
+      try {
+        const child = spawn(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            RESTART_DASHBOARD_PS1,
+            "-Restart",
+          ],
+          {
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+          }
+        );
+        child.unref();
+      } catch (err) {
+        console.error("debug-hub: reboot spawn failed", err);
+        rebootArmed = false;
+      }
+    }, 150);
     return;
   }
 
