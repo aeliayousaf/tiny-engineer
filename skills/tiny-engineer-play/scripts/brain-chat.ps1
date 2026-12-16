@@ -5,12 +5,14 @@
 #   brain-chat.ps1                 # interactive REPL
 #   brain-chat.ps1 -See            # REPL with a webcam snap each turn
 #   brain-chat.ps1 -Clear
+#   brain-chat.ps1 -ClearMemory
 # Needs OPENAI_API_KEY in env or %APPDATA%\tiny-engineer\env
 param(
   [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
   [string[]]$MessageParts,
 
   [switch]$Clear,
+  [switch]$ClearMemory,
   [switch]$TextOnly,
   [switch]$See,
   [string]$VideoDevice = ""
@@ -83,6 +85,10 @@ if ($Clear) {
   & node.exe $chatJs --clear
   exit $LASTEXITCODE
 }
+if ($ClearMemory) {
+  & node.exe $chatJs --clear-memory
+  exit $LASTEXITCODE
+}
 
 Ensure-OpenAiKey
 $fileEnv = Read-UserEnvFile
@@ -112,6 +118,12 @@ while ($true) {
   if ($line.Length -eq 0) { break }
   if ($line -eq "/clear") {
     & node.exe $chatJs --clear
+    Write-Host "chat history cleared (durable memory kept)"
+    continue
+  }
+  if ($line -eq "/forget-all" -or $line -eq "/clear-memory") {
+    & node.exe $chatJs --clear-memory
+    Write-Host "durable memory cleared"
     continue
   }
   $code = Invoke-BrainTurn -Message $line -ExtraArgs $extra

@@ -190,10 +190,19 @@ Allowed animations: `talking`, `typing`, `reading`, `thinking`, `waiting`, `none
 ## ChatGPT brain
 
 PC-side OpenAI chat that poses `thinking`, then speaks the reply through the
-robot. History lives in `%APPDATA%\tiny-engineer\brain-history.json` (keeps
-~8 turns, expires after 45 minutes). Say Hey Jarvis again for follow-ups like
-“play it” or “what about tomorrow” — it uses that history; it does not stay
-listening after each reply.
+robot.
+
+**Short chat history** — `%APPDATA%\tiny-engineer\brain-history.json` (keeps
+~8 turns, expires after 45 minutes). After a normal statement, say **Hey Jarvis**
+again for follow-ups like “play it” or “what about tomorrow”. When Jarvis’s
+spoken reply ends with a question, global-ptt leaves the mic open so you can
+answer without waking again (same pattern as the screenshot follow-up).
+
+**Durable memory** — `%APPDATA%\tiny-engineer\profile.json` (name + facts).
+Survives `/clear`, the 45‑minute history TTL, and reboots. Say “remember my
+name is …”, “remember that …”, “forget that …”, or “what do you know about me”
+and the brain calls `remember` / `forget` / `list_memory`. Facts are injected
+into every turn’s system prompt.
 
 1. Save your OpenAI key (hidden prompt, writes `%APPDATA%\tiny-engineer\env`):
 
@@ -222,6 +231,24 @@ TINY_ENGINEER_WEATHER_CITY=Toronto
 The brain always sees the PC clock (time/date/day). Desk tools:
 
 - **Weather** — `get_weather` (Open-Meteo)
+- **Memory** — durable name/facts in `profile.json` (`remember` / `forget` /
+  `list_memory`); not the same as short chat history
+- **PC load / specs** — “what’s slowing my computer” samples top processes
+  (`get_top_processes`); “how much RAM”, “what’s my RAM speed”, CPU/GPU/disk
+  use `get_pc_stats` / the debug hub (includes DDR type + MT/s when Windows
+  reports them)
+- **HUD panels** — “deploy Instagram” / X / Facebook / Chrome opens a second
+  frameless WebView2 window (same drag/resize chrome as the debug HUD) pointed
+  at the live site. “Close Instagram panel” writes a close flag. Needs the
+  debug hub (`start-debug-dashboard.ps1`). Allowlist only; Chrome may take an
+  `https://…` URL.
+- **Bambu printer feed** — “deploy my 3D printer feed” / “deploy bambu” opens
+  the X2D chamber camera in a HUD panel. Requires LAN Only Liveview on the
+  printer, plus in `%APPDATA%\tiny-engineer\env`:
+  `BAMBU_PRINTER_IP=192.168.x.x` and `BAMBU_ACCESS_CODE=……` (LAN access code).
+  First open downloads go2rtc into `%APPDATA%\tiny-engineer\bin\` and restreams
+  RTSPS → MJPEG for WebView2. Studio may steal the only camera slot if both
+  are open.
 - **Reminders** — local JSON under `%APPDATA%\tiny-engineer\reminders.json`;
   global-ptt speaks due ones about every 20s while idle
 - **News** — `get_news` (Google News RSS)
@@ -238,7 +265,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\sk
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\brain-chat.ps1"
 ```
 
-`/clear` in the REPL (or `brain-chat.ps1 -Clear`) wipes history.
+`/clear` in the REPL (or `brain-chat.ps1 -Clear`) wipes **chat history only**.
+`/forget-all` or `/clear-memory` (or `brain-chat.ps1 -ClearMemory`) wipes
+durable profile/facts.
 
 ## Global push-to-talk / wake word (any app focused)
 

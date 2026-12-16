@@ -313,7 +313,7 @@ function Start-WakeListener {
   Remove-Item -LiteralPath $script:wakeOut, $script:wakeErr, $script:wakeSignal -Force -ErrorAction SilentlyContinue
 
   $pref = if ($script:AudioDevice) { $script:AudioDevice } else { "Logi" }
-  # Local hey_jarvis model (instant beep) — bare "Jarvis" rarely scores.
+  # Instant beep + parallel STT confirm in wake-local (rejects bare "Jarvis").
   $argLine = "-u `"$wakeLocalPy`" `"$pref`" 0.5 `"$($script:wakeSignal)`""
   $script:wakeProc = Start-Process -FilePath $pyExe `
     -ArgumentList $argLine `
@@ -450,6 +450,46 @@ function Test-AndConsume-ScreenshotListen {
     Write-PttLog ("screenshot listen check failed: " + $_.Exception.Message)
     return $false
   }
+}
+
+function Test-AndConsume-AwaitReply {
+  # chat.mjs sets await-reply.json when the spoken line ends with "?".
+  $flag = Join-Path $env:APPDATA "tiny-engineer\await-reply.json"
+  if (-not (Test-Path -LiteralPath $flag)) { return $false }
+  try {
+    $raw = Get-Content -LiteralPath $flag -Raw -ErrorAction Stop | ConvertFrom-Json
+    Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
+    if (-not $raw) { return $false }
+    $listen = $false
+    if ($raw.PSObject.Properties.Name -contains "listen") {
+      $v = $raw.listen
+      if ($v -is [bool]) { $listen = $v }
+      elseif ("$v" -match '^(?i)true|1$') { $listen = $true }
+    }
+    if (-not $listen) { return $false }
+    $ageMs = 0
+    if ($raw.PSObject.Properties.Name -contains "t") {
+      try {
+        $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$raw.t
+      } catch { $ageMs = 0 }
+    }
+    if ($ageMs -gt 90000) {
+      Write-PttLog "await-reply flag stale (${ageMs}ms) — ignored"
+      return $false
+    }
+    Write-PttLog "await-reply consumed — opening follow-up mic"
+    return $true
+  } catch {
+    Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
+    Write-PttLog ("await-reply check failed: " + $_.Exception.Message)
+    return $false
+  }
+}
+
+function Test-AndConsume-FollowUpListen {
+  $shot = Test-AndConsume-ScreenshotListen
+  $ask = Test-AndConsume-AwaitReply
+  return ($shot -or $ask)
 }
 
 function Test-NeedsEyes([string]$Text) {
@@ -669,7 +709,8 @@ function Invoke-RecordedTurn {
     [ValidateSet("Toggle", "UntilSilence")]
     [string]$Mode = "Toggle",
     # Pre-recorded follow-up from wake-local (same open stream — no dshow handoff).
-    [string]$ExistingWav = ""
+    [string]$ExistingWav = "",
+    [int]$FollowUpDepth = 0
   )
 
   $turnId = New-DebugTurnId
@@ -826,15 +867,15 @@ function Invoke-RecordedTurn {
       }
     }
 
-    # After "take a screenshot", Jarvis asked what to do — open the mic for the reply
-    # without requiring another Hey Jarvis. Brief pause so robot TTS isn't the reply.
-    if (Test-AndConsume-ScreenshotListen) {
-      Write-PttLog "screenshot follow-up — leaving mic open"
-      Start-Sleep -Milliseconds 600
+    # After Jarvis asks a question (or "take a screenshot" follow-up), leave the
+    # mic open — no second Hey Jarvis. Cap depth so endless Q&A cannot loop forever.
+    if ((Test-AndConsume-FollowUpListen) -and $FollowUpDepth -lt 4) {
+      Write-PttLog ("follow-up listen — leaving mic open (depth=$FollowUpDepth)")
+      Start-Sleep -Milliseconds 700
       try {
-        [void](Invoke-RecordedTurn -Mode UntilSilence)
+        [void](Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1))
       } catch {
-        Write-PttLog ("screenshot follow-up error: " + $_.Exception.Message)
+        Write-PttLog ("follow-up listen error: " + $_.Exception.Message)
       }
     }
 

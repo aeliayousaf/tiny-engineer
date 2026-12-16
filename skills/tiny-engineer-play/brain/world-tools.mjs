@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
+import { PROFILE_TOOL_DEFS, runProfileTool } from "./profile.mjs";
 
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
 const DATA_DIR = path.join(process.env.APPDATA || "", "tiny-engineer");
@@ -507,6 +508,7 @@ export function upcomingCalendarBlock() {
 }
 
 export const WORLD_TOOL_DEFS = [
+  ...PROFILE_TOOL_DEFS,
   {
     type: "function",
     function: {
@@ -632,6 +634,10 @@ export const WORLD_TOOL_DEFS = [
 
 export async function runWorldTool(name, args = {}) {
   switch (name) {
+    case "remember":
+    case "forget":
+    case "list_memory":
+      return runProfileTool(name, args);
     case "get_weather":
       return fetchWeather(args);
     case "set_reminder":

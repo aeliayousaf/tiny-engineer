@@ -331,10 +331,24 @@ export function formatDashboardStats(s) {
     bits.push(
       `PC ${s.pc.hostname || ""}: RAM ${s.pc.ram_total_gb} GB total ` +
         `(${s.pc.ram_used_gb} used / ${s.pc.ram_free_gb} free)` +
+        (s.pc.ram_type || s.pc.ram_speed_mts != null
+          ? `; ${[s.pc.ram_type, s.pc.ram_speed_mts != null ? `${s.pc.ram_speed_mts} MT/s` : null].filter(Boolean).join(" ")}`
+          : "") +
+        (s.pc.cpu_load_pct != null ? `; CPU load ${s.pc.cpu_load_pct}%` : "") +
         (s.pc.cpu_name ? `; CPU ${s.pc.cpu_name}` : "") +
         (s.pc.gpu_name ? `; GPU ${s.pc.gpu_name}` : "") +
         "."
     );
+    if (s.pc.top_ram?.length) {
+      bits.push(
+        "Top windowed apps by RAM: " +
+          s.pc.top_ram
+            .slice(0, 4)
+            .map((a) => `${a.name} ${a.mem_mb} MB`)
+            .join("; ") +
+          "."
+      );
+    }
   }
   if (s.tts_provider) bits.push(`TTS voice provider: ${s.tts_provider}.`);
   bits.push("Answer from these dashboard numbers only.");

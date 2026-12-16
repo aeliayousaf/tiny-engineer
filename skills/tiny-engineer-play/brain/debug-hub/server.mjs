@@ -28,6 +28,13 @@ import {
   setTtsProvider,
   ttsProviderLabel,
 } from "../tts-provider.mjs";
+import {
+  resolvePanel,
+  spawnPanelWindow,
+  requestPanelClose,
+  listPanelCatalog,
+} from "../panels.mjs";
+import { ensureBambuCamera } from "../bambu-camera.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
@@ -41,6 +48,8 @@ const RESTART_DASHBOARD_PS1 = path.join(
 );
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
 let rebootArmed = false;
+/** Panel ids this hub process has opened (best-effort; focus reuses same id). */
+const openPanels = new Set();
 const PORT = Number(process.env.TINY_ENGINEER_DEBUG_PORT || 8766);
 const HOST = "127.0.0.1";
 const MAX_TURNS = 40;
@@ -903,6 +912,92 @@ const server = http.createServer(async (req, res) => {
       const label = ttsProviderLabel(provider);
       broadcast({ type: "ttsProvider", ttsProvider: provider, label });
       send(res, 200, { ok: true, provider, label });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  // Bambu Lab LAN camera (go2rtc MJPEG) for the printer HUD panel.
+  if (
+    (req.method === "GET" || req.method === "POST") &&
+    (p === "/bambu-camera/status" || p === "/bambu-camera/start")
+  ) {
+    try {
+      const result = await ensureBambuCamera();
+      send(res, result.ok ? 200 : 503, result);
+    } catch (err) {
+      send(res, 500, {
+        ok: false,
+        error: String(err?.message || err),
+      });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && (p === "/bambu-camera" || p === "/bambu-camera/")) {
+    serveStatic("/bambu-camera.html", res);
+    return;
+  }
+
+  // Frameless HUD satellite panels (Instagram / X / Facebook / Chrome / Printer).
+  if (req.method === "GET" && p === "/panel/list") {
+    send(res, 200, {
+      ok: true,
+      panels: listPanelCatalog([...openPanels]),
+    });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/panel/open") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const resolved = resolvePanel(raw.id || raw.panel, raw.url || "");
+      if (!resolved.ok) {
+        send(res, 400, resolved);
+        return;
+      }
+      const already = openPanels.has(resolved.id);
+      // Do not await go2rtc download/start here — brain deploy uses a short
+      // fetch timeout; bambu-camera.html POSTs /bambu-camera/status to warm.
+      if (resolved.id === "printer") {
+        void ensureBambuCamera().catch(() => {});
+      }
+      const spawned = spawnPanelWindow({
+        id: resolved.id,
+        url: resolved.url,
+        title: resolved.title,
+      });
+      if (!spawned.ok) {
+        send(res, 500, spawned);
+        return;
+      }
+      openPanels.add(resolved.id);
+      send(res, 200, {
+        ok: true,
+        id: resolved.id,
+        title: resolved.title,
+        url: resolved.url,
+        already,
+      });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && p === "/panel/close") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const closed = requestPanelClose(raw.id || raw.panel);
+      if (!closed.ok) {
+        send(res, 400, closed);
+        return;
+      }
+      openPanels.delete(closed.id);
+      send(res, 200, closed);
     } catch (err) {
       send(res, 400, { ok: false, error: String(err?.message || err) });
     }

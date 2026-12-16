@@ -756,7 +756,8 @@ export async function speakToRobot(text, animation = "talking") {
     throw new Error("ffmpeg not found");
   }
   // High-quality resample + tiny edge fade cuts clicky edges; mid-clip crackle
-  // is usually robot I2S underrun (Wi-Fi stall / heavy tick) and needs firmware.
+  // can also be bass the 2030 micro-speaker cannot play (cone rattle) — strip
+  // sub-~280 Hz before /play. Remaining underrun crackle needs firmware/Wi-Fi.
   // Do NOT use afade=t=out without an EOF start time: st defaults to 0 and
   // mutes the whole clip. This ffmpeg also rejects negative st, so fade-out is
   // "fade-in at the start of the reversed stream".
@@ -773,12 +774,27 @@ export async function speakToRobot(text, animation = "talking") {
   const ffTail = ["-ar", "22050", "-ac", "1", "-c:a", "pcm_s16le", clipWav];
   const edgeFade =
     "afade=t=in:st=0:d=0.008,areverse,afade=t=in:st=0:d=0.012,areverse";
-  const afSoxr = `aresample=resampler=soxr:precision=28,${edgeFade}`;
+  // SPEAK_HPF_HZ=0 disables. Default 280 Hz — below that a 2030 cone rattles.
+  let hpfHz = Number(env("SPEAK_HPF_HZ", "280"));
+  if (!Number.isFinite(hpfHz) || hpfHz < 0) hpfHz = 280;
+  const hpf =
+    hpfHz > 0 ? `highpass=f=${Math.round(hpfHz)}:poles=2,` : "";
+  // Post-HPF peaks were measured at ~-0.3 dBFS — that still cracks a micro
+  // amp. Soft-limit to ~-6 dBFS (override SPEAK_PEAK_LIMIT 0..1, 0=off).
+  let peakLimit = Number(env("SPEAK_PEAK_LIMIT", "0.5"));
+  if (!Number.isFinite(peakLimit) || peakLimit < 0) peakLimit = 0.5;
+  if (peakLimit > 1) peakLimit = 1;
+  const limiter =
+    peakLimit > 0 && peakLimit < 1
+      ? `,alimiter=limit=${peakLimit}:attack=5:release=50`
+      : "";
+  const afSoxr = `${hpf}aresample=resampler=soxr:precision=28,${edgeFade}${limiter}`;
+  const afBasic = `${hpf}${edgeFade}${limiter}`;
   let ff = spawnSync(ffmpeg, [...ffBase, "-af", afSoxr, ...ffTail], {
     encoding: "utf8",
   });
   if (ff.status !== 0 || !fs.existsSync(clipWav)) {
-    ff = spawnSync(ffmpeg, [...ffBase, "-af", edgeFade, ...ffTail], {
+    ff = spawnSync(ffmpeg, [...ffBase, "-af", afBasic, ...ffTail], {
       encoding: "utf8",
     });
   }

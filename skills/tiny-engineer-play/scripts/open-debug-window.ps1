@@ -1,6 +1,7 @@
-﻿# Open the live debug dashboard in a borderless WebView2 window (no browser chrome).
+﻿# Open the live debug dashboard (or a HUD panel) in a borderless WebView2 window.
 # Drag from the top bar, resize from edges/corners, right-click → maximize on any monitor.
-# Alpha + last monitor (maximized on launch) persist in %APPDATA%\tiny-engineer\debug-window.json.
+# Main: %APPDATA%\tiny-engineer\debug-window.json
+# Panel: %APPDATA%\tiny-engineer\panel-<id>.json  (-Panel instagram|x|facebook|chrome)
 param(
   [string]$Url = "http://127.0.0.1:8766",
   [int]$Width = 1280,
@@ -8,34 +9,83 @@ param(
   [int]$Left = 72,
   [int]$Top = 48,
   # 0.40–1.00; omitted → load saved value or 0.94
-  [double]$Opacity = -1
+  [double]$Opacity = -1,
+  # Satellite HUD panel id (empty = main debug dashboard)
+  [string]$Panel = "",
+  [string]$Title = ""
 )
 
 $ErrorActionPreference = "Stop"
-$mutexName = "Local\TinyEngineerDebugWindow"
 $grip = 6
 $barH = 34
-$settingsPath = Join-Path $env:APPDATA "tiny-engineer\debug-window.json"
 $script:minOpacity = 0.40
 $script:maxOpacity = 1.00
 $script:defaultOpacity = 0.94
 
+function Write-PanelTrace([string]$msg) {
+  try {
+    $dir = Join-Path $env:APPDATA "tiny-engineer"
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $p = Join-Path $dir "panel-launch-trace.txt"
+    Add-Content -LiteralPath $p -Value "$(Get-Date -Format o) $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+$panelId = ([string]$Panel).Trim().ToLowerInvariant() -replace '[^a-z0-9_-]', ''
+$script:isPanel = [bool]$panelId
+# Built-in titles (avoid passing spaced -Title through Start-Process; it does not quote).
+$panelTitles = @{
+  instagram = "Tiny Engineer · Instagram"
+  x         = "Tiny Engineer · X"
+  facebook  = "Tiny Engineer · Facebook"
+  chrome    = "Tiny Engineer · Chrome"
+  browser   = "Tiny Engineer · Chrome"
+  twitter   = "Tiny Engineer · X"
+  printer   = "Tiny Engineer · Printer"
+  bambu     = "Tiny Engineer · Printer"
+  x2d       = "Tiny Engineer · Printer"
+}
+if ($script:isPanel) {
+  if ($Title -and $Title.Trim().Length -gt 0 -and $Title -notmatch '\s') {
+    # Single-token override only (safe on the command line).
+    $script:windowTitle = "Tiny Engineer · $($Title.Trim())"
+  } elseif ($panelTitles.ContainsKey($panelId)) {
+    $script:windowTitle = $panelTitles[$panelId]
+  } else {
+    $nice = $panelId.Substring(0, 1).ToUpper() + $panelId.Substring(1)
+    $script:windowTitle = "Tiny Engineer · $nice"
+  }
+  $mutexName = "Local\TinyEngineerPanel-$panelId"
+  $settingsPath = Join-Path $env:APPDATA "tiny-engineer\panel-$panelId.json"
+  $script:titleBarText = $script:windowTitle -replace '^Tiny Engineer ·\s*', ''
+  if (-not $PSBoundParameters.ContainsKey("Width")) { $Width = 960 }
+  if (-not $PSBoundParameters.ContainsKey("Height")) { $Height = 720 }
+  $script:closeFlagPath = Join-Path $env:APPDATA "tiny-engineer\panel-$panelId.close"
+} else {
+  $mutexName = "Local\TinyEngineerDebugWindow"
+  $settingsPath = Join-Path $env:APPDATA "tiny-engineer\debug-window.json"
+  $script:windowTitle = "Tiny Engineer Debug"
+  $script:titleBarText = "Debug"
+  $script:closeFlagPath = $null
+}
+
+Write-PanelTrace "boot panel='$panelId' isPanel=$($script:isPanel) url='$Url' sta=$([System.Threading.Thread]::CurrentThread.GetApartmentState())"
+
 # WinForms + WebView2 require STA.
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne "STA") {
-  $arg = @(
-    "-STA",
-    "-NoProfile",
-    "-ExecutionPolicy", "Bypass",
-    "-WindowStyle", "Hidden",
-    "-File", $PSCommandPath,
-    "-Url", $Url,
-    "-Width", $Width,
-    "-Height", $Height,
-    "-Left", $Left,
-    "-Top", $Top
-  )
-  if ($Opacity -ge 0) { $arg += @("-Opacity", "$Opacity") }
-  Start-Process -FilePath "powershell.exe" -ArgumentList $arg -WindowStyle Hidden | Out-Null
+  # Avoid Start-Process -ArgumentList array joining bugs: use cmd /c start with a
+  # response-style arg list via -EncodedCommand so -Panel/-Url survive intact.
+  $relaunch = @"
+`$ErrorActionPreference = 'Stop'
+& '$($PSCommandPath.Replace("'","''"))' -Url '$($Url.Replace("'","''"))' -Width $Width -Height $Height -Left $Left -Top $Top$(if ($Opacity -ge 0) { " -Opacity $Opacity" } else { "" })$(if ($panelId) { " -Panel '$panelId'" } else { "" })
+"@
+  $bytes = [System.Text.Encoding]::Unicode.GetBytes($relaunch)
+  $encoded = [Convert]::ToBase64String($bytes)
+  Write-PanelTrace "relaunch STA encodedLen=$($encoded.Length) panel=$panelId"
+  Start-Process -FilePath "powershell.exe" -ArgumentList @(
+    "-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+    "-EncodedCommand", $encoded
+  ) -WindowStyle Hidden | Out-Null
   exit 0
 }
 
@@ -53,9 +103,13 @@ public static class TeDbgConsole {
 "@
 [TeDbgConsole]::Hide()
 
+Write-PanelTrace "past-STA mutex=$mutexName title=$($script:windowTitle)"
+
 $created = $false
 $mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created)
+Write-PanelTrace "mutex created=$created"
 if (-not $created) {
+  Write-PanelTrace "mutex busy — raise existing and exit"
   Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -74,7 +128,7 @@ public static class TeDbgWinFind {
     if (-not [TeDbgWinFind]::IsWindowVisible($h)) { return $true }
     $sb = New-Object System.Text.StringBuilder 512
     [void][TeDbgWinFind]::GetWindowText($h, $sb, $sb.Capacity)
-    if ($sb.ToString() -eq "Tiny Engineer Debug") {
+    if ($sb.ToString() -eq $script:windowTitle) {
       $script:found = $h
       return $false
     }
@@ -83,12 +137,20 @@ public static class TeDbgWinFind {
   [void][TeDbgWinFind]::EnumWindows($cb, [IntPtr]::Zero)
   if ($script:found -ne [IntPtr]::Zero) {
     Add-Type -AssemblyName System.Windows.Forms
-    $raiseSettingsPath = Join-Path $env:APPDATA "tiny-engineer\debug-window.json"
+    $raiseSettingsPath = $settingsPath
     $raiseDevice = $null
+    $raiseW = 0
+    $raiseH = 0
+    $raiseX = [int]::MinValue
+    $raiseY = [int]::MinValue
     try {
       if (Test-Path -LiteralPath $raiseSettingsPath) {
         $rj = Get-Content -LiteralPath $raiseSettingsPath -Raw -ErrorAction Stop | ConvertFrom-Json
         if ($rj.monitorDevice) { $raiseDevice = [string]$rj.monitorDevice }
+        if ($rj.restoreW) { $raiseW = [int]$rj.restoreW }
+        if ($rj.restoreH) { $raiseH = [int]$rj.restoreH }
+        if ($null -ne $rj.restoreX) { $raiseX = [int]$rj.restoreX }
+        if ($null -ne $rj.restoreY) { $raiseY = [int]$rj.restoreY }
       }
     } catch {}
     $raiseScreen = $null
@@ -110,12 +172,22 @@ public static class TeDbgWinRaise {
 }
 "@
     [void][TeDbgWinRaise]::ShowWindow($script:found, 9)
-    [void][TeDbgWinRaise]::SetWindowPos(
-      $script:found,
-      [IntPtr]::new(-1),
-      $wa.X, $wa.Y, $wa.Width, $wa.Height,
-      0x0040
-    )
+    # Panels: restore saved size. Main debug: fill working area (legacy).
+    if ($script:isPanel -and $raiseW -ge 400 -and $raiseH -ge 300 -and $raiseX -ne [int]::MinValue) {
+      [void][TeDbgWinRaise]::SetWindowPos(
+        $script:found,
+        [IntPtr]::new(-1),
+        $raiseX, $raiseY, $raiseW, $raiseH,
+        0x0040
+      )
+    } else {
+      [void][TeDbgWinRaise]::SetWindowPos(
+        $script:found,
+        [IntPtr]::new(-1),
+        $wa.X, $wa.Y, $wa.Width, $wa.Height,
+        0x0040
+      )
+    }
     Start-Sleep -Milliseconds 150
     [void][TeDbgWinRaise]::SetWindowPos($script:found, [IntPtr]::new(-2), 0, 0, 0, 0, 0x0003 -bor 0x0040)
     [void][TeDbgWinRaise]::SetForegroundWindow($script:found)
@@ -145,17 +217,36 @@ function Ensure-WebView2Assemblies {
 
   $bindir = Join-Path $root "bin"
   New-Item -ItemType Directory -Path $bindir -Force | Out-Null
-  Copy-Item -LiteralPath $core -Destination (Join-Path $bindir "Microsoft.Web.WebView2.Core.dll") -Force
-  Copy-Item -LiteralPath $winForms -Destination (Join-Path $bindir "Microsoft.Web.WebView2.WinForms.dll") -Force
-  Copy-Item -LiteralPath $loaderSrc -Destination (Join-Path $bindir "WebView2Loader.dll") -Force
+  $coreDest = Join-Path $bindir "Microsoft.Web.WebView2.Core.dll"
+  $wfDest = Join-Path $bindir "Microsoft.Web.WebView2.WinForms.dll"
+  $loaderDest = Join-Path $bindir "WebView2Loader.dll"
+  # Another Tiny Engineer window may lock these DLLs — skip overwrite if locked.
+  foreach ($pair in @(
+      @{ Src = $core; Dst = $coreDest },
+      @{ Src = $winForms; Dst = $wfDest },
+      @{ Src = $loaderSrc; Dst = $loaderDest }
+    )) {
+    if (-not (Test-Path -LiteralPath $pair.Dst)) {
+      Copy-Item -LiteralPath $pair.Src -Destination $pair.Dst -Force
+    } else {
+      try {
+        Copy-Item -LiteralPath $pair.Src -Destination $pair.Dst -Force -ErrorAction Stop
+      } catch {
+        # In use by the main HUD or another panel; existing file is fine to load.
+      }
+    }
+  }
 
-  Add-Type -Path (Join-Path $bindir "Microsoft.Web.WebView2.Core.dll")
-  Add-Type -Path (Join-Path $bindir "Microsoft.Web.WebView2.WinForms.dll")
+  Add-Type -Path $coreDest
+  Add-Type -Path $wfDest
   return $bindir
 }
 
+Write-PanelTrace "Add-Type WinForms…"
 Add-Type -AssemblyName System.Windows.Forms
+Write-PanelTrace "Add-Type Drawing…"
 Add-Type -AssemblyName System.Drawing
+Write-PanelTrace "Add-Type TeDbgWin…"
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -268,10 +359,14 @@ public static class TeDbgWin {
   }
 }
 "@
+Write-PanelTrace "TeDbgWin type ready"
 
 try {
+  Write-PanelTrace "Ensure-WebView2Assemblies…"
   $null = Ensure-WebView2Assemblies
+  Write-PanelTrace "WebView2 assemblies OK"
 } catch {
+  Write-PanelTrace "WebView2 failed: $($_.Exception.Message) — Edge fallback"
   $edge = Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"
   if (-not (Test-Path -LiteralPath $edge)) {
     $edge = Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe"
@@ -292,8 +387,17 @@ try {
   exit 0
 }
 
-$userData = Join-Path $env:APPDATA "tiny-engineer\debug-webview-profile"
+if ($script:isPanel) {
+  $userData = Join-Path $env:APPDATA "tiny-engineer\panel-webview-$panelId"
+} else {
+  $userData = Join-Path $env:APPDATA "tiny-engineer\debug-webview-profile"
+}
+Write-PanelTrace "userData=$userData"
 New-Item -ItemType Directory -Path $userData -Force | Out-Null
+# Clear stale close flag from a prior session.
+if ($script:closeFlagPath -and (Test-Path -LiteralPath $script:closeFlagPath)) {
+  Remove-Item -LiteralPath $script:closeFlagPath -Force -ErrorAction SilentlyContinue
+}
 
 $script:restoreBounds = $null
 $script:isCustomMax = $false
@@ -441,19 +545,22 @@ if ($Opacity -ge 0) {
   $script:windowOpacity = Clamp-Opacity ([double]$saved.opacity)
 }
 
-# Prefer last monitor; fall back to cursor screen. Always launch maximized there.
+# Prefer last monitor; fall back to cursor screen.
+# Main debug launches maximized; panels start windowed so they can sit beside the HUD.
 $hintX = if ($null -ne $saved.restoreX) { [int]$saved.restoreX } else { [int]::MinValue }
 $hintY = if ($null -ne $saved.restoreY) { [int]$saved.restoreY } else { [int]::MinValue }
 $targetScreen = Resolve-DebugScreen -DeviceName $saved.monitorDevice -HintX $hintX -HintY $hintY
 $wa = $targetScreen.WorkingArea
-$startMaximized = $true
+$startMaximized = -not $script:isPanel
+$minW = if ($script:isPanel) { 480 } else { 720 }
+$minH = if ($script:isPanel) { 360 } else { 480 }
 
-$initW = [Math]::Min($Width, [Math]::Max(720, $wa.Width - 80))
-$initH = [Math]::Min($Height, [Math]::Max(480, $wa.Height - 80))
+$initW = [Math]::Min($Width, [Math]::Max($minW, $wa.Width - 80))
+$initH = [Math]::Min($Height, [Math]::Max($minH, $wa.Height - 80))
 $initX = $wa.X + [Math]::Max(0, [int](($wa.Width - $initW) / 2))
 $initY = $wa.Y + [Math]::Max(0, [int](($wa.Height - $initH) / 2))
 if ($null -ne $saved.restoreW -and $null -ne $saved.restoreH -and
-    $saved.restoreW -ge 720 -and $saved.restoreH -ge 480) {
+    $saved.restoreW -ge $minW -and $saved.restoreH -ge $minH) {
   $initW = [Math]::Min([int]$saved.restoreW, $wa.Width)
   $initH = [Math]::Min([int]$saved.restoreH, $wa.Height)
   if ($null -ne $saved.restoreX -and $null -ne $saved.restoreY) {
@@ -479,7 +586,7 @@ if ($PSBoundParameters.ContainsKey("Left") -or $PSBoundParameters.ContainsKey("T
 }
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Tiny Engineer Debug"
+$form.Text = $script:windowTitle
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Bounds = New-Object System.Drawing.Rectangle $initX, $initY, $initW, $initH
@@ -487,7 +594,7 @@ $form.Bounds = New-Object System.Drawing.Rectangle $initX, $initY, $initW, $init
 $form.BackColor = [System.Drawing.Color]::Black
 $form.ShowInTaskbar = $true
 $form.KeyPreview = $true
-$form.MinimumSize = New-Object System.Drawing.Size 720, 480
+$form.MinimumSize = New-Object System.Drawing.Size $minW, $minH
 $form.Padding = New-Object System.Windows.Forms.Padding 0
 $form.TopMost = $true
 $form.Opacity = $script:windowOpacity
@@ -728,15 +835,16 @@ $topBar.Dock = [System.Windows.Forms.DockStyle]::Top
 $topBar.BackColor = [System.Drawing.Color]::FromArgb(140, 18, 26, 36)
 $topBar.Cursor = [System.Windows.Forms.Cursors]::SizeAll
 
-$title = New-Object System.Windows.Forms.Label
-$title.Text = "Debug"
-$title.ForeColor = [System.Drawing.Color]::FromArgb(230, 237, 243)
-$title.Font = New-Object System.Drawing.Font "Segoe UI Semibold", 9.5
-$title.AutoSize = $false
-$title.Dock = [System.Windows.Forms.DockStyle]::Fill
-$title.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
-$title.Padding = New-Object System.Windows.Forms.Padding 12, 0, 0, 0
-$title.Cursor = [System.Windows.Forms.Cursors]::SizeAll
+# Note: do not use $title — it collides with the -Title param (case-insensitive).
+$titleLabel = New-Object System.Windows.Forms.Label
+$titleLabel.Text = $script:titleBarText
+$titleLabel.ForeColor = [System.Drawing.Color]::FromArgb(230, 237, 243)
+$titleLabel.Font = New-Object System.Drawing.Font "Segoe UI Semibold", 9.5
+$titleLabel.AutoSize = $false
+$titleLabel.Dock = [System.Windows.Forms.DockStyle]::Fill
+$titleLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$titleLabel.Padding = New-Object System.Windows.Forms.Padding 12, 0, 0, 0
+$titleLabel.Cursor = [System.Windows.Forms.Cursors]::SizeAll
 
 $btnClose = New-Object System.Windows.Forms.Button
 $btnClose.Text = "×"
@@ -803,17 +911,17 @@ $dragHandler = {
   }
 }
 $topBar.Add_MouseDown($dragHandler)
-$title.Add_MouseDown($dragHandler)
+$titleLabel.Add_MouseDown($dragHandler)
 $topBar.Add_MouseDoubleClick({
   if ($script:isCustomMax) { Restore-WindowSize }
   else { Maximize-OnScreen ([System.Windows.Forms.Screen]::FromControl($form)) }
 })
-$title.Add_MouseDoubleClick({
+$titleLabel.Add_MouseDoubleClick({
   if ($script:isCustomMax) { Restore-WindowSize }
   else { Maximize-OnScreen ([System.Windows.Forms.Screen]::FromControl($form)) }
 })
 
-$topBar.Controls.Add($title)
+$topBar.Controls.Add($titleLabel)
 $topBar.Controls.Add($btnClose)
 $topBar.Controls.Add($btnMax)
 $topBar.Controls.Add($btnMin)
@@ -952,21 +1060,26 @@ try {
   $webview.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $false
   $webview.CoreWebView2.Settings.AreDevToolsEnabled = $true
   $webview.CoreWebView2.Settings.IsStatusBarEnabled = $false
-  Wait-Task ($webview.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($bootJs)) | Out-Null
+  # Frost/chrome inject is for the local debug dashboard only — external sites break.
+  if (-not $script:isPanel) {
+    Wait-Task ($webview.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($bootJs)) | Out-Null
+  }
 
   # WebView2 denies getUserMedia unless Handled=true + State=Allow (no system prompt here).
-  try {
-    $origin = ([Uri]$Url).GetLeftPart([System.UriPartial]::Authority)
-    if (-not $origin) { $origin = "http://127.0.0.1:8766" }
-    $profile = $webview.CoreWebView2.Profile
-    if ($profile) {
-      $camKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Camera
-      $micKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Microphone
-      $allowState = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionState]::Allow
-      Wait-Task ($profile.SetPermissionStateAsync($camKind, $origin, $allowState)) | Out-Null
-      Wait-Task ($profile.SetPermissionStateAsync($micKind, $origin, $allowState)) | Out-Null
-    }
-  } catch {}
+  if (-not $script:isPanel) {
+    try {
+      $origin = ([Uri]$Url).GetLeftPart([System.UriPartial]::Authority)
+      if (-not $origin) { $origin = "http://127.0.0.1:8766" }
+      $profile = $webview.CoreWebView2.Profile
+      if ($profile) {
+        $camKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Camera
+        $micKind = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionKind]::Microphone
+        $allowState = [Microsoft.Web.WebView2.Core.CoreWebView2PermissionState]::Allow
+        Wait-Task ($profile.SetPermissionStateAsync($camKind, $origin, $allowState)) | Out-Null
+        Wait-Task ($profile.SetPermissionStateAsync($micKind, $origin, $allowState)) | Out-Null
+      }
+    } catch {}
+  }
   # NOTE: never name the event-args param $args — that is PowerShell's automatic
   # variable and shadows the real CoreWebView2 event args (breaks opacity / menus).
   $webview.CoreWebView2.add_PermissionRequested({
@@ -1001,38 +1114,59 @@ try {
 
   $webview.Source = [Uri]$Url
 
-  # Poll hub camera desired-state and drive the page (SSE alone is easy to miss
-  # on a stale WebView tab; getUserMedia also needs a host-triggered script call).
-  $script:lastCameraSeq = -1
-  $camTimer = New-Object System.Windows.Forms.Timer
-  $camTimer.Interval = 700
-  $camTimer.Add_Tick({
-    try {
-      if (-not $webview -or -not $webview.CoreWebView2) { return }
-      $json = & curl.exe -s --connect-timeout 1 --max-time 1 "http://127.0.0.1:8766/camera" 2>$null
-      if (-not $json) { return }
-      $obj = $json | ConvertFrom-Json
-      $seq = 0
-      try { $seq = [int]$obj.seq } catch { $seq = 0 }
-      if ($seq -le $script:lastCameraSeq) { return }
-      $script:lastCameraSeq = $seq
-      $onLit = if ($obj.on) { "true" } else { "false" }
-      $js = "window.__teSetCamera && window.__teSetCamera($onLit, $seq);"
-      [void]$webview.CoreWebView2.ExecuteScriptAsync($js)
-      if ($obj.on) {
-        try {
-          $form.Show()
-          $form.Activate()
-          $form.BringToFront()
-          [void][TeDbgWin]::ShowWindow($form.Handle, 9)
-        } catch {}
+  if (-not $script:isPanel) {
+    # Poll hub camera desired-state and drive the page (SSE alone is easy to miss
+    # on a stale WebView tab; getUserMedia also needs a host-triggered script call).
+    $script:lastCameraSeq = -1
+    $camTimer = New-Object System.Windows.Forms.Timer
+    $camTimer.Interval = 700
+    $camTimer.Add_Tick({
+      try {
+        if (-not $webview -or -not $webview.CoreWebView2) { return }
+        $json = & curl.exe -s --connect-timeout 1 --max-time 1 "http://127.0.0.1:8766/camera" 2>$null
+        if (-not $json) { return }
+        $obj = $json | ConvertFrom-Json
+        $seq = 0
+        try { $seq = [int]$obj.seq } catch { $seq = 0 }
+        if ($seq -le $script:lastCameraSeq) { return }
+        $script:lastCameraSeq = $seq
+        $onLit = if ($obj.on) { "true" } else { "false" }
+        $js = "window.__teSetCamera && window.__teSetCamera($onLit, $seq);"
+        [void]$webview.CoreWebView2.ExecuteScriptAsync($js)
+        if ($obj.on) {
+          try {
+            $form.Show()
+            $form.Activate()
+            $form.BringToFront()
+            [void][TeDbgWin]::ShowWindow($form.Handle, 9)
+          } catch {}
+        }
+      } catch {}
+    })
+    $camTimer.Start()
+    $form.Add_FormClosed({
+      try { $camTimer.Stop(); $camTimer.Dispose() } catch {}
+    })
+  } else {
+    # Voice "close panel" writes panel-<id>.close; poll and exit.
+    $closeTimer = New-Object System.Windows.Forms.Timer
+    $closeTimer.Interval = 500
+    $closeTimer.Add_Tick({
+      try {
+        if ($script:closeFlagPath -and (Test-Path -LiteralPath $script:closeFlagPath)) {
+          Remove-Item -LiteralPath $script:closeFlagPath -Force -ErrorAction SilentlyContinue
+          $form.Close()
+        }
+      } catch {}
+    })
+    $closeTimer.Start()
+    $form.Add_FormClosed({
+      try { $closeTimer.Stop(); $closeTimer.Dispose() } catch {}
+      if ($script:closeFlagPath -and (Test-Path -LiteralPath $script:closeFlagPath)) {
+        Remove-Item -LiteralPath $script:closeFlagPath -Force -ErrorAction SilentlyContinue
       }
-    } catch {}
-  })
-  $camTimer.Start()
-  $form.Add_FormClosed({
-    try { $camTimer.Stop(); $camTimer.Dispose() } catch {}
-  })
+    })
+  }
 
   [System.Windows.Forms.Application]::EnableVisualStyles()
   [System.Windows.Forms.Application]::Run($form)

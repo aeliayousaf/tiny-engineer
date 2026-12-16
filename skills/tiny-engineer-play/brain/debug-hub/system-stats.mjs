@@ -67,6 +67,31 @@ try {
       }
   )
 } catch {}
+# Physical DIMM speed / type (Win32_PhysicalMemory). ConfiguredClockSpeed is the
+# running rate; Speed is the module rating. Both are mega-transfers (MT/s).
+$ramSticks = @()
+try {
+  $typeMap = @{
+    20 = 'DDR'; 21 = 'DDR2'; 24 = 'DDR3'; 26 = 'DDR4'; 34 = 'DDR5'
+  }
+  $ramSticks = @(Get-CimInstance Win32_PhysicalMemory | ForEach-Object {
+    $cap = [int64]$_.Capacity
+    $spd = 0
+    $cfg = 0
+    try { $spd = [int]$_.Speed } catch {}
+    try { $cfg = [int]$_.ConfiguredClockSpeed } catch {}
+    $code = 0
+    try { $code = [int]$_.SMBIOSMemoryType } catch {}
+    $kind = if ($typeMap.ContainsKey($code)) { $typeMap[$code] } else { '' }
+    [ordered]@{
+      capacity = $cap
+      speed = $spd
+      configured = $cfg
+      type = Sanitize $kind
+      manufacturer = Sanitize ([string]$_.Manufacturer)
+    }
+  })
+} catch {}
 # -Depth keeps nested disk/net/app objects; wrap singles so JSON stays arrays.
 $payload = [ordered]@{
   cpu = $cpu
@@ -78,6 +103,7 @@ $payload = [ordered]@{
   disks = @($disks)
   nets = @($nets)
   apps = @($apps)
+  ramSticks = @($ramSticks)
   hostname = Sanitize ([string]$env:COMPUTERNAME)
   t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 }
@@ -142,6 +168,7 @@ async function sampleRaw() {
     raw.disks = asArray(raw.disks);
     raw.nets = asArray(raw.nets);
     raw.apps = asArray(raw.apps);
+    raw.ramSticks = asArray(raw.ramSticks);
     return raw;
   } catch {
     const total = os.totalmem();
@@ -281,6 +308,29 @@ export async function refreshSystemStats() {
     }))
     .filter((a) => a.name);
 
+  const ramSticks = (Array.isArray(raw.ramSticks) ? raw.ramSticks : [])
+    .map((r) => {
+      const capacity = Number(r.capacity) || 0;
+      const speed = Number(r.speed) || 0;
+      const configured = Number(r.configured) || 0;
+      return {
+        capacity,
+        capacityGb: capacity > 0 ? Math.round((capacity / 1024 ** 3) * 10) / 10 : 0,
+        speedMTs: speed > 0 ? speed : null,
+        configuredMTs: configured > 0 ? configured : null,
+        type: String(r.type || "").trim() || null,
+        manufacturer: String(r.manufacturer || "").trim() || null,
+      };
+    })
+    .filter((r) => r.capacity > 0 || r.speedMTs || r.configuredMTs);
+  const ramConfigured = ramSticks
+    .map((r) => r.configuredMTs)
+    .filter((n) => n != null);
+  const ramRated = ramSticks.map((r) => r.speedMTs).filter((n) => n != null);
+  const ramTypes = [
+    ...new Set(ramSticks.map((r) => r.type).filter(Boolean)),
+  ];
+
   latest = {
     ok: true,
     hostname: String(raw.hostname || os.hostname()),
@@ -293,6 +343,12 @@ export async function refreshSystemStats() {
     memFree,
     memUsed,
     memPct,
+    ramSticks,
+    ramConfiguredMTs: ramConfigured.length
+      ? Math.max(...ramConfigured)
+      : null,
+    ramRatedMTs: ramRated.length ? Math.max(...ramRated) : null,
+    ramType: ramTypes[0] || null,
     gpuTempC,
     gpuName,
     gpuGaugePct:

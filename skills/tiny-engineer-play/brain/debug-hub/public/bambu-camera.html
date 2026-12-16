@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tiny Engineer · Printer</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #07080a;
+        color: #e8eaed;
+        font-family: "Segoe UI", system-ui, sans-serif;
+      }
+      .wrap {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+        box-sizing: border-box;
+        padding: 12px;
+      }
+      .wrap.fill {
+        padding: 0;
+        display: block;
+      }
+      iframe.stream {
+        border: 0;
+        width: 100%;
+        height: 100%;
+        background: #000;
+      }
+      .card {
+        max-width: 28rem;
+        line-height: 1.45;
+        font-size: 14px;
+      }
+      .card h1 {
+        font-size: 1.1rem;
+        font-weight: 600;
+        margin: 0 0 0.75rem;
+      }
+      .card code {
+        font-size: 12px;
+        background: #16181d;
+        padding: 1px 5px;
+        border-radius: 3px;
+      }
+      .muted {
+        opacity: 0.7;
+        font-size: 12px;
+        margin-top: 1rem;
+      }
+      .err {
+        color: #ffb4a8;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap" id="root">
+      <div class="card">Starting Bambu camera bridge…</div>
+    </div>
+    <script>
+      async function load() {
+        const root = document.getElementById("root");
+        try {
+          const res = await fetch("/bambu-camera/status", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          const j = await res.json();
+          if (!j.ok) {
+            root.innerHTML =
+              '<div class="card"><h1 class="err">Printer camera</h1><p>' +
+              escapeHtml(j.error || "Unavailable") +
+              "</p><p>" +
+              escapeHtml(j.hint || "") +
+              '</p><p class="muted">Example env lines:<br/><code>BAMBU_PRINTER_IP=192.168.1.50</code><br/><code>BAMBU_ACCESS_CODE=12345678</code></p></div>';
+            return;
+          }
+          // Bambu RTSP is H264. go2rtc MJPEG needs ffmpeg to transcode and
+          // fails with "codecs not matched: H264 => JPEG". Use the built-in
+          // MSE/WebRTC viewer instead.
+          root.className = "wrap fill";
+          root.innerHTML = "";
+          const frame = document.createElement("iframe");
+          frame.className = "stream";
+          frame.title = "Bambu live view";
+          frame.allow = "autoplay; fullscreen";
+          frame.src =
+            j.viewerUrl +
+            (j.viewerUrl.includes("?") ? "&" : "?") +
+            "media=video";
+          root.appendChild(frame);
+        } catch (e) {
+          root.innerHTML =
+            '<div class="card"><h1 class="err">Hub error</h1><p>' +
+            escapeHtml(String(e && e.message ? e.message : e)) +
+            "</p></div>";
+        }
+      }
+      function escapeHtml(s) {
+        return String(s || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+      }
+      load();
+    </script>
+  </body>
+</html>

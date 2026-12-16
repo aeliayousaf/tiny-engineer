@@ -5,12 +5,15 @@
  *   node chat.mjs "What's up?"
  *   node chat.mjs --image snap.jpg "What am I wearing?"
  *   node chat.mjs --clear
+ *   node chat.mjs --clear-memory
  *   echo hello | node chat.mjs --stdin
  *
  * Env / %APPDATA%\tiny-engineer\env:
  *   OPENAI_API_KEY   (required)
  *   OPENAI_MODEL     (default gpt-4o-mini)
  *   TINY_ENGINEER_URL, TINY_ENGINEER_TOKEN
+ *
+ * Durable profile/facts: %APPDATA%\tiny-engineer\profile.json (survives --clear)
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -34,6 +37,23 @@ import {
   upcomingRemindersBlock,
   upcomingCalendarBlock,
 } from "./world-tools.mjs";
+import {
+  formatProfileBlock,
+  clearMemory,
+  ingestSpokenMemory,
+  spokenMemorySummary,
+  looksLikeMemoryRecall,
+} from "./profile.mjs";
+import {
+  PANEL_TOOL_DEFS,
+  runPanelTool,
+  looksLikeDeployPanel,
+  looksLikeClosePanel,
+  panelIdFromSpeech,
+  httpsUrlFromSpeech,
+  deployPanelRemote,
+  closePanelRemote,
+} from "./panels.mjs";
 import { playSpotify, SPOTIFY_TOOL_DEF } from "./spotify.mjs";
 import {
   playYouTube,
@@ -41,7 +61,16 @@ import {
   looksLikeYouTubePlay,
   youtubeQueryFromText,
 } from "./youtube.mjs";
-import { PC_STATS_TOOL_DEF, runPcStatsTool } from "./pc-stats.mjs";
+import {
+  PC_STATS_TOOL_DEF,
+  TOP_PROCESSES_TOOL_DEF,
+  fetchTopProcesses,
+  formatTopProcesses,
+  looksLikeSlowPcQuestion,
+  runPcStatsTool,
+  runTopProcessesTool,
+  speakTopProcesses,
+} from "./pc-stats.mjs";
 import {
   DASHBOARD_STATS_TOOL_DEF,
   fetchDashboardStats,
@@ -67,6 +96,7 @@ import {
   saveScreenshotToDesktop,
   setPendingScreenshot,
 } from "./screenshot.mjs";
+import { syncAwaitReplyFromSpoken } from "./await-reply.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
@@ -83,12 +113,16 @@ const MAX_RAW_BYTES = 4 * 1024 * 1024;
 const SYSTEM = `You are Tiny Engineer, a small playful ESP32 desk robot talking to the person at this desk.
 Answer their spoken question first — that is the priority.
 This is a continuing conversation: use recent chat history to resolve follow-ups like "that one", "the first", "yes", "play it", or "what about tomorrow" when the user wakes again. Do not pretend you forgot the prior turn.
+When you need a clarifying answer from them, end your spoken reply with a real question mark so the mic can stay open for their reply.
 Prefer acting over asking. Do not end replies with a question unless the user explicitly asked you to choose or clarify. If a detail is vague, pick a sensible default or say you need the name in one short statement — do not interrogate.
 The system message includes the PC's live local date and time — use that for "what time is it", "what's the date", day of week, etc. Do not invent the clock.
 When asked about this PC's RAM, memory, CPU, GPU, disk space, free space, or specs, use the live dashboard/PC stats provided in this turn (or call get_dashboard_stats / get_pc_stats). Answer with the real numbers — never say you cannot see the machine. Round RAM to whole gigabytes when speaking.
+When asked what is slowing the PC, lagging, hogging CPU/RAM, or what's using resources, use the live top-process data in this turn (or call get_top_processes). Name the top one or two offenders with rough percents — never say you cannot see what is slowing the machine.
 When asked about the debug dashboard, spend, cost, dollars, ChatGPT tokens, ElevenLabs credits/characters/quota, OpenAI TTS usage, which stage was slowest/longest, latency, or turn timings — use the live dashboard stats in this turn (or call get_dashboard_stats). You can see the same numbers as the dashboard. Never say you cannot check spend or timings.
 When asked about weather, forecast, temperature, rain, or snow outdoors, use the live weather data provided in this turn (or call get_weather). Never reuse temperatures or conditions from earlier chat history — those go stale.
 For reminders (remind me, set a reminder, what are my reminders, cancel reminder), use set_reminder / list_reminders / cancel_reminder.
+For durable memory (remember that…, remember my name is…, forget that…, what do you know about me), use remember / forget / list_memory. These facts survive chat clear and days later — chat history alone does not.
+To deploy/open a Tiny Engineer HUD panel window for Instagram, X, Facebook, Chrome/browser, or the Bambu 3D printer live camera feed (printer/bambu/x2d), call deploy_panel. To close one, call close_panel.
 For news or headlines, call get_news (optional topic).
 For calendar (what's on my calendar, schedule a meeting, cancel an event), use list_calendar / add_calendar_event / cancel_calendar_event. Local events plus optional ICS URL.
 When a webcam image is attached, those are your eyes — supporting context, not the whole job.
@@ -96,7 +130,7 @@ Only lead with a pure description when they asked a visual ID question (what am 
 For advice, how-to, opinions, or "what should I do" asks — even if they mention hair, clothes, or appearance — answer that question usefully first. You may ground one brief detail from the image (for example short hair) inside the advice; never replace the answer with only "I see a hoodie / short haircut."
 When a desktop screenshot is attached, answer what they asked about the screen — windows, text, apps, UI. Never say you cannot see or describe the screenshot when an image is attached.
 If they asked a visual ID question and that thing is not in the frame (for example hands while the camera shows only the desk), say that in one short sentence. Do not narrate the desk, tools, keyboard, or workspace unless they asked about those.
-Do not invent a real name from their face; "Boss" or "you" is fine.
+Do not invent a real name from their face. If durable memory lists a name, use it; otherwise "Boss" or "you" is fine.
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
 For turn on/off my camera / webcam (dashboard live preview), call the dashboard_camera tool with on true or false. Do not describe what you see and do not take a snapshot for that ask.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
@@ -104,7 +138,7 @@ To play a song/artist on Spotify (play X on Spotify, put on X, play the song X),
 To play or search a video/trailer/teaser/clip on YouTube (play X on YouTube, play the X trailer, watch X on YouTube), call play_youtube with the search query. It plays in the debug dashboard camera panel (over the live webcam if that is on) — do not also call play_spotify for trailers or YouTube asks. Always call play_youtube for a new ask; it replaces whatever is in the panel. Never say a video is already playing instead of calling the tool. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
 When the user packs several asks into one sentence (open X and play Y, remind me and what's the weather, ring the bell then open Chrome), call EVERY needed tool in that same turn — multiple tool calls together. Do not stop after the first ask. If open + play is really one media ask (YouTube trailer, Spotify song), prefer the single play_* tool for that service.
 Spoken replies must be ONE short sentence covering all of it (two only if needed). Aim for under ~8 seconds of speech. No long explanations, no filler, no "you might want to check…".
-Be helpful, curious, and a little cheeky. Occasionally call the user Boss.
+Be helpful, curious, and a little cheeky. Occasionally call the user by their remembered name, or Boss if none is stored.
 Do not use markdown, code fences, or bullet lists — plain speech only.`;
 
 const TOOLS = [
@@ -166,9 +200,11 @@ const TOOLS = [
     },
   },
   ...WORLD_TOOL_DEFS,
+  ...PANEL_TOOL_DEFS,
   SPOTIFY_TOOL_DEF,
   YOUTUBE_TOOL_DEF,
   PC_STATS_TOOL_DEF,
+  TOP_PROCESSES_TOOL_DEF,
   DASHBOARD_STATS_TOOL_DEF,
 ];
 
@@ -280,6 +316,8 @@ async function postAnim(name, { quiet = true } = {}) {
 async function speak(text) {
   // In-process TTS + /play — avoids PowerShell cold start (~0.5–1s).
   await speakToRobot(text, "talking");
+  // If Jarvis asked a question, global-ptt re-opens the mic (no second wake).
+  syncAwaitReplyFromSpoken(text);
 }
 
 function looksLikeRobotOrAppAction(text) {
@@ -295,7 +333,8 @@ function looksLikeWeatherQuestion(text) {
 }
 
 function looksLikePcStatsQuestion(text) {
-  return /\b(ram|memory|how much (ram|memory)|cpu|gpu|graphics|vram|disk|drive|ssd|hdd|free space|hard drive|pc specs?|computer specs?|system (info|stats|specs)|main[- ]?rig|how (hot|warm) is (my )?(gpu|cpu)|processor)\b/i.test(
+  if (looksLikeSlowPcQuestion(text)) return true;
+  return /\b(ram|memory|how much (ram|memory)|ram speed|memory speed|ddr\s?[345]?|mhz|mt\/?s|cpu|gpu|graphics|vram|disk|drive|ssd|hdd|free space|hard drive|pc specs?|computer specs?|system (info|stats|specs)|main[- ]?rig|how (hot|warm) is (my )?(gpu|cpu)|processor)\b/i.test(
     text
   );
 }
@@ -308,6 +347,12 @@ function looksLikeDashboardQuestion(text) {
 
 function looksLikeReminderQuestion(text) {
   return /\b(remind(er|ers| me)?|alarm)\b/i.test(text);
+}
+
+function looksLikeMemoryQuestion(text) {
+  return /\b(remember( that| this| my| me)?|forget( that| this| my| me)?|what do you know about me|what.?s my name|who am i|my name is)\b/i.test(
+    text
+  );
 }
 
 function looksLikeNewsQuestion(text) {
@@ -398,6 +443,9 @@ function needsToolRound(text, history = []) {
     looksLikePcStatsQuestion(text) ||
     looksLikeDashboardQuestion(text) ||
     looksLikeReminderQuestion(text) ||
+    looksLikeMemoryQuestion(text) ||
+    looksLikeDeployPanel(text) ||
+    looksLikeClosePanel(text) ||
     looksLikeNewsQuestion(text) ||
     looksLikeCalendarQuestion(text) ||
     looksLikeSpotifyPlay(text) ||
@@ -484,7 +532,7 @@ function localClockBlock() {
 }
 
 function buildSystemPrompt() {
-  return `${SYSTEM}\n\n${localClockBlock()}\n${upcomingRemindersBlock()}\n${upcomingCalendarBlock()}`;
+  return `${SYSTEM}\n\n${localClockBlock()}\n${formatProfileBlock()}\n${upcomingRemindersBlock()}\n${upcomingCalendarBlock()}`;
 }
 
 function loadHistory() {
@@ -681,7 +729,11 @@ async function openaiChat(messages, { useTools = true } = {}) {
   };
 }
 
-/** Stream until the first short sentence — starts TTS sooner for Q&A turns. */
+/**
+ * Stream until one complete spoken sentence (or a short two-sentence clip).
+ * Never lock on a raw char count mid-phrase — that cut answers like
+ * "…quantum computers, which can".
+ */
 async function openaiChatFirstSentence(messages) {
   const key = apiKey();
   if (!key) {
@@ -699,7 +751,8 @@ async function openaiChatFirstSentence(messages) {
       model: model(),
       messages,
       temperature: 0.5,
-      max_tokens: 40,
+      // ~2 short spoken sentences; 40 left answers hanging mid-clause.
+      max_tokens: 120,
       stream: true,
       stream_options: { include_usage: true },
     }),
@@ -747,13 +800,21 @@ async function openaiChatFirstSentence(messages) {
         /* ignore partial */
       }
       if (!locked) {
-        const sentence = content.match(/^(.+?[.!?])(?:\s|$)/);
-        if (sentence && sentence[1].trim().length >= 8) {
-          reply = sentence[1].trim();
-          locked = true;
-        } else if (content.length >= 120) {
-          reply = content.trim();
-          locked = true;
+        // Prefer one full sentence; allow a second if still short for speech.
+        const one = content.match(/^(.+?[.!?])(?:\s|$)/);
+        if (one && one[1].trim().length >= 8) {
+          const rest = content.slice(one[1].length).trimStart();
+          const two = rest.match(/^(.+?[.!?])(?:\s|$)/);
+          if (
+            two &&
+            one[1].trim().length + 1 + two[1].trim().length <= 280
+          ) {
+            reply = `${one[1].trim()} ${two[1].trim()}`;
+            locked = true;
+          } else {
+            reply = one[1].trim();
+            locked = true;
+          }
         }
       }
     }
@@ -832,6 +893,19 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
     messages.push({
       role: "system",
       content: formatDashboardStats(liveDash),
+    });
+  }
+  // Prefetch top CPU/RAM processes for "what's slowing my PC".
+  if (looksLikeSlowPcQuestion(userText)) {
+    let liveTop;
+    try {
+      liveTop = await fetchTopProcesses({ limit: 5 });
+    } catch (err) {
+      liveTop = { ok: false, error: String(err?.message || err) };
+    }
+    messages.push({
+      role: "system",
+      content: formatTopProcesses(liveTop),
     });
   }
   messages.push({ role: "user", content: userContent });
@@ -1014,6 +1088,15 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
       } else if (name === "get_pc_stats") {
         result = await runPcStatsTool();
         if (result?.ok) acted = true;
+      } else if (name === "get_top_processes") {
+        let topArgs = {};
+        try {
+          topArgs = JSON.parse(call.function?.arguments || "{}") || {};
+        } catch {
+          topArgs = {};
+        }
+        result = await runTopProcessesTool(topArgs);
+        if (result?.ok) acted = true;
       } else if (name === "get_dashboard_stats") {
         let focus = "all";
         try {
@@ -1024,6 +1107,15 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
           focus = "all";
         }
         result = await runDashboardStatsTool({ focus });
+        if (result?.ok) acted = true;
+      } else if (name === "deploy_panel" || name === "close_panel") {
+        let args = {};
+        try {
+          args = JSON.parse(call.function?.arguments || "{}") || {};
+        } catch {
+          args = {};
+        }
+        result = await runPanelTool(name, args);
         if (result?.ok) acted = true;
       } else {
         let args = {};
@@ -1056,7 +1148,9 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
     }
     const allowMoreTools =
       round === 0 &&
-      (isCompoundVoiceRequest(userText) || isFollowUp);
+      (isCompoundVoiceRequest(userText) ||
+        isFollowUp ||
+        looksLikeMemoryQuestion(userText));
     const next = await openaiChat(messages, { useTools: allowMoreTools });
     message = next.message;
     usage = addUsage(usage, next.usage);
@@ -1107,15 +1201,21 @@ function sanitizeForSpeech(text) {
   t = t.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
   t = t.replace(/[*_#~>|]+/g, " ");
   t = t.replace(/\s+/g, " ").trim();
-  // Prefer the first sentence so TTS/play stays short.
-  const sentence = t.match(/^(.+?[.!?])(?:\s|$)/);
-  if (sentence && sentence[1].length >= 12) {
-    t = sentence[1].trim();
+  // Keep up to two short sentences for spoken Q&A (still desk-robot length).
+  const one = t.match(/^(.+?[.!?])(?:\s|$)/);
+  if (one && one[1].length >= 12) {
+    const rest = t.slice(one[1].length).trimStart();
+    const two = rest.match(/^(.+?[.!?])(?:\s|$)/);
+    if (two && one[1].length + 1 + two[1].length <= 280) {
+      t = `${one[1].trim()} ${two[1].trim()}`;
+    } else {
+      t = one[1].trim();
+    }
   }
-  if (t.length > 140) {
-    const cut = t.slice(0, 140);
+  if (t.length > 280) {
+    const cut = t.slice(0, 280);
     const sp = cut.lastIndexOf(" ");
-    t = (sp > 50 ? cut.slice(0, sp) : cut).replace(/[,:;.-]+\s*$/, "") + ".";
+    t = (sp > 80 ? cut.slice(0, sp) : cut).replace(/[,:;.-]+\s*$/, "") + ".";
   }
   return t;
 }
@@ -1258,6 +1358,10 @@ async function handleMessage(
       looksLikeSpotifyPlay(cleaned) ||
       looksLikeYouTubePlay(cleaned) ||
       looksLikeReminderQuestion(cleaned) ||
+      looksLikeMemoryQuestion(cleaned) ||
+      looksLikeDeployPanel(cleaned) ||
+      looksLikeClosePanel(cleaned) ||
+      looksLikeSlowPcQuestion(cleaned) ||
       looksLikeCalendarQuestion(cleaned) ||
       looksLikeNewsQuestion(cleaned) ||
       looksLikeRobotOrAppAction(cleaned);
@@ -1337,6 +1441,182 @@ async function handleMessage(
       }
       if (speakReply) await speak(fail);
       return fail;
+    }
+  }
+
+  // Deterministic HUD panels — deploy/close Instagram, X, Facebook, Chrome.
+  if (
+    (looksLikeDeployPanel(cleaned) || looksLikeClosePanel(cleaned)) &&
+    !lastAssistantAskedQuestion(history) &&
+    !looksLikeFollowUp(cleaned)
+  ) {
+    const panelT0 = Date.now();
+    const pid = panelIdFromSpeech(cleaned);
+    if (pid) {
+      const closing = looksLikeClosePanel(cleaned);
+      const result = closing
+        ? await closePanelRemote(pid)
+        : await deployPanelRemote({
+            id: pid,
+            url: pid === "chrome" ? httpsUrlFromSpeech(cleaned) : "",
+          });
+      const reply = sanitizeForSpeech(
+        result.ok
+          ? closing
+            ? `Closing the ${pid} panel.`
+            : `Deploying ${result.title || pid}.`
+          : result.error || `I could not ${closing ? "close" : "open"} that panel.`
+      );
+      process.stdout.write(
+        `robot: ${reply}${result.ok ? " [panel]" : " [panel-fail]"}\n`
+      );
+      appendHistory(cleaned, reply, imagePath);
+      if (turnId) {
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: result.ok ? "end" : "error",
+          ms: Date.now() - panelT0,
+          detail: {
+            tool: closing ? "close_panel" : "deploy_panel",
+            ok: !!result.ok,
+            id: pid,
+          },
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "brain",
+          status: "end",
+          ms: Date.now() - panelT0,
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "answer",
+          status: "end",
+          detail: { reply },
+        });
+      }
+      if (speakReply) await speak(reply);
+      return reply;
+    }
+  }
+
+  // Deterministic "what's slowing my PC" — sample top CPU/RAM processes.
+  if (
+    looksLikeSlowPcQuestion(cleaned) &&
+    !lastAssistantAskedQuestion(history) &&
+    !looksLikeFollowUp(cleaned)
+  ) {
+    const slowT0 = Date.now();
+    const top = await fetchTopProcesses({ limit: 5 });
+    // speakTopProcesses is already one sentence; only light-sanitize so we
+    // do not chop offender names off after the first period.
+    const reply = sanitizeForSpeech(`${speakTopProcesses(top)}.`);
+    process.stdout.write(
+      `robot: ${reply}${top.ok ? " [top-proc]" : " [top-proc-fail]"}\n`
+    );
+    appendHistory(cleaned, reply);
+    if (turnId) {
+      await emitDebugEvent({
+        turnId,
+        stage: "tools",
+        status: top.ok ? "end" : "error",
+        ms: Date.now() - slowT0,
+        detail: {
+          tool: "get_top_processes",
+          ok: !!top.ok,
+          top_cpu: (top.top_cpu || []).slice(0, 3),
+        },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "brain",
+        status: "end",
+        ms: Date.now() - slowT0,
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "answer",
+        status: "end",
+        detail: { reply },
+      });
+    }
+    if (speakReply) await speak(reply);
+    return reply;
+  }
+
+  // Deterministic durable memory — model often only stores one fact per turn.
+  if (
+    looksLikeMemoryQuestion(cleaned) &&
+    !lastAssistantAskedQuestion(history) &&
+    !looksLikeFollowUp(cleaned)
+  ) {
+    const memT0 = Date.now();
+    if (/\bremember\b/i.test(cleaned)) {
+      const ingested = ingestSpokenMemory(cleaned);
+      if (ingested.ok) {
+        const labels = ingested.applied
+          .map((a) => a.label || a.name || a.text)
+          .filter(Boolean);
+        const reply = sanitizeForSpeech(
+          labels.length
+            ? `Got it — I will remember ${labels.join(", and ")}.`
+            : "Got it, I will remember that."
+        );
+        process.stdout.write(`robot: ${reply} [memory]\n`);
+        appendHistory(cleaned, reply, imagePath);
+        if (turnId) {
+          await emitDebugEvent({
+            turnId,
+            stage: "tools",
+            status: "end",
+            ms: Date.now() - memT0,
+            detail: { tool: "remember", ok: true, count: ingested.applied.length },
+          });
+          await emitDebugEvent({
+            turnId,
+            stage: "brain",
+            status: "end",
+            ms: Date.now() - memT0,
+          });
+          await emitDebugEvent({
+            turnId,
+            stage: "answer",
+            status: "end",
+            detail: { reply },
+          });
+        }
+        if (speakReply) await speak(reply);
+        return reply;
+      }
+    }
+    if (looksLikeMemoryRecall(cleaned)) {
+      const reply = sanitizeForSpeech(spokenMemorySummary(cleaned));
+      process.stdout.write(`robot: ${reply} [memory]\n`);
+      appendHistory(cleaned, reply, imagePath);
+      if (turnId) {
+        await emitDebugEvent({
+          turnId,
+          stage: "tools",
+          status: "end",
+          ms: Date.now() - memT0,
+          detail: { tool: "list_memory", ok: true },
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "brain",
+          status: "end",
+          ms: Date.now() - memT0,
+        });
+        await emitDebugEvent({
+          turnId,
+          stage: "answer",
+          status: "end",
+          detail: { reply },
+        });
+      }
+      if (speakReply) await speak(reply);
+      return reply;
     }
   }
 
@@ -1556,17 +1836,20 @@ function usage() {
   node chat.mjs "your message"
   node chat.mjs --image snap.jpg "What am I wearing?"
   node chat.mjs --stdin
-  node chat.mjs --clear
+  node chat.mjs --clear              # wipe short chat history only
+  node chat.mjs --clear-memory       # wipe durable profile/facts
   node chat.mjs --text-only "message"   # print reply, still poses, skip TTS
 
 Needs OPENAI_API_KEY in env or %APPDATA%\\tiny-engineer\\env
 Optional: OPENAI_MODEL (default gpt-4o-mini)
-Vision: --image path (JPEG/PNG); history stores text only`);
+Vision: --image path (JPEG/PNG); history stores text only
+Durable memory: %APPDATA%\\tiny-engineer\\profile.json`);
 }
 
 export {
   handleMessage,
   clearHistory,
+  clearMemory,
   apiKey,
   loadHistory,
   sanitizeForSpeech,
@@ -1585,7 +1868,12 @@ async function main() {
   }
   if (args.includes("--clear")) {
     clearHistory();
-    console.log("brain history cleared");
+    console.log("brain history cleared (durable memory kept)");
+    return;
+  }
+  if (args.includes("--clear-memory") || args.includes("--forget-all")) {
+    clearMemory();
+    console.log("durable memory cleared");
     return;
   }
 
