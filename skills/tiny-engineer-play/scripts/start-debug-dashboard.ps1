@@ -1,4 +1,4 @@
-# Start the Tiny Engineer live debug dashboard (localhost:8766)
+﻿# Start the Tiny Engineer live debug dashboard (localhost:8766)
 # and open it in a borderless window (no browser chrome).
 param(
   [switch]$NoBrowser,
@@ -39,7 +39,12 @@ function Test-DebugHubCurrent {
     # New: GET /camera desired-state for voice "turn on my camera".
     $cam = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 `
       "http://127.0.0.1:8766/camera"
-    return ($cam -eq "200")
+    if ($cam -ne "200") { return $false }
+    # New: /system-stats includes SMBIOS board I/O (boardPorts).
+    $stats = & curl.exe -s --connect-timeout 1 --max-time 2 `
+      "http://127.0.0.1:8766/system-stats" 2>$null
+    if (-not $stats -or $stats -notmatch '"boardPorts"') { return $false }
+    return $true
   } catch {
     return $false
   }
@@ -54,10 +59,12 @@ function Get-DebugWindowProcesses {
 }
 
 function Restart-DebugWindow([string]$DashboardUrl) {
+  # Must fully kill the old STA host — a second launch only raises the stale window
+  # (mutex) and never loads the camera poll bridge.
   Get-DebugWindowProcesses | ForEach-Object {
     try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
   }
-  Start-Sleep -Milliseconds 500
+  Start-Sleep -Milliseconds 900
   if (-not (Test-Path -LiteralPath $openWin)) { return }
   Start-Process -FilePath "powershell.exe" -ArgumentList @(
     "-STA",

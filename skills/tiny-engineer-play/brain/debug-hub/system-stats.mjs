@@ -92,6 +92,49 @@ try {
     }
   })
 } catch {}
+$boardManufacturer = ''
+$boardProduct = ''
+$boardVersion = ''
+try {
+  $board = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+  if ($board) {
+    $boardManufacturer = Sanitize ([string]$board.Manufacturer)
+    $boardProduct = Sanitize ([string]$board.Product)
+    $boardVersion = Sanitize ([string]$board.Version)
+  }
+} catch {}
+# SMBIOS connectors / expansion slots (I/O panel + headers + PCIe/M.2).
+$boardPorts = @()
+try {
+  $boardPorts = @(Get-CimInstance Win32_PortConnector | ForEach-Object {
+    $ext = Sanitize ([string]$_.ExternalReferenceDesignator)
+    $inn = Sanitize ([string]$_.InternalReferenceDesignator)
+    $label = if ($ext) { $ext } elseif ($inn) { $inn } else { '' }
+    if (-not $label) { return }
+    [ordered]@{
+      label = $label
+      portType = $(try { [int]$_.PortType } catch { 0 })
+    }
+  })
+} catch {}
+$boardSlots = @()
+try {
+  $boardSlots = @(Get-CimInstance Win32_SystemSlot | ForEach-Object {
+    $name = Sanitize ([string]$_.SlotDesignation)
+    if (-not $name) { return }
+    $usage = 0
+    try { $usage = [int]$_.CurrentUsage } catch {}
+    [ordered]@{
+      name = $name
+      # SMBIOS: 3 = available, 4 = in use
+      inUse = [bool]($usage -eq 4)
+    }
+  })
+} catch {}
+$cpuExtClock = 0
+try {
+  $cpuExtClock = [int]((Get-CimInstance Win32_Processor | Select-Object -First 1).ExtClock)
+} catch {}
 # -Depth keeps nested disk/net/app objects; wrap singles so JSON stays arrays.
 $payload = [ordered]@{
   cpu = $cpu
@@ -104,6 +147,12 @@ $payload = [ordered]@{
   nets = @($nets)
   apps = @($apps)
   ramSticks = @($ramSticks)
+  boardManufacturer = $boardManufacturer
+  boardProduct = $boardProduct
+  boardVersion = $boardVersion
+  boardPorts = @($boardPorts)
+  boardSlots = @($boardSlots)
+  cpuExtClock = $cpuExtClock
   hostname = Sanitize ([string]$env:COMPUTERNAME)
   t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 }
@@ -169,6 +218,8 @@ async function sampleRaw() {
     raw.nets = asArray(raw.nets);
     raw.apps = asArray(raw.apps);
     raw.ramSticks = asArray(raw.ramSticks);
+    raw.boardPorts = asArray(raw.boardPorts);
+    raw.boardSlots = asArray(raw.boardSlots);
     return raw;
   } catch {
     const total = os.totalmem();
@@ -339,6 +390,23 @@ export async function refreshSystemStats() {
     cpu,
     cpuName: String(raw.cpuName || "").trim() || null,
     cpuCores: Number(raw.cpuCores) || os.cpus()?.length || null,
+    boardManufacturer: String(raw.boardManufacturer || "").trim() || null,
+    boardProduct: String(raw.boardProduct || "").trim() || null,
+    boardVersion: String(raw.boardVersion || "").trim() || null,
+    boardPorts: (Array.isArray(raw.boardPorts) ? raw.boardPorts : asArray(raw.boardPorts))
+      .map((p) => ({
+        label: String(p?.label || "").trim(),
+        portType: Number(p?.portType) || 0,
+      }))
+      .filter((p) => p.label),
+    boardSlots: (Array.isArray(raw.boardSlots) ? raw.boardSlots : asArray(raw.boardSlots))
+      .map((s) => ({
+        name: String(s?.name || "").trim(),
+        inUse: Boolean(s?.inUse),
+      }))
+      .filter((s) => s.name),
+    cpuExtClockMhz:
+      Number(raw.cpuExtClock) > 0 ? Number(raw.cpuExtClock) : null,
     memTotal,
     memFree,
     memUsed,

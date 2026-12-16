@@ -49,6 +49,112 @@ function niceProcName(name) {
   return n.length <= 24 ? n : n.slice(0, 21) + "...";
 }
 
+/**
+ * Classify SMBIOS PortConnector / SystemSlot labels into speakable I/O counts.
+ * Vendor silkscreens vary (ASUS U10G_*, MSI USB3_*, …); heuristics cover common boards.
+ */
+export function summarizeMotherboardIo(s) {
+  const ports = Array.isArray(s?.boardPorts) ? s.boardPorts : [];
+  const slots = Array.isArray(s?.boardSlots) ? s.boardSlots : [];
+  const counts = {
+    usb4_40gbps: 0,
+    usb_20gbps: 0,
+    usb_10gbps: 0,
+    usb_5gbps: 0,
+    usb_other: 0,
+    hdmi: 0,
+    displayport: 0,
+    ethernet: 0,
+    audio: 0,
+    sata: 0,
+    m2_storage: 0,
+    m2_wifi: 0,
+    fan_headers: 0,
+    rgb_headers: 0,
+  };
+  const raw_labels = [];
+  for (const p of ports) {
+    const label = String(p?.label || "").trim();
+    if (!label) continue;
+    raw_labels.push(label);
+    const u = label.toUpperCase();
+    if (/^U40G_|USB4|THUNDERBOLT/i.test(u)) counts.usb4_40gbps += 1;
+    else if (/^U20G_|USB.?20/i.test(u)) counts.usb_20gbps += 1;
+    else if (/^U10G_|USB.?10|USB3\.2.*10/i.test(u)) counts.usb_10gbps += 1;
+    else if (/^U5G_|USB.?5(?!\d)|USB3\.0|USB3\.1(?!\s*GEN.?2)/i.test(u))
+      counts.usb_5gbps += 1;
+    else if (/^USB_|USB/i.test(u)) counts.usb_other += 1;
+    else if (/HDMI/i.test(u)) counts.hdmi += 1;
+    else if (/DISPLAY\s*PORT|^DP\b/i.test(u)) counts.displayport += 1;
+    else if (/^LAN\b|ETHERNET|RJ.?45/i.test(u)) counts.ethernet += 1;
+    else if (/AUDIO/i.test(u)) counts.audio += 1;
+    else if (/SATA/i.test(u)) {
+      // SATA6G_12 / SATA6G_34 → two ports each when silkscreen encodes a pair.
+      const pair = u.match(/SATA\d*G?_?(\d)(\d)\b/);
+      counts.sata += pair ? 2 : 1;
+    } else if (/M\.?2.*WIFI|WIFI.*M\.?2/i.test(u)) counts.m2_wifi += 1;
+    else if (/M\.?2/i.test(u)) counts.m2_storage += 1;
+    else if (/FAN|AIO_PUMP|CPU_OPT/i.test(u)) counts.fan_headers += 1;
+    else if (/^ADD_|ARGB|RGB|ADDRESSABLE/i.test(u)) counts.rgb_headers += 1;
+  }
+
+  const expansion = slots.map((slot) => {
+    const name = String(slot?.name || "").replace(/\)+$/, ")").trim();
+    let kind = "slot";
+    if (/PCIE|PCIEX/i.test(name)) kind = "pcie";
+    else if (/M\.?2.*WIFI|WIFI/i.test(name)) kind = "m2_wifi";
+    else if (/M\.?2/i.test(name)) kind = "m2";
+    return {
+      name,
+      kind,
+      in_use: Boolean(slot?.inUse),
+    };
+  });
+
+  const port_bits = [];
+  const pushCount = (n, label) => {
+    if (n > 0) port_bits.push(`${n}× ${label}`);
+  };
+  pushCount(counts.usb4_40gbps, "USB4 / 40 Gbps");
+  pushCount(counts.usb_20gbps, "USB 20 Gbps");
+  pushCount(counts.usb_10gbps, "USB 10 Gbps");
+  pushCount(counts.usb_5gbps, "USB 5 Gbps");
+  pushCount(counts.usb_other, "USB (other/header)");
+  pushCount(counts.hdmi, "HDMI");
+  pushCount(counts.displayport, "DisplayPort");
+  pushCount(counts.ethernet, "Ethernet");
+  pushCount(counts.audio, "audio jack/header");
+  pushCount(counts.sata, "SATA");
+  pushCount(counts.m2_storage, "M.2 storage");
+  pushCount(counts.m2_wifi, "M.2 Wi-Fi");
+  pushCount(counts.fan_headers, "fan/pump header");
+  pushCount(counts.rgb_headers, "RGB header");
+
+  const slot_bits = expansion.map((e) => {
+    const use = e.in_use ? "in use" : "free";
+    return `${e.name} (${use})`;
+  });
+
+  const cpu_base_clock_mhz =
+    s?.cpuExtClockMhz != null && Number(s.cpuExtClockMhz) > 0
+      ? Number(s.cpuExtClockMhz)
+      : null;
+
+  if (!port_bits.length && !slot_bits.length && cpu_base_clock_mhz == null) {
+    return null;
+  }
+
+  return {
+    cpu_base_clock_mhz,
+    // Memory bus rate is the DIMM configured speed (already on the parent summary).
+    ports_summary: port_bits.length ? port_bits.join(", ") : null,
+    slots_summary: slot_bits.length ? slot_bits.join(", ") : null,
+    port_counts: counts,
+    expansion,
+    connector_count: raw_labels.length,
+  };
+}
+
 /** Compact JSON the model can speak from. */
 export function summarizePcStats(s) {
   if (!s?.ok && !s?.memTotal) {
@@ -76,6 +182,32 @@ export function summarizePcStats(s) {
     cpu_name: s.cpuName ? String(s.cpuName).replace(/\s+/g, " ").trim() : null,
     cpu_cores: s.cpuCores ?? null,
     cpu_load_pct: Number.isFinite(Number(s.cpu)) ? Math.round(Number(s.cpu)) : null,
+    motherboard: (() => {
+      let mfr = String(s.boardManufacturer || "").replace(/\s+/g, " ").trim();
+      const prod = String(s.boardProduct || "").replace(/\s+/g, " ").trim();
+      // Prefer product alone when it already includes the brand (e.g. ROG STRIX…).
+      mfr = mfr
+        .replace(/^ASUSTeK( COMPUTER INC\.?)?$/i, "ASUS")
+        .replace(/^Micro-Star International.*$/i, "MSI")
+        .replace(/^Gigabyte Technology.*$/i, "Gigabyte")
+        .replace(/^ASRock( Inc\.?)?$/i, "ASRock");
+      if (!prod && !mfr) return null;
+      // Skip useless OEM placeholders.
+      if (/^to be filled/i.test(prod) || /^default string$/i.test(prod)) {
+        return mfr || null;
+      }
+      if (!prod) return mfr;
+      // Avoid "ASUS ROG …" duplication when product already starts with brand.
+      if (mfr && new RegExp(`^${mfr}\\b`, "i").test(prod)) return prod;
+      return mfr ? `${mfr} ${prod}` : prod;
+    })(),
+    motherboard_manufacturer: s.boardManufacturer
+      ? String(s.boardManufacturer).replace(/\s+/g, " ").trim()
+      : null,
+    motherboard_product: s.boardProduct
+      ? String(s.boardProduct).replace(/\s+/g, " ").trim()
+      : null,
+    motherboard_io: summarizeMotherboardIo(s),
     ram_total_gb: gb(s.memTotal),
     ram_used_gb: gb(s.memUsed),
     ram_free_gb: gb(s.memFree),
@@ -108,15 +240,22 @@ export function summarizePcStats(s) {
   };
 }
 
+function hasBoardFields(raw) {
+  // Stale hubs omit these keys entirely; require I/O sample too once present.
+  if (!raw || typeof raw !== "object") return false;
+  return Object.prototype.hasOwnProperty.call(raw, "boardPorts");
+}
+
 export async function fetchPcStats() {
-  // 1) Live hub (dashboard already samples every 2s).
+  // 1) Live hub (dashboard already samples every 2s). Skip if the hub is
+  // still on an older system-stats build without Win32_BaseBoard fields.
   try {
     const res = await fetch(`${HUB_BASE}/system-stats`, {
       signal: AbortSignal.timeout(600),
     });
     if (res.ok) {
       const raw = await res.json();
-      if (raw && (raw.ok || raw.memTotal)) {
+      if (raw && (raw.ok || raw.memTotal) && hasBoardFields(raw)) {
         return summarizePcStats(raw);
       }
     }
@@ -126,7 +265,12 @@ export async function fetchPcStats() {
 
   // 2) In-process cache from a prior sample in this process.
   const cached = getSystemStatsCached();
-  if (cached?.ok && cached.t && Date.now() - cached.t < 5000) {
+  if (
+    cached?.ok &&
+    cached.t &&
+    Date.now() - cached.t < 5000 &&
+    hasBoardFields(cached)
+  ) {
     return summarizePcStats(cached);
   }
 
@@ -352,7 +496,7 @@ export const PC_STATS_TOOL_DEF = {
   function: {
     name: "get_pc_stats",
     description:
-      "Read this Windows PC's live specs and load: RAM total/used, RAM speed (MT/s) and DDR type, CPU name/load, GPU name/temp, disk free space, and top windowed apps by RAM. Use for questions about memory, RAM speed, DDR, CPU, GPU, drives, or PC specs.",
+      "Read this Windows PC's live specs and load: motherboard make/model plus I/O (USB/SATA/M.2/HDMI/LAN counts), PCIe/M.2 slots in use, CPU base/bus clock, RAM total/used, RAM/memory-bus speed (MT/s) and DDR type, CPU name/load, GPU name/temp, disk free space, and top windowed apps by RAM. Use for motherboard ports/slots/bus, memory, DDR, CPU, GPU, drives, or PC specs.",
     parameters: {
       type: "object",
       properties: {},

@@ -195,8 +195,9 @@ robot.
 **Short chat history** — `%APPDATA%\tiny-engineer\brain-history.json` (keeps
 ~8 turns, expires after 45 minutes). After a normal statement, say **Hey Jarvis**
 again for follow-ups like “play it” or “what about tomorrow”. When Jarvis’s
-spoken reply ends with a question, global-ptt leaves the mic open so you can
-answer without waking again (same pattern as the screenshot follow-up).
+spoken reply ends with a question, global-ptt leaves the mic open (no second
+wake beep) so you can answer right away — same pattern as the screenshot
+follow-up, with a tighter silence end so the next reply starts sooner.
 
 **Durable memory** — `%APPDATA%\tiny-engineer\profile.json` (name + facts).
 Survives `/clear`, the 45‑minute history TTL, and reboots. Say “remember my
@@ -234,9 +235,10 @@ The brain always sees the PC clock (time/date/day). Desk tools:
 - **Memory** — durable name/facts in `profile.json` (`remember` / `forget` /
   `list_memory`); not the same as short chat history
 - **PC load / specs** — “what’s slowing my computer” samples top processes
-  (`get_top_processes`); “how much RAM”, “what’s my RAM speed”, CPU/GPU/disk
-  use `get_pc_stats` / the debug hub (includes DDR type + MT/s when Windows
-  reports them)
+  (`get_top_processes`); “how much RAM”, “what’s my RAM speed”, “what
+  motherboard”, “what ports does my board have”, CPU/GPU/disk use
+  `get_pc_stats` / the debug hub (board make/model, SMBIOS port/slot I/O,
+  CPU base clock, DDR type + MT/s when Windows reports them)
 - **HUD panels** — “deploy Instagram” / X / Facebook / Chrome opens a second
   frameless WebView2 window (same drag/resize chrome as the debug HUD) pointed
   at the live site. “Close Instagram panel” writes a close flag. Needs the

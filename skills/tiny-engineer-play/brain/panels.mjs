@@ -21,20 +21,68 @@ export const PANEL_CATALOG = {
   instagram: {
     title: "Tiny Engineer · Instagram",
     url: "https://www.instagram.com/",
+    aliases: ["insta", "ig"],
   },
   x: {
     title: "Tiny Engineer · X",
     url: "https://x.com/",
-    aliases: ["twitter"],
+    aliases: ["twitter", "tweet"],
   },
   facebook: {
     title: "Tiny Engineer · Facebook",
     url: "https://www.facebook.com/",
+    aliases: ["fb"],
+  },
+  youtube: {
+    title: "Tiny Engineer · YouTube",
+    url: "https://www.youtube.com/",
+    aliases: ["yt"],
+  },
+  discord: {
+    title: "Tiny Engineer · Discord",
+    url: "https://discord.com/app",
+  },
+  reddit: {
+    title: "Tiny Engineer · Reddit",
+    url: "https://www.reddit.com/",
+  },
+  gmail: {
+    title: "Tiny Engineer · Gmail",
+    url: "https://mail.google.com/",
+    aliases: ["email", "mail", "googlemail"],
+  },
+  github: {
+    title: "Tiny Engineer · GitHub",
+    url: "https://github.com/",
+  },
+  twitch: {
+    title: "Tiny Engineer · Twitch",
+    url: "https://www.twitch.tv/",
+  },
+  tiktok: {
+    title: "Tiny Engineer · TikTok",
+    url: "https://www.tiktok.com/",
+  },
+  linkedin: {
+    title: "Tiny Engineer · LinkedIn",
+    url: "https://www.linkedin.com/",
+  },
+  whatsapp: {
+    title: "Tiny Engineer · WhatsApp",
+    url: "https://web.whatsapp.com/",
+  },
+  netflix: {
+    title: "Tiny Engineer · Netflix",
+    url: "https://www.netflix.com/",
+  },
+  spotify: {
+    title: "Tiny Engineer · Spotify",
+    url: "https://open.spotify.com/",
   },
   chrome: {
     title: "Tiny Engineer · Chrome",
     url: "https://www.google.com/",
-    aliases: ["browser"],
+    aliases: ["browser", "google"],
   },
   printer: {
     title: "Tiny Engineer · Printer",
@@ -43,6 +91,15 @@ export const PANEL_CATALOG = {
     aliases: ["bambu", "x2d", "3dprinter", "3d-printer"],
   },
 };
+
+export function panelCatalogIds() {
+  return Object.keys(PANEL_CATALOG);
+}
+
+/** Short spoken list for "deploy what?" prompts. */
+export function panelCatalogSpeakList() {
+  return "Instagram, X, YouTube, Discord, Facebook, Reddit, Gmail, GitHub, Twitch, TikTok, LinkedIn, WhatsApp, Netflix, Spotify, Chrome, or the printer feed";
+}
 
 const ALIAS_TO_ID = (() => {
   /** @type {Record<string, string>} */
@@ -258,24 +315,58 @@ export async function closePanelRemote(id) {
 
 /** STT often says "three d" / "3-d" instead of "3d". */
 function normalizePanelSpeech(text) {
-  return String(text || "").replace(
-    /\b(?:three[\s-]*d(?:imensional)?|3[\s-]*d)\b/gi,
-    "3d"
-  );
+  return String(text || "")
+    .replace(/\b(?:three[\s-]*d(?:imensional)?|3[\s-]*d)\b/gi, "3d")
+    .replace(/\byou\s*tubes?\b/gi, "youtube")
+    .replace(/\bwhats\s*apps?\b/gi, "whatsapp")
+    .replace(/\bgit\s*hubs?\b/gi, "github")
+    .replace(/\blinked\s*ins?\b/gi, "linkedin")
+    .replace(/\btik\s*toks?\b/gi, "tiktok")
+    .replace(/\binsta\s*grams?\b/gi, "instagram")
+    .replace(/\bface\s*books?\b/gi, "facebook")
+    .replace(/\bnet\s*flix\b/gi, "netflix")
+    .replace(/\bspot\s*ify\b/gi, "spotify");
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** All catalog ids + aliases, longest first (so "instagram" wins over "ig"). */
+function panelSpeechKeys() {
+  /** @type {{ id: string, key: string }[]} */
+  const keys = [];
+  for (const [id, meta] of Object.entries(PANEL_CATALOG)) {
+    keys.push({ id, key: id });
+    for (const a of meta.aliases || []) {
+      keys.push({ id, key: String(a).toLowerCase() });
+    }
+  }
+  keys.sort((a, b) => b.key.length - a.key.length || a.key.localeCompare(b.key));
+  return keys;
 }
 
 export function looksLikeDeployPanel(text) {
   const t = normalizePanelSpeech(text);
+  // "Deploy" always means HUD panel (not native open_app).
+  if (/\bdeploy\b/i.test(t)) return true;
   if (
-    /\b(deploy|open|launch|show)\s+(the\s+|my\s+)?((3d\s+)?printer(\s+(feed|feet|camera|cam|liveview|live\s*view))?|bambu|x2d)\b/i.test(
+    /\b(open|launch|show)\s+(the\s+|my\s+)?((3d\s+)?printer(\s+(feed|feet|camera|cam|liveview|live\s*view))?|bambu|x2d)(\s+(panel|window|hud))?\b/i.test(
       t
     )
   ) {
     return true;
   }
-  return /\b(deploy|open|launch)\s+(the\s+)?(instagram|x|twitter|facebook|chrome|browser)\b/i.test(
-    t
-  );
+  // "open/launch Instagram panel" (and other catalog apps) → HUD, not OS app.
+  for (const { key } of panelSpeechKeys()) {
+    if (key === "google") continue; // "open google" is ambiguous; require deploy
+    const re = new RegExp(
+      `\\b(open|launch|show)\\s+(the\\s+|my\\s+)?${escapeRegExp(key)}(\\s+(panel|window|hud))?\\b`,
+      "i"
+    );
+    if (re.test(t)) return true;
+  }
+  return false;
 }
 
 export function looksLikeClosePanel(text) {
@@ -287,9 +378,14 @@ export function looksLikeClosePanel(text) {
   ) {
     return true;
   }
-  return /\b(close|dismiss)\s+(the\s+)?(instagram|x|twitter|facebook|chrome|browser)(\s+(panel|window))?\b/i.test(
-    t
-  );
+  for (const { key } of panelSpeechKeys()) {
+    const re = new RegExp(
+      `\\b(close|dismiss)\\s+(the\\s+|my\\s+)?${escapeRegExp(key)}(\\s+(panel|window|hud))?\\b`,
+      "i"
+    );
+    if (re.test(t)) return true;
+  }
+  return false;
 }
 
 export function panelIdFromSpeech(text) {
@@ -297,11 +393,11 @@ export function panelIdFromSpeech(text) {
   if (/\b(bambu|x2d|(3d\s+)?printer)\b/i.test(t)) {
     return "printer";
   }
-  const m = t.match(
-    /\b(instagram|x|twitter|facebook|chrome|browser)\b/i
-  );
-  if (!m) return null;
-  return normalizePanelId(m[1]);
+  for (const { id, key } of panelSpeechKeys()) {
+    const re = new RegExp(`\\b${escapeRegExp(key)}\\b`, "i");
+    if (re.test(t)) return id;
+  }
+  return null;
 }
 
 export function httpsUrlFromSpeech(text) {
@@ -322,15 +418,15 @@ export const PANEL_TOOL_DEFS = [
     function: {
       name: "deploy_panel",
       description:
-        "Open a Tiny Engineer frameless HUD panel window for Instagram, X, Facebook, Chrome/browser, or Bambu 3D printer camera feed. Use for deploy/open Instagram panel, deploy printer feed, etc.",
+        "Open a Tiny Engineer frameless HUD panel window for a web app (Instagram, X, YouTube, Discord, etc.) or the Bambu printer camera. Use whenever the user says deploy <app>, or open/launch <app> panel.",
       parameters: {
         type: "object",
         properties: {
           id: {
             type: "string",
-            enum: ["instagram", "x", "facebook", "chrome", "printer"],
+            enum: panelCatalogIds(),
             description:
-              "Panel id (twitter→x, browser→chrome, bambu/x2d/3d printer→printer)",
+              "Panel id (twitter→x, browser/google→chrome, bambu/x2d/3d printer→printer, yt→youtube, ig→instagram)",
           },
           url: {
             type: "string",
@@ -353,7 +449,7 @@ export const PANEL_TOOL_DEFS = [
         properties: {
           id: {
             type: "string",
-            enum: ["instagram", "x", "facebook", "chrome", "printer"],
+            enum: panelCatalogIds(),
           },
         },
         required: ["id"],

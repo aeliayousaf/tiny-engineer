@@ -50,6 +50,7 @@ import {
   looksLikeDeployPanel,
   looksLikeClosePanel,
   panelIdFromSpeech,
+  panelCatalogSpeakList,
   httpsUrlFromSpeech,
   deployPanelRemote,
   closePanelRemote,
@@ -116,13 +117,13 @@ This is a continuing conversation: use recent chat history to resolve follow-ups
 When you need a clarifying answer from them, end your spoken reply with a real question mark so the mic can stay open for their reply.
 Prefer acting over asking. Do not end replies with a question unless the user explicitly asked you to choose or clarify. If a detail is vague, pick a sensible default or say you need the name in one short statement — do not interrogate.
 The system message includes the PC's live local date and time — use that for "what time is it", "what's the date", day of week, etc. Do not invent the clock.
-When asked about this PC's RAM, memory, CPU, GPU, disk space, free space, or specs, use the live dashboard/PC stats provided in this turn (or call get_dashboard_stats / get_pc_stats). Answer with the real numbers — never say you cannot see the machine. Round RAM to whole gigabytes when speaking.
+When asked about this PC's motherboard, board ports/slots/I/O, bus speed, RAM, memory, CPU, GPU, disk space, free space, or specs, use the live dashboard/PC stats provided in this turn (or call get_dashboard_stats / get_pc_stats). Answer with the real numbers — never say you cannot see the machine. For motherboard detail, use motherboard_io (ports_summary, slots_summary, cpu_base_clock_mhz) and memory-bus MT/s. Round RAM to whole gigabytes when speaking.
 When asked what is slowing the PC, lagging, hogging CPU/RAM, or what's using resources, use the live top-process data in this turn (or call get_top_processes). Name the top one or two offenders with rough percents — never say you cannot see what is slowing the machine.
 When asked about the debug dashboard, spend, cost, dollars, ChatGPT tokens, ElevenLabs credits/characters/quota, OpenAI TTS usage, which stage was slowest/longest, latency, or turn timings — use the live dashboard stats in this turn (or call get_dashboard_stats). You can see the same numbers as the dashboard. Never say you cannot check spend or timings.
 When asked about weather, forecast, temperature, rain, or snow outdoors, use the live weather data provided in this turn (or call get_weather). Never reuse temperatures or conditions from earlier chat history — those go stale.
 For reminders (remind me, set a reminder, what are my reminders, cancel reminder), use set_reminder / list_reminders / cancel_reminder.
 For durable memory (remember that…, remember my name is…, forget that…, what do you know about me), use remember / forget / list_memory. These facts survive chat clear and days later — chat history alone does not.
-To deploy/open a Tiny Engineer HUD panel window for Instagram, X, Facebook, Chrome/browser, or the Bambu 3D printer live camera feed (printer/bambu/x2d), call deploy_panel. To close one, call close_panel.
+When the user says deploy <app> (or open/launch <app> panel), call deploy_panel to open that app in a frameless HUD window — Instagram, X/Twitter, YouTube, Discord, Facebook, Reddit, Gmail, GitHub, Twitch, TikTok, LinkedIn, WhatsApp, Netflix, Spotify, Chrome/browser, or the Bambu printer feed. Never use open_app for "deploy". To close one, call close_panel.
 For news or headlines, call get_news (optional topic).
 For calendar (what's on my calendar, schedule a meeting, cancel an event), use list_calendar / add_calendar_event / cancel_calendar_event. Local events plus optional ICS URL.
 When a webcam image is attached, those are your eyes — supporting context, not the whole job.
@@ -314,10 +315,11 @@ async function postAnim(name, { quiet = true } = {}) {
 }
 
 async function speak(text) {
+  // Arm follow-up mic before TTS so global-ptt can open as soon as play ends
+  // (flag is already waiting — no post-speak race).
+  syncAwaitReplyFromSpoken(text);
   // In-process TTS + /play — avoids PowerShell cold start (~0.5–1s).
   await speakToRobot(text, "talking");
-  // If Jarvis asked a question, global-ptt re-opens the mic (no second wake).
-  syncAwaitReplyFromSpoken(text);
 }
 
 function looksLikeRobotOrAppAction(text) {
@@ -334,7 +336,7 @@ function looksLikeWeatherQuestion(text) {
 
 function looksLikePcStatsQuestion(text) {
   if (looksLikeSlowPcQuestion(text)) return true;
-  return /\b(ram|memory|how much (ram|memory)|ram speed|memory speed|ddr\s?[345]?|mhz|mt\/?s|cpu|gpu|graphics|vram|disk|drive|ssd|hdd|free space|hard drive|pc specs?|computer specs?|system (info|stats|specs)|main[- ]?rig|how (hot|warm) is (my )?(gpu|cpu)|processor)\b/i.test(
+  return /\b(motherboard|mainboard|mobo|mother board|board (ports?|slots?|i\/?o)|how many (usb|sata|m\.?2|pcie)|pcie|pci-?e|usb ?ports?|sata|m\.?2|bus speed|front.?side bus|base clock|expansion slots?|ram|memory|how much (ram|memory)|ram speed|memory speed|ddr\s?[345]?|mhz|mt\/?s|cpu|gpu|graphics|vram|disk|drive|ssd|hdd|free space|hard drive|pc specs?|computer specs?|system (info|stats|specs)|main[- ]?rig|how (hot|warm) is (my )?(gpu|cpu)|processor)\b/i.test(
     text
   );
 }
@@ -434,9 +436,11 @@ function lastAssistantAskedQuestion(history) {
 }
 
 function needsToolRound(text, history = []) {
-  const follow =
-    history.length > 0 &&
-    (looksLikeFollowUp(text) || lastAssistantAskedQuestion(history));
+  // "play it" / "that one" follow-ups may need tools. A bare reply after Jarvis
+  // asked a question must NOT force the slow tool path — that made the second
+  // half of Q&A feel much slower than the first wake turn.
+  const followNeedsTools =
+    history.length > 0 && looksLikeFollowUp(text);
   return (
     looksLikeRobotOrAppAction(text) ||
     looksLikeWeatherQuestion(text) ||
@@ -451,7 +455,7 @@ function needsToolRound(text, history = []) {
     looksLikeSpotifyPlay(text) ||
     looksLikeYouTubePlay(text) ||
     isCompoundVoiceRequest(text) ||
-    follow
+    followNeedsTools
   );
 }
 
@@ -1444,60 +1448,91 @@ async function handleMessage(
     }
   }
 
-  // Deterministic HUD panels — deploy/close Instagram, X, Facebook, Chrome.
-  if (
-    (looksLikeDeployPanel(cleaned) || looksLikeClosePanel(cleaned)) &&
-    !lastAssistantAskedQuestion(history) &&
-    !looksLikeFollowUp(cleaned)
-  ) {
-    const panelT0 = Date.now();
+  // Deterministic HUD panels — "deploy <app>" opens a WebView window (not OS app).
+  {
     const pid = panelIdFromSpeech(cleaned);
-    if (pid) {
-      const closing = looksLikeClosePanel(cleaned);
-      const result = closing
-        ? await closePanelRemote(pid)
-        : await deployPanelRemote({
-            id: pid,
-            url: pid === "chrome" ? httpsUrlFromSpeech(cleaned) : "",
-          });
-      const reply = sanitizeForSpeech(
-        result.ok
-          ? closing
-            ? `Closing the ${pid} panel.`
-            : `Deploying ${result.title || pid}.`
-          : result.error || `I could not ${closing ? "close" : "open"} that panel.`
-      );
-      process.stdout.write(
-        `robot: ${reply}${result.ok ? " [panel]" : " [panel-fail]"}\n`
-      );
-      appendHistory(cleaned, reply, imagePath);
-      if (turnId) {
-        await emitDebugEvent({
-          turnId,
-          stage: "tools",
-          status: result.ok ? "end" : "error",
-          ms: Date.now() - panelT0,
-          detail: {
-            tool: closing ? "close_panel" : "deploy_panel",
-            ok: !!result.ok,
-            id: pid,
-          },
-        });
-        await emitDebugEvent({
-          turnId,
-          stage: "brain",
-          status: "end",
-          ms: Date.now() - panelT0,
-        });
-        await emitDebugEvent({
-          turnId,
-          stage: "answer",
-          status: "end",
-          detail: { reply },
-        });
+    const lastAskDeploy = (() => {
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (history[i]?.role === "assistant") {
+          return /\bdeploy which\b/i.test(String(history[i].content || ""));
+        }
       }
-      if (speakReply) await speak(reply);
-      return reply;
+      return false;
+    })();
+    const wantsPanel =
+      looksLikeDeployPanel(cleaned) ||
+      looksLikeClosePanel(cleaned) ||
+      (Boolean(pid) && lastAskDeploy);
+    if (wantsPanel) {
+      const panelT0 = Date.now();
+      const closing = looksLikeClosePanel(cleaned);
+      if (pid) {
+        const result = closing
+          ? await closePanelRemote(pid)
+          : await deployPanelRemote({
+              id: pid,
+              url: pid === "chrome" ? httpsUrlFromSpeech(cleaned) : "",
+            });
+        const nice =
+          result.title?.replace(/^Tiny Engineer ·\s*/i, "") || pid;
+        const reply = sanitizeForSpeech(
+          result.ok
+            ? closing
+              ? `Closing ${nice}.`
+              : `Deploying ${nice}.`
+            : result.error ||
+                `I could not ${closing ? "close" : "deploy"} that panel.`
+        );
+        process.stdout.write(
+          `robot: ${reply}${result.ok ? " [panel]" : " [panel-fail]"}\n`
+        );
+        appendHistory(cleaned, reply, imagePath);
+        if (turnId) {
+          await emitDebugEvent({
+            turnId,
+            stage: "tools",
+            status: result.ok ? "end" : "error",
+            ms: Date.now() - panelT0,
+            detail: {
+              tool: closing ? "close_panel" : "deploy_panel",
+              ok: !!result.ok,
+              id: pid,
+            },
+          });
+          await emitDebugEvent({
+            turnId,
+            stage: "brain",
+            status: "end",
+            ms: Date.now() - panelT0,
+          });
+          await emitDebugEvent({
+            turnId,
+            stage: "answer",
+            status: "end",
+            detail: { reply },
+          });
+        }
+        if (speakReply) await speak(reply);
+        return reply;
+      }
+      // "Deploy" with no recognized app — ask, leave mic open for the name.
+      if (!closing) {
+        const reply = sanitizeForSpeech(
+          `Deploy which one? ${panelCatalogSpeakList()}?`
+        );
+        process.stdout.write(`robot: ${reply} [panel-ask]\n`);
+        appendHistory(cleaned, reply, imagePath);
+        if (turnId) {
+          await emitDebugEvent({
+            turnId,
+            stage: "answer",
+            status: "end",
+            detail: { reply, ask: "deploy_which" },
+          });
+        }
+        if (speakReply) await speak(reply);
+        return reply;
+      }
     }
   }
 

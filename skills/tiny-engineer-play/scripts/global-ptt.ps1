@@ -710,11 +710,16 @@ function Invoke-RecordedTurn {
     [string]$Mode = "Toggle",
     # Pre-recorded follow-up from wake-local (same open stream — no dshow handoff).
     [string]$ExistingWav = "",
-    [int]$FollowUpDepth = 0
+    [int]$FollowUpDepth = 0,
+    # True when re-opening after Jarvis asked a question (no second wake beep).
+    [switch]$IsFollowUp
   )
 
   $turnId = New-DebugTurnId
-  Invoke-DebugEvent -TurnId $turnId -Stage "wake" -Status "end" -Detail @{ mode = $Mode }
+  Invoke-DebugEvent -TurnId $turnId -Stage "wake" -Status "end" -Detail @{
+    mode = $Mode
+    follow_up = [bool]$IsFollowUp
+  }
 
   $code = 0
   if ($ExistingWav -and (Test-Path -LiteralPath $ExistingWav)) {
@@ -731,12 +736,22 @@ function Invoke-RecordedTurn {
     }
     if ($script:AudioDevice) { $recArgs.Device = $script:AudioDevice }
     if ($Mode -eq "UntilSilence") {
-      $recArgs.MinSeconds = 1.8
-      $recArgs.MaxSeconds = 15
-      $recArgs.SilenceSeconds = 1.15
-      $recArgs.NoSpeechSeconds = 8.0
-      # F8/cloud-wake fallback still needs BeepWhenReady (ffmpeg reopen).
-      & $script:recordScript @recArgs -UntilSilence -BeepWhenReady | Out-Null
+      if ($IsFollowUp) {
+        # Jarvis just finished a question — open mic immediately, no ready-beep.
+        # Short silence end + short no-speech abort so listening does not hang.
+        $recArgs.MinSeconds = 0.65
+        $recArgs.MaxSeconds = 8
+        $recArgs.SilenceSeconds = 0.4
+        $recArgs.NoSpeechSeconds = 3.2
+        & $script:recordScript @recArgs -UntilSilence -FollowUp | Out-Null
+      } else {
+        $recArgs.MinSeconds = 1.8
+        $recArgs.MaxSeconds = 15
+        $recArgs.SilenceSeconds = 1.15
+        $recArgs.NoSpeechSeconds = 8.0
+        # Wake / F8 still needs BeepWhenReady (ffmpeg reopen after dshow handoff).
+        & $script:recordScript @recArgs -UntilSilence -BeepWhenReady | Out-Null
+      }
     } else {
       $recArgs.MinSeconds = 2.0
       & $script:recordScript @recArgs -Toggle | Out-Null
@@ -791,13 +806,14 @@ function Invoke-RecordedTurn {
     return "ok"
   }
 
-  $eyeJob = $null
-  try {
+    $eyeJob = $null
+    try {
     Write-Host "  hearing… ($([int]((Get-Item -LiteralPath $wav).Length / 1KB)) KB)"
     Set-TrayTip "Tiny Engineer" "Hearing…" 1000
     Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "start"
-    # Overlap webcam capture with Whisper when eyes are enabled.
-    if ($script:Eyes) {
+    # Overlap webcam with STT on wake turns only — follow-ups are usually non-visual
+    # and webcam init slows the second reply.
+    if ($script:Eyes -and -not $IsFollowUp) {
       $eyeJob = Start-EyeCaptureAsync
       Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "start"
     }
@@ -868,12 +884,14 @@ function Invoke-RecordedTurn {
     }
 
     # After Jarvis asks a question (or "take a screenshot" follow-up), leave the
-    # mic open — no second Hey Jarvis. Cap depth so endless Q&A cannot loop forever.
+    # mic open — no second Hey Jarvis / ready-beep. Cap depth so Q&A cannot loop forever.
     if ((Test-AndConsume-FollowUpListen) -and $FollowUpDepth -lt 4) {
       Write-PttLog ("follow-up listen — leaving mic open (depth=$FollowUpDepth)")
-      Start-Sleep -Milliseconds 700
+      # Brief settle so the last robot syllable is not captured; keep short so the
+      # user can answer immediately without waiting for another beep.
+      Start-Sleep -Milliseconds 220
       try {
-        [void](Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1))
+        [void](Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
       } catch {
         Write-PttLog ("follow-up listen error: " + $_.Exception.Message)
       }

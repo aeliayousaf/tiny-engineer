@@ -408,7 +408,7 @@ export function isCompoundVoiceRequest(text) {
 }
 
 /**
- * Match "turn on/off my camera" → dashboard live preview (not a vision snap).
+ * Match turn/open/start camera → dashboard live preview (not a vision snap / not open_app).
  * @returns {{ on: boolean, spoken: string } | null}
  */
 export function matchCameraRequest(text) {
@@ -419,19 +419,31 @@ export function matchCameraRequest(text) {
     .replace(/\s+/g, " ")
     .trim();
   if (!t) return null;
+  // "web cam" / "web-cam" from STT
+  const n = t.replace(/\bweb\s*cams?\b/g, "webcam");
   if (
-    /\b(turn|switch|put)\s+(?:the\s+|my\s+)?(?:camera|webcam)\s+on\b/.test(t) ||
-    /\b(turn|switch|put)\s+on\b.{0,24}\b(camera|webcam)\b/.test(t) ||
-    /\b(camera|webcam)\s+on\b/.test(t) ||
-    /\benable\b.{0,12}\b(camera|webcam)\b/.test(t)
+    /\b(turn|switch|put)\s+(?:the\s+|my\s+)?(?:camera|webcam)\s+on\b/.test(n) ||
+    /\b(turn|switch|put)\s+on\b.{0,24}\b(camera|webcam)\b/.test(n) ||
+    /\b(camera|webcam)\s+on\b/.test(n) ||
+    /\benable\b.{0,12}\b(camera|webcam)\b/.test(n) ||
+    // "open/start/show my webcam" (common phrasing — was wrongly hitting open_app)
+    /\b(open|start|show|launch|enable)\s+(?:up\s+)?(?:the\s+|my\s+|our\s+)?(?:camera|webcam)\b/.test(
+      n
+    ) ||
+    /\b(open|start|show|launch)\s+(?:up\s+)?(?:the\s+|my\s+)?(?:live\s+)?(?:camera|webcam)\s*(?:preview|feed|stream)?\b/.test(
+      n
+    )
   ) {
     return { on: true, spoken: "Turning on the camera." };
   }
   if (
-    /\b(turn|switch|put)\s+(?:the\s+|my\s+)?(?:camera|webcam)\s+off\b/.test(t) ||
-    /\b(turn|switch|put)\s+off\b.{0,24}\b(camera|webcam)\b/.test(t) ||
-    /\b(camera|webcam)\s+off\b/.test(t) ||
-    /\bdisable\b.{0,12}\b(camera|webcam)\b/.test(t)
+    /\b(turn|switch|put)\s+(?:the\s+|my\s+)?(?:camera|webcam)\s+off\b/.test(n) ||
+    /\b(turn|switch|put)\s+off\b.{0,24}\b(camera|webcam)\b/.test(n) ||
+    /\b(camera|webcam)\s+off\b/.test(n) ||
+    /\bdisable\b.{0,12}\b(camera|webcam)\b/.test(n) ||
+    /\b(close|stop|hide|kill)\s+(?:the\s+|my\s+|our\s+)?(?:camera|webcam)\b/.test(
+      n
+    )
   ) {
     return { on: false, spoken: "Turning off the camera." };
   }
@@ -452,6 +464,8 @@ export function matchOpenAppRequest(text) {
     .trim();
   if (!t) return null;
   if (/\b(open|close)\b.{0,12}\beyes\b/.test(t)) return null;
+  // Dashboard live preview — never treat as an installed program.
+  if (/\b(camera|webcam|web\s*cam)\b/.test(t)) return null;
 
   const m = t.match(
     /^(?:hey(?:\s+boss)?[, ]+)?(?:please\s+)?(?:can you\s+|could you\s+)?(?:open|launch|start|run)\s+(?:up\s+)?(?:the\s+|my\s+|an?\s+)?(.+?)(?:\s+please|\s+for me)?$/
@@ -467,6 +481,7 @@ export function matchOpenAppRequest(text) {
     /^(left|right|both)\b/.test(app) ||
     /^(your|my)\b/.test(app) ||
     app === "eyes" ||
+    /^(camera|webcam)$/.test(app) ||
     /\b(and|play|remind|weather|news|calendar)\b/.test(app)
   ) {
     return null;

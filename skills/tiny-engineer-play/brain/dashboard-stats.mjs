@@ -263,8 +263,12 @@ export async function fetchDashboardStats({ focus = "all" } = {}) {
   }
   if (f === "all" || f === "pc") {
     const rawPc = snap.systemStats;
+    // Prefer hub sample only when it includes motherboard fields; otherwise
+    // fetchPcStats falls through to a local Win32_BaseBoard sample.
+    const hubHasBoard =
+      rawPc && Object.prototype.hasOwnProperty.call(rawPc, "boardPorts");
     out.pc =
-      rawPc && (rawPc.ok || rawPc.memTotal)
+      rawPc && (rawPc.ok || rawPc.memTotal) && hubHasBoard
         ? summarizePcStats(rawPc)
         : await fetchPcStats();
   }
@@ -334,11 +338,32 @@ export function formatDashboardStats(s) {
         (s.pc.ram_type || s.pc.ram_speed_mts != null
           ? `; ${[s.pc.ram_type, s.pc.ram_speed_mts != null ? `${s.pc.ram_speed_mts} MT/s` : null].filter(Boolean).join(" ")}`
           : "") +
+        (s.pc.motherboard ? `; motherboard ${s.pc.motherboard}` : "") +
         (s.pc.cpu_load_pct != null ? `; CPU load ${s.pc.cpu_load_pct}%` : "") +
         (s.pc.cpu_name ? `; CPU ${s.pc.cpu_name}` : "") +
         (s.pc.gpu_name ? `; GPU ${s.pc.gpu_name}` : "") +
         "."
     );
+    const io = s.pc.motherboard_io;
+    if (io) {
+      const ioBits = [];
+      if (io.ports_summary) ioBits.push(`I/O ${io.ports_summary}`);
+      if (io.slots_summary) ioBits.push(`slots ${io.slots_summary}`);
+      if (io.cpu_base_clock_mhz != null) {
+        ioBits.push(`CPU base/bus clock ${io.cpu_base_clock_mhz} MHz`);
+      }
+      if (s.pc.ram_type || s.pc.ram_speed_mts != null) {
+        ioBits.push(
+          `memory bus ${[s.pc.ram_type, s.pc.ram_speed_mts != null ? `${s.pc.ram_speed_mts} MT/s` : null].filter(Boolean).join(" ")}`
+        );
+      }
+      if (ioBits.length) {
+        bits.push(
+          `Motherboard detail (${s.pc.motherboard || "board"}): ${ioBits.join("; ")}. ` +
+            "When asked about ports, slots, bus speed, or board I/O, answer from this list — do not say you cannot see the motherboard details."
+        );
+      }
+    }
     if (s.pc.top_ram?.length) {
       bits.push(
         "Top windowed apps by RAM: " +

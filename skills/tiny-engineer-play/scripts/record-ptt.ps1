@@ -1,4 +1,4 @@
-﻿# Record PC mic while a hold-key is pressed (push-to-talk).
+# Record PC mic while a hold-key is pressed (push-to-talk).
 # Usage:
 #   record-ptt.ps1
 #   record-ptt.ps1 -HoldKey F8
@@ -29,7 +29,10 @@ param(
   [switch]$BeepWhenReady,
 
   # Extra grace after wake before "no speech" abort (seconds).
-  [double]$NoSpeechSeconds = 6.0
+  [double]$NoSpeechSeconds = 6.0,
+
+  # Post-question reply: tighter silence end, shorter arm window, no wake handoff pad.
+  [switch]$FollowUp
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,6 +61,47 @@ function Test-HoldDown {
       )
     }
     default { return (Test-KeyDown 0x20) }
+  }
+}
+
+# Peak dBFS of the last Seconds of a live pcm_s16le mono 16 kHz WAV (no ffmpeg).
+function Get-WavTailPeakDb {
+  param(
+    [string]$Path,
+    [double]$Seconds = 0.4
+  )
+  try {
+    $fs = [System.IO.File]::Open(
+      $Path,
+      [System.IO.FileMode]::Open,
+      [System.IO.FileAccess]::Read,
+      [System.IO.FileShare]::ReadWrite
+    )
+    try {
+      $len = $fs.Length
+      if ($len -lt 800) { return -90.0 }
+      $want = [int](16000 * $Seconds * 2)
+      if ($want -lt 400) { $want = 400 }
+      $start = [Math]::Max(44L, $len - $want)
+      if (($start % 2L) -eq 1L) { $start++ }
+      $fs.Position = $start
+      $n = [int]($len - $start)
+      if ($n -lt 4) { return -90.0 }
+      $buf = New-Object byte[] $n
+      $read = $fs.Read($buf, 0, $n)
+      $peak = 0
+      for ($i = 0; $i -lt ($read - 1); $i += 2) {
+        $s = [BitConverter]::ToInt16($buf, $i)
+        $a = [Math]::Abs([int]$s)
+        if ($a -gt $peak) { $peak = $a }
+      }
+      if ($peak -lt 1) { return -90.0 }
+      return [double](20.0 * [Math]::Log10($peak / 32768.0))
+    } finally {
+      $fs.Dispose()
+    }
+  } catch {
+    return $null
   }
 }
 
@@ -185,9 +229,11 @@ try {
     $speechPeakDb = -30.0
     $quietPeakDb = -34.0
     $noSpeechLimit = [Math]::Max($NoSpeechSeconds, $MinSeconds + 2.0)
-    # Ignore open/handoff noise for silence-arming so a wake remnant does not
-    # end the take before the user asks the question.
-    $armAfterSec = 0.9
+    # Wake handoff needs a longer pad; follow-up after Jarvis already spoke can arm sooner.
+    $armAfterSec = if ($FollowUp) { 0.35 } else { 0.9 }
+    $tailMs = if ($FollowUp) { 280 } else { 450 }
+    $pollMs = if ($FollowUp) { 160 } else { 120 }
+    $sseofSec = if ($FollowUp) { 0.55 } else { 0.85 }
     while (-not $proc.HasExited) {
       if (Test-KeyDown $VK_ESCAPE) {
         try { $proc.Kill() } catch {}
@@ -203,7 +249,7 @@ try {
         $vdTmp = Join-Path $env:TEMP ("te-ptt-tail-{0}.txt" -f [guid]::NewGuid().ToString("n"))
         $prev = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & $ffmpeg -sseof -0.85 -i $OutPath -af volumedetect -f null NUL 2>$vdTmp | Out-Null
+        & $ffmpeg -sseof (-1 * $sseofSec) -i $OutPath -af volumedetect -f null NUL 2>$vdTmp | Out-Null
         $ErrorActionPreference = $prev
         $tail = Get-Content -LiteralPath $vdTmp -Raw -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $vdTmp -Force -ErrorAction SilentlyContinue
@@ -233,10 +279,10 @@ try {
         Write-Host "No follow-up speech."
         break
       }
-      Start-Sleep -Milliseconds 120
+      Start-Sleep -Milliseconds $pollMs
     }
     # Tail so the last word + ffmpeg disk buffer are not chopped on kill.
-    if (-not $proc.HasExited) { Start-Sleep -Milliseconds 450 }
+    if (-not $proc.HasExited) { Start-Sleep -Milliseconds $tailMs }
     if ((Test-HoldDown)) {
       $stopWait = Get-Date
       while ((Test-HoldDown) -and (((Get-Date) - $stopWait).TotalMilliseconds -lt 1500)) {
