@@ -173,11 +173,27 @@ export async function fetchWeather({ city } = {}) {
     return { ok: false, error: "weather service unavailable" };
   }
   const c = body.current;
+  const temperature_c = c.temperature_2m;
+  const feels_like_c = c.apparent_temperature;
+  const speakC = (n) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return "unknown";
+    const abs = Math.abs(v);
+    const num = Number.isInteger(abs)
+      ? String(abs)
+      : String(Math.round(abs * 10) / 10);
+    if (v < 0) return `minus ${num} degrees Celsius`;
+    if (v === 0) return `zero degrees Celsius`;
+    return `${num} degrees Celsius`;
+  };
   return {
     ok: true,
     place: loc.label,
-    temperature_c: c.temperature_2m,
-    feels_like_c: c.apparent_temperature,
+    temperature_c,
+    feels_like_c,
+    // Speakable forms so tool/model/TTS never drop a leading minus.
+    temperature_spoken: speakC(temperature_c),
+    feels_like_spoken: speakC(feels_like_c),
     conditions: weatherCodeLabel(c.weather_code),
     wind_kmh: c.wind_speed_10m,
     humidity_pct: c.relative_humidity_2m,

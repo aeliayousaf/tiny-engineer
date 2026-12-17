@@ -120,7 +120,7 @@ The system message includes the PC's live local date and time — use that for "
 When asked about this PC's motherboard, board ports/slots/I/O, bus speed, RAM, memory, CPU, GPU, disk space, free space, or specs, use the live dashboard/PC stats provided in this turn (or call get_dashboard_stats / get_pc_stats). Answer with the real numbers — never say you cannot see the machine. For motherboard detail, use motherboard_io (ports_summary, slots_summary, cpu_base_clock_mhz) and memory-bus MT/s. Round RAM to whole gigabytes when speaking.
 When asked what is slowing the PC, lagging, hogging CPU/RAM, or what's using resources, use the live top-process data in this turn (or call get_top_processes). Name the top one or two offenders with rough percents — never say you cannot see what is slowing the machine.
 When asked about the debug dashboard, spend, cost, dollars, ChatGPT tokens, ElevenLabs credits/characters/quota, OpenAI TTS usage, which stage was slowest/longest, latency, or turn timings — use the live dashboard stats in this turn (or call get_dashboard_stats). You can see the same numbers as the dashboard. Never say you cannot check spend or timings.
-When asked about weather, forecast, temperature, rain, or snow outdoors, use the live weather data provided in this turn (or call get_weather). Never reuse temperatures or conditions from earlier chat history — those go stale.
+When asked about weather, forecast, temperature, rain, or snow outdoors, use the live weather data provided in this turn (or call get_weather). Never reuse temperatures or conditions from earlier chat history — those go stale. Prefer those live numbers over reading a photo or screenshot. Below-zero temperatures must be spoken with "minus" (for example "minus 2.3 degrees") — never drop the sign, never round away the minus, and never say you cannot see or read the negative.
 For reminders (remind me, set a reminder, what are my reminders, cancel reminder), use set_reminder / list_reminders / cancel_reminder.
 For durable memory (remember that…, remember my name is…, forget that…, what do you know about me), use remember / forget / list_memory. These facts survive chat clear and days later — chat history alone does not.
 When the user says deploy <app> (or open/launch <app> panel), call deploy_panel to open that app in a frameless HUD window — Instagram, X/Twitter, YouTube, Discord, Facebook, Reddit, Gmail, GitHub, Twitch, TikTok, LinkedIn, WhatsApp, Netflix, Spotify, Chrome/browser, or the Bambu printer feed. Never use open_app for "deploy". To close one, call close_panel.
@@ -133,7 +133,7 @@ When a desktop screenshot is attached, answer what they asked about the screen �
 If they asked a visual ID question and that thing is not in the frame (for example hands while the camera shows only the desk), say that in one short sentence. Do not narrate the desk, tools, keyboard, or workspace unless they asked about those.
 Do not invent a real name from their face. If durable memory lists a name, use it; otherwise "Boss" or "you" is fine.
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
-For turn on/off my camera / webcam (dashboard live preview), call the dashboard_camera tool with on true or false. Do not describe what you see and do not take a snapshot for that ask.
+For turn on/off / open / start / show / close my camera or webcam (dashboard live preview), call the dashboard_camera tool with on true or false. Never use open_app for camera/webcam. Do not describe what you see and do not take a snapshot for that ask.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
 To play a song/artist on Spotify (play X on Spotify, put on X, play the song X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
 To play or search a video/trailer/teaser/clip on YouTube (play X on YouTube, play the X trailer, watch X on YouTube), call play_youtube with the search query. It plays in the debug dashboard camera panel (over the live webcam if that is on) — do not also call play_spotify for trailers or YouTube asks. Always call play_youtube for a new ask; it replaces whatever is in the panel. Never say a video is already playing instead of calling the tool. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
@@ -328,6 +328,51 @@ function looksLikeRobotOrAppAction(text) {
   );
 }
 
+/**
+ * Webcam vision is expensive (capture + image tokens). Only attach a frame when
+ * the ask is clearly about what the camera can see — not every "look"/"see"/
+ * "show" in ordinary chat ("look up the weather", "security", …).
+ */
+function looksLikeVisionQuestion(text) {
+  const t = String(text || "");
+  if (!t.trim()) return false;
+  // Desktop screenshot path is separate — do not steal the webcam.
+  if (/\b(screen\s*shot|screenshot|screen\s*cap)\b/i.test(t)) return false;
+  // Dashboard live preview on/off — not a vision snap.
+  if (
+    /\b(turn|switch|put)\s+(the\s+|my\s+)?(camera|webcam|web\s*cam)\s+(on|off)\b|\b(turn|switch|put)\s+(on|off)\b.{0,24}\b(camera|webcam)\b|\b(camera|webcam)\s+(on|off)\b|\b(open|start|show|launch|close|stop|hide)\s+(the\s+|my\s+)?(camera|webcam|web\s*cam)\b/i.test(
+      t
+    )
+  ) {
+    return false;
+  }
+  // Robot look-around poses — not webcam vision.
+  if (
+    /\blook\s+(up|down|left|right|around)\b|\bclose\s+(your\s+)?eyes\b|\bblink\b/i.test(
+      t
+    )
+  ) {
+    return false;
+  }
+  return (
+    /\b((what|how)\s+(do|can|are)\s+you\s+see|(do|can)\s+you\s+see|are\s+you\s+(able\s+to\s+)?see)\b/i.test(
+      t
+    ) ||
+    /\b(look\s+at\s+(me|this|that|my)|(take|have)\s+a\s+look\s+at)\b/i.test(t) ||
+    /\bwhat\s+(do\s+i\s+look\s+like|am\s+i\s+wearing)\b/i.test(t) ||
+    /\b(am\s+i\s+wearing|what\s+color\s+is\s+my)\b/i.test(t) ||
+    /\bhow\s+many\s+fingers\b/i.test(t) ||
+    /\b(describe\s+(what\s+you\s+see|the\s+room|me|this)|what('?s| is)\s+(in\s+)?front\s+of\s+you)\b/i.test(
+      t
+    ) ||
+    /\buse\s+your\s+(eyes|camera|webcam)\b/i.test(t) ||
+    /\b(holding\s+up|show\s+me\s+(what|this|my)|can\s+you\s+tell\s+what\s+i)\b/i.test(
+      t
+    ) ||
+    /\b(shirt|hoodie|outfit|clothes|clothing|haircut)\b/i.test(t)
+  );
+}
+
 function looksLikeWeatherQuestion(text) {
   return /\b(weather|forecast|temperature|temp(erature)?|rain|raining|snow|snowing|humid|humidity|windy|wind|storm|outside)\b/i.test(
     text
@@ -505,15 +550,31 @@ function historyWithoutWeather(history) {
   return out;
 }
 
+/** Speakable Celsius for TTS / model (keeps the minus audible). */
+function speakableCelsius(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return "unknown temperature";
+  const abs = Math.abs(v);
+  const num = Number.isInteger(abs)
+    ? String(abs)
+    : String(Math.round(abs * 10) / 10);
+  if (v < 0) return `minus ${num} degrees Celsius`;
+  if (v === 0) return `zero degrees Celsius`;
+  return `${num} degrees Celsius`;
+}
+
 function formatLiveWeather(w) {
   if (!w?.ok) {
     return `Live weather lookup failed: ${w?.error || "unavailable"}.`;
   }
   return (
     `Live weather (authoritative, just fetched): ${w.place}. ` +
-    `${w.temperature_c}°C (feels like ${w.feels_like_c}°C), ${w.conditions}, ` +
-    `wind ${w.wind_kmh} km/h, humidity ${w.humidity_pct}%. as_of ${w.as_of}. ` +
-    `Answer from these numbers only.`
+    `Speak temperature as: ${speakableCelsius(w.temperature_c)} ` +
+    `(feels like ${speakableCelsius(w.feels_like_c)}). ` +
+    `Signed values: temperature_c=${w.temperature_c}, feels_like_c=${w.feels_like_c}. ` +
+    `Conditions: ${w.conditions}, wind ${w.wind_kmh} km/h, humidity ${w.humidity_pct}%. ` +
+    `as_of ${w.as_of}. Answer from these numbers only. ` +
+    `If below zero, say "minus" out loud — do not omit the sign.`
   );
 }
 
@@ -653,8 +714,8 @@ function buildUserContent(userText, imagePath, { stickyFrame = false } = {}) {
   });
   const b64 = buffer.toString("base64");
   const visionHint = stickyFrame
-    ? "Desktop screenshot attached — answer their question about the screen; do not only caption it."
-    : "Desk webcam photo attached as eyes. Answer their spoken question first; use the photo only as supporting context. If they asked for advice or what to do, give useful advice (you may briefly ground it in what you see). Only describe appearance when they asked what you see / what they are wearing / how many fingers / similar.";
+    ? "Desktop screenshot attached — answer their question about the screen; do not only caption it. When reading temperatures or signed numbers, look carefully for a leading minus or dash before the digits and say \"minus\" if present."
+    : "Desk webcam photo attached as eyes. Answer their spoken question first; use the photo only as supporting context. If they asked for advice or what to do, give useful advice (you may briefly ground it in what you see). Only describe appearance when they asked what you see / what they are wearing / how many fingers / similar. If live weather numbers are in this turn, use those — do not try to OCR the temperature from the photo.";
   return [
     {
       type: "text",
@@ -1199,11 +1260,30 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
   return { reply, acted };
 }
 
+/** Expand signed °C / degree phrases so TTS says "minus" instead of dropping "-". */
+function expandSignedTempsForSpeech(text) {
+  let t = String(text || "").replace(/\u2212/g, "-");
+  t = t.replace(
+    /(?<![\d.])-(\d+(?:\.\d+)?)\s*°\s*C\b/gi,
+    (_, n) => `minus ${n} degrees Celsius`
+  );
+  t = t.replace(
+    /(?<![\d.])-(\d+(?:\.\d+)?)\s*degrees?\s*(?:celsius|centigrade|c)\b/gi,
+    (_, n) => `minus ${n} degrees Celsius`
+  );
+  t = t.replace(
+    /(?<![\d.])-(\d+(?:\.\d+)?)(?=\s*(?:°|degrees?\b))/gi,
+    (_, n) => `minus ${n}`
+  );
+  return t;
+}
+
 function sanitizeForSpeech(text) {
   let t = text.replace(/```[\s\S]*?```/g, " ");
   t = t.replace(/`([^`]+)`/g, "$1");
   t = t.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
   t = t.replace(/[*_#~>|]+/g, " ");
+  t = expandSignedTempsForSpeech(t);
   t = t.replace(/\s+/g, " ").trim();
   // Keep up to two short sentences for spoken Q&A (still desk-robot length).
   const one = t.match(/^(.+?[.!?])(?:\s|$)/);
@@ -1272,6 +1352,10 @@ async function handleMessage(
   const cleaned = userText.trim();
   if (!cleaned) throw new Error("empty message");
   const turnId = debugTurnId();
+  // Drop opportunistic webcam frames on non-visual asks (saves capture wait + tokens).
+  if (imagePath && !looksLikeVisionQuestion(cleaned)) {
+    imagePath = null;
+  }
   if (turnId) {
     await emitDebugEvent({
       turnId,
@@ -1893,6 +1977,7 @@ export {
   speak,
   matchVoiceCommand,
   executeVoiceCommand,
+  looksLikeVisionQuestion,
 };
 
 async function main() {

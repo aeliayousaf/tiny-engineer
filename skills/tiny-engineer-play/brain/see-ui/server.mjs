@@ -13,6 +13,7 @@ import {
   clearHistory,
   apiKey,
   loadHistory,
+  looksLikeVisionQuestion,
 } from "../chat.mjs";
 import { transcribeFileDetailed } from "../transcribe.mjs";
 import { emitDebugEvent, debugTurnId } from "../debug-emit.mjs";
@@ -115,7 +116,7 @@ async function handleTurn(payload) {
       throw new Error("No speech or text — hold Talk and speak, or type a message.");
     }
 
-    if (useEyes && imageBase64) {
+    if (useEyes && imageBase64 && looksLikeVisionQuestion(transcript)) {
       const imgBuf = Buffer.from(imageBase64, "base64");
       const ext = imageMime.includes("png") ? ".png" : ".jpg";
       imagePath = writeTemp("te-ui-eye", ext, imgBuf);

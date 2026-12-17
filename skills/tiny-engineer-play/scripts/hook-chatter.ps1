@@ -1129,6 +1129,9 @@ function Cancel-IdleFart {
 }
 
 function Start-IdleFartSchedule {
+  # Idle fart/burp disabled — keep Cancel so any leftover timer dies.
+  Cancel-IdleFart
+  return
   $script = Join-Path $env:USERPROFILE ".cursor\skills\tiny-engineer-play\scripts\idle-fart.ps1"
   if (-not (Test-Path -LiteralPath $script)) { return }
 

@@ -20,7 +20,8 @@ $grip = 6
 $barH = 34
 $script:minOpacity = 0.40
 $script:maxOpacity = 1.00
-$script:defaultOpacity = 0.94
+# Deploy panels need a clearly frosted look; 0.94 was barely visible.
+$script:defaultOpacity = 0.78
 
 function Write-PanelTrace([string]$msg) {
   try {
@@ -290,18 +291,23 @@ public static class TeDbgWin {
   }
   [DllImport("user32.dll")]
   static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+  [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+  [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint pCrKey, out byte pbAlpha, out uint pdwFlags);
 
-  // Win11 acrylic backdrop + dark; falls back to Win10 acrylic blur.
-  // Avoid when maximized — DWM acrylic + transparent WebView flickers full-screen.
-  public static void EnableFrostedGlass(IntPtr hwnd) {
+  // Win11 system backdrop often looks opaque on secondary monitors after a DPI
+  // hop — always also apply Win10 acrylic blur so frost survives monitor moves.
+  public static string EnableFrostedGlass(IntPtr hwnd) {
+    int backdropHr = -1;
+    int accentHr = -1;
     try {
       int dark = 1;
       DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int)); // DWMWA_USE_IMMERSIVE_DARK_MODE
       int acrylic = 3; // DWMSBT_TRANSIENTWINDOW
-      int hr = DwmSetWindowAttribute(hwnd, 38, ref acrylic, sizeof(int)); // DWMWA_SYSTEMBACKDROP_TYPE
+      backdropHr = DwmSetWindowAttribute(hwnd, 38, ref acrylic, sizeof(int)); // DWMWA_SYSTEMBACKDROP_TYPE
       var margins = new MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
       DwmExtendFrameIntoClientArea(hwnd, ref margins);
-      if (hr == 0) return;
     } catch { }
 
     try {
@@ -321,11 +327,59 @@ public static class TeDbgWin {
           Data = ptr,
           SizeOfData = size
         };
-        SetWindowCompositionAttribute(hwnd, ref data);
+        accentHr = SetWindowCompositionAttribute(hwnd, ref data);
       } finally {
         Marshal.FreeHGlobal(ptr);
       }
     } catch { }
+    return "backdropHr=" + backdropHr + ";accentHr=" + accentHr;
+  }
+
+  // Force WS_EX_LAYERED + alpha — Form.Opacity can report 0.94 while the style bit is gone after DPI hops.
+  public static string ForceLayeredAlpha(IntPtr hwnd, byte alpha) {
+    const int GWL_EXSTYLE = -20;
+    const int WS_EX_LAYERED = 0x80000;
+    const uint LWA_ALPHA = 0x2;
+    int style = GetWindowLong(hwnd, GWL_EXSTYLE);
+    bool hadLayered = (style & WS_EX_LAYERED) != 0;
+    if (!hadLayered) {
+      SetWindowLong(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED);
+    }
+    bool ok = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    int styleAfter = GetWindowLong(hwnd, GWL_EXSTYLE);
+    byte gotAlpha = 0;
+    uint key = 0, flags = 0;
+    bool got = GetLayeredWindowAttributes(hwnd, out key, out gotAlpha, out flags);
+    return "hadLayered=" + hadLayered + ";setOk=" + ok + ";layeredAfter=" + ((styleAfter & WS_EX_LAYERED) != 0) + ";alpha=" + gotAlpha + ";got=" + got;
+  }
+
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hWndParent, EnumProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+  // WebView2's "Intermediate D3D Window" keeps WS_EX_LAYERED after a monitor/DPI hop and
+  // stops compositing through the parent Form.Opacity — strip that bit on restore.
+  public static string FixWebViewD3DLayered(IntPtr parent) {
+    const int GWL_EXSTYLE = -20;
+    const int WS_EX_LAYERED = 0x80000;
+    int fixedCount = 0;
+    int seen = 0;
+    EnumChildWindows(parent, (h, l) => {
+      var cls = new System.Text.StringBuilder(256);
+      GetClassName(h, cls, cls.Capacity);
+      string name = cls.ToString();
+      if (name.IndexOf("Intermediate D3D", StringComparison.OrdinalIgnoreCase) >= 0 ||
+          name.IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) >= 0) {
+        seen++;
+        int style = GetWindowLong(h, GWL_EXSTYLE);
+        if ((style & WS_EX_LAYERED) != 0) {
+          SetWindowLong(h, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+          fixedCount++;
+        }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return "seen=" + seen + ";stripped=" + fixedCount;
   }
 
   public static void DisableFrostedGlass(IntPtr hwnd) {
@@ -525,6 +579,7 @@ function Set-WindowOpacity {
     [switch]$SyncWeb
   )
   $v = Clamp-Opacity $Value
+  $script:windowOpacity = $v
   $form.Opacity = $v
   $pct = [int][Math]::Round($v * 100)
   if ($SyncWeb) { Push-OpacityToWeb $pct }
@@ -536,6 +591,34 @@ function Set-WindowOpacity {
       Persist-DebugWindowPlacement
     }
   }
+}
+
+# Re-apply DWM acrylic + Form.Opacity after a monitor/DPI hop (Windows drops both).
+function Restore-GlassAndOpacity {
+  if (-not $form -or $form.IsDisposed) { return }
+  if ($script:isCustomMax) { return }
+  try {
+    if ($webview) {
+      $webview.DefaultBackgroundColor = [System.Drawing.Color]::Transparent
+    }
+    $form.BackColor = [System.Drawing.Color]::Black
+    [void][TeDbgWin]::EnableFrostedGlass($form.Handle)
+    $v = Clamp-Opacity ([double]$script:windowOpacity)
+    $script:windowOpacity = $v
+    # Prefer native layered alpha — more reliable across monitors than Form.Opacity alone.
+    $alphaByte = [byte][Math]::Max(1, [Math]::Min(255, [int][Math]::Round($v * 255)))
+    [void][TeDbgWin]::ForceLayeredAlpha($form.Handle, $alphaByte)
+    [void][TeDbgWin]::FixWebViewD3DLayered($form.Handle)
+    # Re-assert parent alpha after stripping child layered bits.
+    [void][TeDbgWin]::ForceLayeredAlpha($form.Handle, $alphaByte)
+    $form.Opacity = $v
+    try {
+      if ($webview) {
+        $webview.Visible = $false
+        $webview.Visible = $true
+      }
+    } catch {}
+  } catch {}
 }
 
 $saved = Get-DebugWindowSettings
@@ -654,20 +737,56 @@ $form.Add_Shown({
     $script:placeSaveTimer.Stop()
     Persist-DebugWindowPlacement
   })
+
+  # Multi-monitor / DPI hops strip layered opacity + DWM acrylic — re-apply after settle.
+  $script:glassRestoreTimer = New-Object System.Windows.Forms.Timer
+  $script:glassRestoreTimer.Interval = 180
+  $script:glassRestoreTimer.Add_Tick({
+    $script:glassRestoreTimer.Stop()
+    Restore-GlassAndOpacity
+    # Second pass: DPI scale often finishes a beat after LocationChanged.
+    if ($script:glassRestoreRetryTimer) {
+      $script:glassRestoreRetryTimer.Stop()
+      $script:glassRestoreRetryTimer.Start()
+    }
+  })
+  $script:glassRestoreRetryTimer = New-Object System.Windows.Forms.Timer
+  $script:glassRestoreRetryTimer.Interval = 450
+  $script:glassRestoreRetryTimer.Add_Tick({
+    $script:glassRestoreRetryTimer.Stop()
+    Restore-GlassAndOpacity
+  })
 })
+
+function Queue-GlassRestore {
+  if ($script:glassRestoreTimer) {
+    $script:glassRestoreTimer.Stop()
+    $script:glassRestoreTimer.Start()
+  } else {
+    Restore-GlassAndOpacity
+  }
+}
 
 $form.Add_LocationChanged({
   if ($script:placeSaveTimer) {
     $script:placeSaveTimer.Stop()
     $script:placeSaveTimer.Start()
   }
+  Queue-GlassRestore
 })
 $form.Add_SizeChanged({
   if ($script:placeSaveTimer) {
     $script:placeSaveTimer.Stop()
     $script:placeSaveTimer.Start()
   }
+  Queue-GlassRestore
 })
+try {
+  # Present on .NET 4.7+ WinForms when PerMonitorV2 aware.
+  $form.Add_DpiChanged({
+    Queue-GlassRestore
+  })
+} catch {}
 $form.Add_FormClosing({
   Persist-DebugWindowPlacement
 })
@@ -1052,7 +1171,12 @@ function Wait-Task($task) {
 }
 
 try {
-  $envTask = [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::CreateAsync($null, $userData)
+  # WebView2's GPU "Intermediate D3D Window" ignores parent Form.Opacity after a
+  # monitor/DPI hop (chrome stays translucent, page goes solid). Disable GPU
+  # compositing so the page composites through the layered parent on every display.
+  $browserArgs = "--disable-gpu-compositing"
+  $wvOpts = [Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions]::new($browserArgs)
+  $envTask = [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::CreateAsync($null, $userData, $wvOpts)
   $env = Wait-Task $envTask
   $initTask = $webview.EnsureCoreWebView2Async($env)
   Wait-Task $initTask | Out-Null

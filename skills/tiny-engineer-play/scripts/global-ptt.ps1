@@ -494,22 +494,27 @@ function Test-AndConsume-FollowUpListen {
 
 function Test-NeedsEyes([string]$Text) {
   if (-not $script:Eyes) { return $false }
+  # Keep in sync with looksLikeVisionQuestion in brain/chat.mjs.
   # Desktop screenshots are a separate path (chat.mjs) — don't steal the webcam.
-  if ([regex]::IsMatch($Text, '(?i)\bscreen\s*shot\b|\bscreenshot\b|\bscreen\s*cap\b')) {
+  if ([regex]::IsMatch($Text, '(?i)\b(screen\s*shot|screenshot|screen\s*cap)\b')) {
     return $false
   }
-  # "Turn on/off my camera" means the dashboard live preview — not a vision snap.
+  # "Turn on/open/start my camera" means the dashboard live preview — not a vision snap.
   if ([regex]::IsMatch(
       $Text,
-      '(?i)\b(turn|switch|put)\s+(the\s+|my\s+)?(camera|webcam)\s+(on|off)\b|\b(turn|switch|put)\s+(on|off)\b.{0,24}\b(camera|webcam)\b|\b(camera|webcam)\s+(on|off)\b'
+      '(?i)\b(turn|switch|put)\s+(the\s+|my\s+)?(camera|webcam|web\s*cam)\s+(on|off)\b|\b(turn|switch|put)\s+(on|off)\b.{0,24}\b(camera|webcam)\b|\b(camera|webcam)\s+(on|off)\b|\b(open|start|show|launch|close|stop|hide)\s+(the\s+|my\s+)?(camera|webcam|web\s*cam)\b'
     )) {
     return $false
   }
-  # Only burn webcam+vision latency when the question is actually visual.
-  # Do not match bare "camera" — that steals "turn on my camera".
+  # Robot look-around poses — not webcam vision.
+  if ([regex]::IsMatch($Text, '(?i)\blook\s+(up|down|left|right|around)\b|\bclose\s+(your\s+)?eyes\b|\bblink\b')) {
+    return $false
+  }
+  # Only burn webcam+vision latency when the ask is clearly visual.
+  # Avoid bare see/look/show/hand — those fire on ordinary chat.
   return [bool]([regex]::IsMatch(
     $Text,
-    '(?i)\b(see|look|looking|watch|watching|color|colour|wear|wearing|shirt|hoodie|hair|haircut|finger|fingers|hand|hands|holding|hold|held|show|showing|photo|picture|face|room|desk|printer|duck|behind|front|visible|outfit|clothes|clothing|what.?am.?i|do.?you.?see|can.?you.?see|are.?you.?able.?to.?see|how.?many)\b'
+    '(?i)\b((what|how)\s+(do|can|are)\s+you\s+see|(do|can)\s+you\s+see|are\s+you\s+(able\s+to\s+)?see)\b|\b(look\s+at\s+(me|this|that|my)|(take|have)\s+a\s+look\s+at)\b|\bwhat\s+(do\s+i\s+look\s+like|am\s+i\s+wearing)\b|\b(am\s+i\s+wearing|what\s+color\s+is\s+my)\b|\bhow\s+many\s+fingers\b|\b(describe\s+(what\s+you\s+see|the\s+room|me|this)|what(''?s| is)\s+(in\s+)?front\s+of\s+you)\b|\buse\s+your\s+(eyes|camera|webcam)\b|\b(holding\s+up|show\s+me\s+(what|this|my)|can\s+you\s+tell\s+what\s+i)\b|\b(shirt|hoodie|outfit|clothes|clothing|haircut)\b'
   ))
 }
 
@@ -806,21 +811,14 @@ function Invoke-RecordedTurn {
     return "ok"
   }
 
-    $eyeJob = $null
     try {
     Write-Host "  hearing… ($([int]((Get-Item -LiteralPath $wav).Length / 1KB)) KB)"
     Set-TrayTip "Tiny Engineer" "Hearing…" 1000
     Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "start"
-    # Overlap webcam with STT on wake turns only — follow-ups are usually non-visual
-    # and webcam init slows the second reply.
-    if ($script:Eyes -and -not $IsFollowUp) {
-      $eyeJob = Start-EyeCaptureAsync
-      Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "start"
-    }
+    # Do not start webcam until we know the transcript needs vision — speculative
+    # capture made Snapshot look like a ~1s bottleneck on every wake turn.
     $transcript = Invoke-WhisperStt -WavPath $wav
     if ([string]::IsNullOrWhiteSpace($transcript)) {
-      Stop-EyeCaptureAsync $eyeJob
-      $eyeJob = $null
       Write-PttLog "whisper empty size=$((Get-Item -LiteralPath $wav).Length)"
       Copy-Item -LiteralPath $wav -Destination (Join-Path $env:TEMP "te-last-fail.wav") -Force -ErrorAction SilentlyContinue
       Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "error" -Detail @{ error = "empty transcript" }
@@ -830,8 +828,6 @@ function Invoke-RecordedTurn {
     # If the utterance still starts with the wake word, strip it.
     $transcript = Strip-WakeWord $transcript $script:wakeStripRegex
     if ([string]::IsNullOrWhiteSpace($transcript)) {
-      Stop-EyeCaptureAsync $eyeJob
-      $eyeJob = $null
       Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail @{ transcript = "(wake only)" }
       Invoke-Speak "Yes Boss?"
       return "ok"
@@ -850,20 +846,13 @@ function Invoke-RecordedTurn {
     $needEyes = Test-NeedsEyes $transcript
     $jpg = $null
     if ($needEyes) {
+      Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "start"
+      $eyeJob = Start-EyeCaptureAsync
       $jpg = Complete-EyeCapture $eyeJob
-      $eyeJob = $null
       if ($jpg) {
         Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "end" -Detail @{ image = [IO.Path]::GetFileName($jpg) }
       } else {
-        # Capture was started during STT but produced nothing usable.
         Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "end" -Detail @{ skipped = $true; reason = "no image" }
-      }
-    } else {
-      # Eyes overlap STT whenever enabled; cancel cleanly so Snapshot does not stay "active".
-      if ($eyeJob) {
-        Stop-EyeCaptureAsync $eyeJob
-        $eyeJob = $null
-        Invoke-DebugEvent -TurnId $turnId -Stage "eyes_capture" -Status "end" -Detail @{ skipped = $true; reason = "not needed" }
       }
     }
     # Out-Null: node/brain stdout must not become this function's return value.
@@ -1010,7 +999,7 @@ if ($WakeEnabled -and $script:useLocalWake) {
 Write-Host "  model:    $modelLabel"
 Write-Host "  stt:      OpenAI Whisper (questions)"
 Write-Host "  mic:      $audioName"
-Write-Host "  eyes:     $(if ($Eyes) { 'on (ChatGPT vision)' } else { 'off' })"
+Write-Host "  eyes:     $(if ($Eyes) { 'on when asked (vision)' } else { 'off' })"
 Write-Host ""
 if ($WakeEnabled -and $script:useLocalWake) {
   Write-Host "Say 'Hey Jarvis' — or press $holdHint — then talk. Pause when done."

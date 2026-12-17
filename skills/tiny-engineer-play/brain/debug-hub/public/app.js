@@ -1269,6 +1269,7 @@ function renderTimings(turn) {
   // Same stage set as the flow cards — not only stages that already reported.
   const ids = visibleStageIds(turn);
   const stages = turn.stages || {};
+  const longest = longestStageId(stages, ids);
   const rows = ids.map((id) => ({
     id,
     st: stages[id] || { status: "pending", ms: null, detail: {} },
@@ -1280,9 +1281,10 @@ function renderTimings(turn) {
   for (const { id, st } of rows) {
     if (el.timings) {
       const tr = document.createElement("tr");
+      if (id === longest) tr.className = "longest-row";
       tr.innerHTML = `
-        <td>${STAGE_ICONS[id] || ""} ${stageLabel(id, st)}</td>
-        <td>${st.status}</td>
+        <td>${STAGE_ICONS[id] || ""} ${escapeHtml(stageLabel(id, st))}</td>
+        <td>${escapeHtml(st.status || "—")}</td>
         <td>${st.ms != null ? Math.round(st.ms) : "—"}</td>
       `;
       el.timings.appendChild(tr);
@@ -1306,6 +1308,7 @@ function renderTimings(turn) {
         tone,
         st.status === "pending" ? "pending" : "",
         st.status === "skipped" ? "skipped" : "",
+        id === longest ? "longest" : "",
       ]
         .filter(Boolean)
         .join(" ");
@@ -2438,6 +2441,216 @@ el.themeBtn?.addEventListener("click", () => {
       ? "mono"
       : "color";
   applyTheme(cur === "mono" ? "color" : "mono");
+});
+
+const EXPAND_SCALE = 1.55;
+const EXPAND_PAD = 20;
+
+/** @type {HTMLElement | null} */
+let scrollExpandCard = null;
+/** @type {HTMLElement | null} */
+let scrollExpandPlaceholder = null;
+let scrollExpandClearing = false;
+
+function resetExpandInlineStyles(card) {
+  if (!card) return;
+  card.style.position = "";
+  card.style.left = "";
+  card.style.top = "";
+  card.style.width = "";
+  card.style.height = "";
+  card.style.right = "";
+  card.style.bottom = "";
+  card.style.margin = "";
+  card.style.zIndex = "";
+  card.style.gridArea = "";
+}
+
+function expandTargetBox(card, rect) {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const pad = EXPAND_PAD;
+  const maxW = Math.max(120, vw - pad * 2);
+  const maxH = Math.max(120, vh - pad * 2);
+  const isMachine = card.classList.contains("machine-card");
+  const isHero = card.classList.contains("hero");
+
+  let tw;
+  let th;
+  if (isMachine) {
+    // Wider sheet so rings can sit left and details right at readable size.
+    tw = Math.min(
+      maxW,
+      Math.max(rect.width * 2.1, Math.min(920, vw * 0.72))
+    );
+    th = maxH;
+  } else if (isHero) {
+    // Pipeline needs room — nearly full viewport so stage cards can grow.
+    tw = Math.min(maxW, Math.max(rect.width * 1.9, vw * 0.9));
+    th = Math.min(maxH, Math.max(rect.height * 1.75, vh * 0.86));
+  } else {
+    tw = Math.min(rect.width * EXPAND_SCALE, maxW);
+    th = Math.min(rect.height * EXPAND_SCALE, maxH);
+  }
+
+  // Start from the card's center, then pull toward viewport center and clamp
+  // so left/right (and tall) panels are not cut off at the edges.
+  let left = rect.left + (rect.width - tw) / 2;
+  let top = rect.top + (rect.height - th) / 2;
+  const centerLeft = (vw - tw) / 2;
+  const centerTop = (vh - th) / 2;
+  const onLeft = rect.left < vw * 0.28;
+  const onRight = rect.right > vw * 0.72;
+  const onEdgeY = rect.top < vh * 0.18 || rect.bottom > vh * 0.82;
+  if (isMachine || isHero || onLeft || onRight) {
+    left = centerLeft * 0.88 + left * 0.12;
+  }
+  if (isMachine || isHero || onEdgeY) {
+    top = centerTop * 0.88 + top * 0.12;
+  }
+  left = Math.min(Math.max(pad, left), vw - pad - tw);
+  top = Math.min(Math.max(pad, top), vh - pad - th);
+  return { left, top, tw, th };
+}
+
+function applyExpandGeometry(card, box, { animate } = { animate: true }) {
+  const apply = () => {
+    card.style.left = `${box.left}px`;
+    card.style.top = `${box.top}px`;
+    card.style.width = `${box.tw}px`;
+    card.style.height = `${box.th}px`;
+  };
+  if (animate) {
+    requestAnimationFrame(() => requestAnimationFrame(apply));
+  } else {
+    apply();
+  }
+}
+
+function clearScrollExpand({ animate = true } = {}) {
+  if (!scrollExpandCard || scrollExpandClearing) return;
+  const card = scrollExpandCard;
+  const ph = scrollExpandPlaceholder;
+  scrollExpandClearing = true;
+
+  const finish = () => {
+    card.classList.remove("is-scroll-expanded");
+    resetExpandInlineStyles(card);
+    if (ph?.parentElement) ph.remove();
+    if (scrollExpandPlaceholder === ph) scrollExpandPlaceholder = null;
+    if (scrollExpandCard === card) scrollExpandCard = null;
+    document.documentElement.classList.remove("te-focusing");
+    scrollExpandClearing = false;
+  };
+
+  if (animate && ph) {
+    const r = ph.getBoundingClientRect();
+    card.style.left = `${r.left}px`;
+    card.style.top = `${r.top}px`;
+    card.style.width = `${r.width}px`;
+    card.style.height = `${r.height}px`;
+    let done = false;
+    const once = () => {
+      if (done) return;
+      done = true;
+      card.removeEventListener("transitionend", onEnd);
+      finish();
+    };
+    const onEnd = (e) => {
+      if (e.target !== card) return;
+      if (e.propertyName !== "left" && e.propertyName !== "width") return;
+      once();
+    };
+    card.addEventListener("transitionend", onEnd);
+    window.setTimeout(once, 480);
+    return;
+  }
+  finish();
+}
+
+function setScrollExpandCard(card) {
+  if (scrollExpandClearing) return;
+  if (scrollExpandCard && scrollExpandCard !== card) {
+    clearScrollExpand({ animate: false });
+  }
+  if (scrollExpandCard === card) return;
+
+  const rect = card.getBoundingClientRect();
+  const parent = card.parentElement;
+  if (!parent) return;
+
+  const ph = document.createElement("div");
+  ph.className = "te-expand-placeholder";
+  ph.setAttribute("aria-hidden", "true");
+  const gridArea = getComputedStyle(card).gridArea;
+  if (gridArea && gridArea !== "auto") ph.style.gridArea = gridArea;
+  ph.style.width = `${rect.width}px`;
+  ph.style.height = `${rect.height}px`;
+  ph.style.minWidth = `${rect.width}px`;
+  ph.style.minHeight = `${rect.height}px`;
+  // Keep flex children (center stack) from collapsing the slot.
+  if (getComputedStyle(parent).display.includes("flex")) {
+    ph.style.flex = "1 1 auto";
+  }
+  parent.insertBefore(ph, card);
+
+  scrollExpandPlaceholder = ph;
+  scrollExpandCard = card;
+  card.classList.add("is-scroll-expanded");
+  document.documentElement.classList.add("te-focusing");
+
+  card.style.position = "fixed";
+  card.style.zIndex = "80";
+  card.style.left = `${rect.left}px`;
+  card.style.top = `${rect.top}px`;
+  card.style.width = `${rect.width}px`;
+  card.style.height = `${rect.height}px`;
+  card.style.margin = "0";
+
+  const box = expandTargetBox(card, rect);
+  applyExpandGeometry(card, box, { animate: true });
+}
+
+function cardForScrollExpand(target) {
+  if (!(target instanceof Element)) return null;
+  const card = target.closest(".card");
+  if (!card) return null;
+  const bento = document.querySelector(".bento");
+  if (!bento || !bento.contains(card)) return null;
+  return /** @type {HTMLElement} */ (card);
+}
+
+function isScrollExpandInteractive(target) {
+  if (!(target instanceof Element)) return false;
+  return !!target.closest(
+    "button, a, input, select, textarea, label, option, [role='button']"
+  );
+}
+
+document.addEventListener("click", (e) => {
+  if (isScrollExpandInteractive(e.target)) return;
+  const card = cardForScrollExpand(e.target);
+  if (!card) return;
+  e.preventDefault();
+  if (scrollExpandCard === card) {
+    clearScrollExpand({ animate: true });
+    return;
+  }
+  setScrollExpandCard(card);
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && scrollExpandCard) {
+    clearScrollExpand({ animate: true });
+  }
+});
+
+window.addEventListener("resize", () => {
+  if (!scrollExpandCard || scrollExpandClearing) return;
+  const slot = scrollExpandPlaceholder?.getBoundingClientRect?.();
+  if (!slot || !slot.width) return;
+  const box = expandTargetBox(scrollExpandCard, slot);
+  applyExpandGeometry(scrollExpandCard, box, { animate: false });
 });
 
 function postHostMessage(payload) {

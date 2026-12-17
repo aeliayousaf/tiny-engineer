@@ -91,13 +91,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\sk
 
 Keep it to one short sentence. Do not celebrate every tiny intermediate command.
 
-## Idle fart
+## Idle fart (disabled)
 
-After the robot settles idle (session open / turn complete), `idle-fart.ps1`
-waits ~55–95s then randomly plays `sounds/fart.wav`, `fart2.wav`, or `burp.wav`,
-then a short quip — once only (no loop), so the firmware idle sleep timer can
-still reach `sleep_timeout`. It cancels when typing/reading starts again.
-Quiet typing/reading settles back to `thinking` after ~12s with no new hooks.
+Random idle fart/burp is **off**. Voice “fart” / “burp” still plays on demand.
+Quiet typing/reading still settles back to `thinking` after ~12s with no new hooks.
 
 ## Talk mode: chatty vs quiet (Cursor only)
 
@@ -239,11 +236,18 @@ The brain always sees the PC clock (time/date/day). Desk tools:
   motherboard”, “what ports does my board have”, CPU/GPU/disk use
   `get_pc_stats` / the debug hub (board make/model, SMBIOS port/slot I/O,
   CPU base clock, DDR type + MT/s when Windows reports them)
-- **HUD panels** — “deploy Instagram” / X / Facebook / Chrome opens a second
-  frameless WebView2 window (same drag/resize chrome as the debug HUD) pointed
-  at the live site. “Close Instagram panel” writes a close flag. Needs the
+- **HUD panels** — “deploy Instagram” / X / YouTube / Discord / Facebook /
+  Reddit / Gmail / GitHub / Twitch / TikTok / LinkedIn / WhatsApp / Netflix /
+  Spotify / Chrome opens a second frameless WebView2 window (same drag/resize
+  chrome as the debug HUD) at that site. Bare “deploy” asks which one and
+  leaves the mic open. “Close Instagram panel” writes a close flag. Needs the
   debug hub (`start-debug-dashboard.ps1`). Allowlist only; Chrome may take an
   `https://…` URL.
+- **Morning boot** — first dashboard open each calendar day: Jarvis says
+  “Welcome back, Sire. All systems are online.” then deploys the X panel and
+  says “Deploying your X feed for the latest news.” Flag:
+  `%APPDATA%\tiny-engineer\boot-morning.json`. Force re-run:
+  `POST http://127.0.0.1:8766/boot-speak?force=1`.
 - **Bambu printer feed** — “deploy my 3D printer feed” / “deploy bambu” opens
   the X2D chamber camera in a HUD panel. Requires LAN Only Liveview on the
   printer, plus in `%APPDATA%\tiny-engineer\env`:
@@ -319,7 +323,8 @@ arrows, timings, and spend. Autostart (via `install-global-ptt-autostart.ps1`)
 opens a **borderless** window at logon — no browser title bar or chrome.
 Drag the top bar, resize from edges/corners, right-click (or □) to maximize
 on any monitor; use the **α** slider (or right-click → Opacity) for glass
-transparency (saved); **Esc** or **×** closes; hub stays running.
+transparency (saved); click a card (e.g. Pipeline pulse) to zoom it, click
+again or Esc to shrink; **Esc** or **×** closes; hub stays running.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\start-debug-dashboard.ps1"

@@ -39,6 +39,7 @@ import { ensureBambuCamera } from "../bambu-camera.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
 const SPEAK_JS = path.join(__dirname, "..", "speak.mjs");
+const BOOT_MORNING_JS = path.join(__dirname, "..", "boot-morning.mjs");
 const RESTART_DASHBOARD_PS1 = path.join(
   __dirname,
   "..",
@@ -47,6 +48,11 @@ const RESTART_DASHBOARD_PS1 = path.join(
   "start-debug-dashboard.ps1"
 );
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
+const BOOT_MORNING_FLAG = path.join(
+  process.env.APPDATA || "",
+  "tiny-engineer",
+  "boot-morning.json"
+);
 let rebootArmed = false;
 /** Panel ids this hub process has opened (best-effort; focus reuses same id). */
 const openPanels = new Set();
@@ -55,7 +61,7 @@ const HOST = "127.0.0.1";
 const MAX_TURNS = 40;
 const MAX_EVENTS = 2000;
 const BOOT_SPEAK_COOLDOWN_MS = 8_000;
-const BOOT_SPEAK_TEXT = "Welcome Back Sir - All systems are online";
+const BOOT_SPEAK_TEXT = "Welcome back, Sire. All systems are online.";
 let lastBootSpeakAt = 0;
 /** @type {{ volume: number, ok: boolean, error?: string, t: number }} */
 let robotVolumeState = { volume: 70, ok: false, t: 0 };
@@ -174,19 +180,55 @@ async function setRobotVolume(volume) {
   }
 }
 
-/** Fire-and-forget robot TTS for the dashboard boot reactor. */
+function readBootMorningDay() {
+  try {
+    if (!fs.existsSync(BOOT_MORNING_FLAG)) return null;
+    const raw = JSON.parse(fs.readFileSync(BOOT_MORNING_FLAG, "utf8"));
+    return String(raw?.day || "") || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeBootMorningDay(day) {
+  try {
+    fs.mkdirSync(path.dirname(BOOT_MORNING_FLAG), { recursive: true });
+    fs.writeFileSync(
+      BOOT_MORNING_FLAG,
+      JSON.stringify({ day, t: Date.now() }),
+      "utf8"
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Morning boot ritual (once per calendar day): welcome → deploy X → announce.
+ * Dashboard WebView POSTs /boot-speak on load (login / first open).
+ */
 function speakBootLine(text = BOOT_SPEAK_TEXT, { force = false } = {}) {
   const line = String(text || BOOT_SPEAK_TEXT).trim() || BOOT_SPEAK_TEXT;
   const now = Date.now();
+  const today = dayKey(now);
   if (!force && now - lastBootSpeakAt < BOOT_SPEAK_COOLDOWN_MS) {
-    return { ok: false, skipped: "cooldown", text: line };
+    return { ok: false, skipped: "cooldown", text: line, day: today };
   }
-  if (!fs.existsSync(SPEAK_JS)) {
-    return { ok: false, error: "speak.mjs missing", text: line };
+  if (!force && readBootMorningDay() === today) {
+    return { ok: false, skipped: "already_today", text: line, day: today };
+  }
+  const script = fs.existsSync(BOOT_MORNING_JS) ? BOOT_MORNING_JS : SPEAK_JS;
+  if (!fs.existsSync(script)) {
+    return { ok: false, error: "boot script missing", text: line };
   }
   lastBootSpeakAt = now;
+  writeBootMorningDay(today);
   try {
-    const child = spawn(process.execPath, [SPEAK_JS, line, "talking"], {
+    const args =
+      script === BOOT_MORNING_JS
+        ? [BOOT_MORNING_JS]
+        : [SPEAK_JS, line, "talking"];
+    const child = spawn(process.execPath, args, {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -194,10 +236,16 @@ function speakBootLine(text = BOOT_SPEAK_TEXT, { force = false } = {}) {
         ...process.env,
         // Ensure boot line is never treated as Cursor quiet-mode chatter.
         TINY_ENGINEER_DEBUG_SOURCE: "speak",
+        TINY_ENGINEER_BOOT_WELCOME: line,
       },
     });
     child.unref();
-    return { ok: true, text: line };
+    return {
+      ok: true,
+      text: line,
+      day: today,
+      morning: script === BOOT_MORNING_JS,
+    };
   } catch (err) {
     return { ok: false, error: String(err?.message || err), text: line };
   }
