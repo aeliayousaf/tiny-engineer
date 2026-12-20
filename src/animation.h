@@ -16,7 +16,8 @@ enum class AnimationId {
   Sleep,
   Dead,
   Talking,
-  Waiting
+  Waiting,
+  Dance
 };
 
 void setAnimation(AnimationId id);
@@ -24,6 +25,8 @@ void setAnimation(AnimationId id);
 void setAnimationImmediately(AnimationId id);
 void finishAnimation(uint32_t nowMs);
 AnimationId getAnimation();
+// millis() of the last request for the running animation, including same-name re-requests.
+uint32_t animationRequestedMs();
 bool hasPendingAnimation();
 AnimationId pendingAnimation();
 bool animationIsContinuous(AnimationId id);

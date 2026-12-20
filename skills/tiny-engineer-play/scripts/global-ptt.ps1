@@ -44,6 +44,8 @@ $speakScript = Join-Path $scriptDir "speak.ps1"
 $captureScript = Join-Path $scriptDir "capture-frame.ps1"
 $recordScript = Join-Path $scriptDir "record-ptt.ps1"
 $wakeLocalPy = Join-Path $scriptDir "wake-local.py"
+$bargeInPy = Join-Path $scriptDir "barge-in.py"
+$markInterruptedJs = Join-Path $brainDir "mark-interrupted.mjs"
 
 . "$scriptDir\dshow-devices.ps1"
 
@@ -323,6 +325,189 @@ function Start-WakeListener {
   return [bool]$script:wakeProc
 }
 
+function ConvertTo-ProcessArgument([string]$Arg) {
+  # Windows command-line quoting (MSVCRT rules) for ProcessStartInfo.Arguments.
+  if ($Arg -eq "") { return '""' }
+  if ($Arg -notmatch '[\s"]') { return $Arg }
+  $escaped = [regex]::Replace($Arg, '(\\*)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+  return '"' + $escaped + '"'
+}
+
+function Stop-BargeListener {
+  if ($script:bargeProc -and -not $script:bargeProc.HasExited) {
+    try { Stop-Process -Id $script:bargeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  $script:bargeProc = $null
+}
+
+function Start-BargeListener {
+  Stop-BargeListener
+  $bargeSetting = if ($env:TE_BARGE_IN) { $env:TE_BARGE_IN } else { (Read-UserEnvFile)["TE_BARGE_IN"] }
+  if ($bargeSetting -eq "0") { return $false }
+  if (-not (Test-Path -LiteralPath $bargeInPy)) { return $false }
+  $pyExe = Get-PythonExe
+  if (-not $pyExe) { return $false }
+  $script:bargeSignal = Join-Path $env:TEMP "te-barge-signal.txt"
+  $script:bargeOut = Join-Path $env:TEMP "te-barge-out.txt"
+  $bargeErr = Join-Path $env:TEMP "te-barge-err.txt"
+  Remove-Item -LiteralPath $script:bargeSignal, $script:bargeOut, $bargeErr -Force -ErrorAction SilentlyContinue
+  $pref = if ($script:AudioDevice) { $script:AudioDevice } else { "Logi" }
+  $argLine = "-u `"$bargeInPy`" `"$pref`" `"$($script:bargeSignal)`""
+  $script:bargeProc = Start-Process -FilePath $pyExe `
+    -ArgumentList $argLine `
+    -NoNewWindow -PassThru `
+    -WorkingDirectory $scriptDir `
+    -RedirectStandardOutput $script:bargeOut `
+    -RedirectStandardError $bargeErr
+  return [bool]$script:bargeProc
+}
+
+function Read-BargeSignal {
+  if (-not $script:bargeSignal -or -not (Test-Path -LiteralPath $script:bargeSignal)) { return $null }
+  try {
+    $text = Get-Content -LiteralPath $script:bargeSignal -Raw -ErrorAction SilentlyContinue
+  } catch {
+    return $null
+  }
+  if ($text -notmatch 'BARGE\s+(\w+)') { return $null }
+  $sig = @{ Reason = $Matches[1]; Wav = $null }
+  if ($text -match '(?m)^WAV\s+(.+?)\s*$') { $sig.Wav = $Matches[1] }
+  return $sig
+}
+
+function Invoke-ChatProcess([string[]]$ChatArgs) {
+  # chat.mjs runs in the background so the reply can be cut: barge-in.py (talking
+  # over Jarvis, or Hey Jarvis) or a hotkey press kills it. Killing node drops the
+  # /play upload, and the robot stops speaking at once.
+  # Returns the brain exit code; sets $script:LastBrainInterrupt when cut.
+  $script:LastBrainInterrupt = $null
+  $barge = Start-BargeListener
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = (Get-Command node.exe).Source
+  $psi.Arguments = (@($script:chatJs) + $ChatArgs | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " "
+  $psi.UseShellExecute = $false
+  $psi.WorkingDirectory = $brainDir
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $hotWasDown = Test-HoldDown
+  $reason = $null
+  try {
+    while (-not $proc.HasExited) {
+      [System.Windows.Forms.Application]::DoEvents()
+      $hot = Test-HoldDown
+      if ($hot -and -not $hotWasDown) { $reason = "hotkey"; break }
+      $hotWasDown = $hot
+      if ($barge) {
+        $sig = Read-BargeSignal
+        if ($sig) { $reason = $sig.Reason; break }
+      }
+      Start-Sleep -Milliseconds 30
+    }
+    if (-not $reason) {
+      $proc.WaitForExit()
+      return $proc.ExitCode
+    }
+
+    & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+    $mark = & node.exe $markInterruptedJs $reason 2>$null
+    Write-PttLog "barge-in ($reason) — reply cut. $mark"
+
+    $wav = $null
+    if ($reason -eq "hotkey") {
+      Stop-BargeListener
+    } elseif ($script:bargeProc) {
+      # barge-in.py keeps recording what the user says, then writes WAV.
+      $deadline = (Get-Date).AddSeconds(15)
+      while ((Get-Date) -lt $deadline) {
+        [System.Windows.Forms.Application]::DoEvents()
+        $sig = Read-BargeSignal
+        if ($sig -and $sig.Wav) { $wav = $sig.Wav; break }
+        if ($script:bargeProc.HasExited) { break }
+        Start-Sleep -Milliseconds 40
+      }
+    }
+    $script:LastBrainInterrupt = @{ Reason = $reason; Wav = $wav }
+    return 0
+  } finally {
+    Stop-BargeListener
+    if ($script:bargeSignal) {
+      Remove-Item -LiteralPath $script:bargeSignal -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Get-VoiceMode {
+  # classic (Whisper + ChatGPT + TTS) or live (Gemini Live). Same precedence as brain/voice-mode.mjs.
+  $raw = $env:TINY_ENGINEER_VOICE_MODE
+  if (-not $raw) { $raw = (Read-UserEnvFile)["TINY_ENGINEER_VOICE_MODE"] }
+  if (-not $raw) {
+    $modeFile = Join-Path $env:APPDATA "tiny-engineer\voice-mode"
+    if (Test-Path -LiteralPath $modeFile) {
+      $raw = (Get-Content -LiteralPath $modeFile -Raw -ErrorAction SilentlyContinue)
+    }
+  }
+  $v = ([string]$raw).Trim().ToLowerInvariant()
+  if ($v -in @("live", "gemini", "gemini-live", "realtime")) { return "live" }
+  return "classic"
+}
+
+function Invoke-LiveSession([string]$Wav = "") {
+  # Gemini Live owns the mic (live-mic.py) until the session ends; wake-local
+  # must already be stopped. F8 during the session writes the stop flag.
+  # Returns the live-session exit code (3 = could not connect).
+  $liveJs = Join-Path $brainDir "live\live-session.mjs"
+  $stopFlag = Join-Path $env:TEMP "te-live-stop"
+  Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
+  $liveArgs = @($liveJs)
+  if ($Wav -and (Test-Path -LiteralPath $Wav)) { $liveArgs += @("--wav", $Wav) }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = (Get-Command node.exe).Source
+  $psi.Arguments = ($liveArgs | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join " "
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardError = $true
+  $psi.WorkingDirectory = $brainDir
+  $pyExe = Get-PythonExe
+  if ($pyExe) { $psi.EnvironmentVariables["TE_PYTHON"] = $pyExe }
+  $liveLog = Join-Path $env:TEMP "te-live-session.log"
+  Write-PttLog "live session start (wav=$(if ($Wav) { $Wav } else { 'none' }))"
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $errTask = $proc.StandardError.ReadToEndAsync()
+  $hotWasDown = Test-HoldDown
+  $stopSentAt = $null
+  while (-not $proc.HasExited) {
+    [System.Windows.Forms.Application]::DoEvents()
+    $hot = Test-HoldDown
+    if ($hot -and -not $hotWasDown -and -not $stopSentAt) {
+      Set-Content -LiteralPath $stopFlag -Value "stop" -Encoding ascii
+      $stopSentAt = Get-Date
+      Write-PttLog "live session: F8 stop"
+    }
+    $hotWasDown = $hot
+    if ($stopSentAt -and ((Get-Date) - $stopSentAt).TotalSeconds -gt 4) {
+      & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+      break
+    }
+    if ($script:shouldQuit) {
+      & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+      break
+    }
+    Start-Sleep -Milliseconds 40
+  }
+  try { [void]$proc.WaitForExit(3000) } catch {}
+  try { Add-Content -LiteralPath $liveLog -Value $errTask.Result -Encoding UTF8 } catch {}
+  $code = 0
+  try { $code = $proc.ExitCode } catch {}
+  Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
+  # Wait for the F8 release so the main loop does not start a new turn.
+  while ((Test-HoldDown) -and -not $script:shouldQuit) {
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 40
+  }
+  Write-PttLog "live session exit=$code"
+  return $code
+}
+
 function Test-WakeSignal {
   if (-not $script:wakeSignal -or -not (Test-Path -LiteralPath $script:wakeSignal)) { return $null }
   try {
@@ -452,44 +637,176 @@ function Test-AndConsume-ScreenshotListen {
   }
 }
 
-function Test-AndConsume-AwaitReply {
-  # chat.mjs sets await-reply.json when the spoken line ends with "?".
-  $flag = Join-Path $env:APPDATA "tiny-engineer\await-reply.json"
+function Get-ConversationSessionPath {
+  return (Join-Path $env:APPDATA "tiny-engineer\conversation-session.json")
+}
+
+function Stop-ConversationSession {
+  $paths = @(
+    (Get-ConversationSessionPath),
+    (Join-Path $env:APPDATA "tiny-engineer\await-reply.json")
+  )
+  Remove-Item -LiteralPath $paths -Force -ErrorAction SilentlyContinue
+}
+
+function Test-AndConsume-SessionStopFlag {
+  $flag = Join-Path $env:APPDATA "tiny-engineer\session-stop.json"
   if (-not (Test-Path -LiteralPath $flag)) { return $false }
-  try {
-    $raw = Get-Content -LiteralPath $flag -Raw -ErrorAction Stop | ConvertFrom-Json
-    Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
-    if (-not $raw) { return $false }
-    $listen = $false
-    if ($raw.PSObject.Properties.Name -contains "listen") {
-      $v = $raw.listen
-      if ($v -is [bool]) { $listen = $v }
-      elseif ("$v" -match '^(?i)true|1$') { $listen = $true }
-    }
-    if (-not $listen) { return $false }
-    $ageMs = 0
-    if ($raw.PSObject.Properties.Name -contains "t") {
-      try {
-        $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$raw.t
-      } catch { $ageMs = 0 }
-    }
-    if ($ageMs -gt 90000) {
-      Write-PttLog "await-reply flag stale (${ageMs}ms) — ignored"
+  Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
+  $script:SessionEnded = $true
+  Stop-ConversationSession
+  Write-PttLog "brain signaled session stop — no follow-up listen"
+  return $true
+}
+
+function Open-ConversationSession {
+  # Mirror brain/conversation-session.mjs so "Yes Boss?" / hard paths can arm follow-ups.
+  $script:SessionEnded = $false
+  $script:EmptyRearms = 0
+  Remove-Item -LiteralPath (Join-Path $env:APPDATA "tiny-engineer\session-stop.json") -Force -ErrorAction SilentlyContinue
+  $dir = Join-Path $env:APPDATA "tiny-engineer"
+  if (-not (Test-Path -LiteralPath $dir)) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  }
+  $idleMs = 45000
+  $maxTurns = 12
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $turns = 1
+  $flag = Get-ConversationSessionPath
+  if (Test-Path -LiteralPath $flag) {
+    try {
+      $prev = Get-Content -LiteralPath $flag -Raw | ConvertFrom-Json
+      $until = 0
+      if ($prev.PSObject.Properties.Name -contains "activeUntil") {
+        try { $until = [int64]$prev.activeUntil } catch { $until = 0 }
+      }
+      if ($until -gt $now) {
+        $turns = 1
+        if ($prev.PSObject.Properties.Name -contains "turns") {
+          try { $turns = [int]$prev.turns + 1 } catch { $turns = 1 }
+        }
+      }
+      if ($prev.PSObject.Properties.Name -contains "maxTurns") {
+        try { $maxTurns = [int]$prev.maxTurns } catch { $maxTurns = 12 }
+      }
+    } catch {}
+  }
+  if ($turns -gt $maxTurns) {
+    Stop-ConversationSession
+    return $false
+  }
+  $payload = @{
+    activeUntil = $now + $idleMs
+    turns       = $turns
+    t           = $now
+    idleMs      = $idleMs
+    maxTurns    = $maxTurns
+  } | ConvertTo-Json -Compress
+  Set-Content -LiteralPath $flag -Value $payload -Encoding utf8
+  Remove-Item -LiteralPath (Join-Path $dir "await-reply.json") -Force -ErrorAction SilentlyContinue
+  return $true
+}
+
+function Test-HardStop([string]$Text) {
+  # Keep in sync with looksLikeHardStop in brain/conversation-session.mjs.
+  $t = ([string]$Text).Trim()
+  $t = $t -replace '[\u2018\u2019\u2032]', "'"
+  $t = ($t -replace '[.!?]+$', '').Trim()
+  $lead = '(?i)^(?:(?:hey\s+)?(?:jarvis|jarviis|jarvii)|okay|ok|alright|all\s+right|right|so|well|now|please|just|thanks|thank\s+you)[\s,.:;!?]+'
+  $tail = '(?i)[\s,.:;!?]+(?:now|please|then|thanks|thank\s+you|jarvis|jarviis|jarvii)$'
+  do {
+    $prev = $t
+    $t = [regex]::Replace($t, $lead, '')
+    $t = [regex]::Replace($t, $tail, '')
+    $t = ($t -replace '[.!?]+$', '').Trim()
+  } while ($t -ne $prev)
+  if (-not $t) { return $false }
+  return [bool]([regex]::IsMatch(
+    $t,
+    '(?i)^(stand[\s-]*down|go\s+to\s+sleep|stop\s+listening|that''?s\s+all|good\s*bye(\s+(jarvis|jarviis|jarvii))?|goodbye(\s+(jarvis|jarviis|jarvii))?)$'
+  ))
+}
+
+function Get-HardStopAck([string]$Text) {
+  return "Okay."
+}
+
+function Invoke-HardStop([string]$Transcript, [string]$TurnId) {
+  $ack = Get-HardStopAck $Transcript
+  Write-PttLog "hard stop: $Transcript"
+  $script:SessionEnded = $true
+  $script:EmptyRearms = 0
+  Stop-ConversationSession
+  if ($TurnId) {
+    Invoke-DebugEvent -TurnId $TurnId -Stage "answer" -Status "end" -Detail @{ reply = $ack; hard_stop = $true }
+  }
+  Invoke-Speak $ack
+  Stop-ConversationSession
+  $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+}
+
+function Test-ConversationSessionActive {
+  if ($script:SessionEnded) { return $false }
+  # Brain writes conversation-session.json after each Jarvis reply (idle window).
+  $flag = Get-ConversationSessionPath
+  if (-not (Test-Path -LiteralPath $flag)) {
+    # Legacy one-shot question flag (pre-session).
+    $legacy = Join-Path $env:APPDATA "tiny-engineer\await-reply.json"
+    if (-not (Test-Path -LiteralPath $legacy)) { return $false }
+    try {
+      $raw = Get-Content -LiteralPath $legacy -Raw -ErrorAction Stop | ConvertFrom-Json
+      Remove-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue
+      if (-not $raw) { return $false }
+      $listen = $false
+      if ($raw.PSObject.Properties.Name -contains "listen") {
+        $v = $raw.listen
+        if ($v -is [bool]) { $listen = $v }
+        elseif ("$v" -match '^(?i)true|1$') { $listen = $true }
+      }
+      return [bool]$listen
+    } catch {
+      Remove-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue
       return $false
     }
-    Write-PttLog "await-reply consumed — opening follow-up mic"
+  }
+  try {
+    $raw = Get-Content -LiteralPath $flag -Raw -ErrorAction Stop | ConvertFrom-Json
+    if (-not $raw) { return $false }
+    $until = 0
+    if ($raw.PSObject.Properties.Name -contains "activeUntil") {
+      try { $until = [int64]$raw.activeUntil } catch { $until = 0 }
+    }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if ($until -le $now) {
+      Write-PttLog "conversation session idle timeout"
+      Stop-ConversationSession
+      return $false
+    }
+    $turns = 0
+    $maxTurns = 12
+    if ($raw.PSObject.Properties.Name -contains "turns") {
+      try { $turns = [int]$raw.turns } catch { $turns = 0 }
+    }
+    if ($raw.PSObject.Properties.Name -contains "maxTurns") {
+      try { $maxTurns = [int]$raw.maxTurns } catch { $maxTurns = 12 }
+    }
+    if ($turns -ge $maxTurns) {
+      Write-PttLog "conversation session turn cap ($turns/$maxTurns)"
+      Stop-ConversationSession
+      return $false
+    }
+    Write-PttLog ("conversation session active — follow-up mic (turns=$turns until=${until})")
     return $true
   } catch {
-    Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
-    Write-PttLog ("await-reply check failed: " + $_.Exception.Message)
+    Write-PttLog ("conversation session check failed: " + $_.Exception.Message)
     return $false
   }
 }
 
 function Test-AndConsume-FollowUpListen {
   $shot = Test-AndConsume-ScreenshotListen
-  $ask = Test-AndConsume-AwaitReply
-  return ($shot -or $ask)
+  $session = Test-ConversationSessionActive
+  return ($shot -or $session)
 }
 
 function Test-NeedsEyes([string]$Text) {
@@ -639,6 +956,7 @@ function Invoke-BrainTurn {
   $prevTurn = $env:TINY_ENGINEER_DEBUG_TURN
   if ($TurnId) { $env:TINY_ENGINEER_DEBUG_TURN = $TurnId }
   $chatArgs = @()
+  $brainExit = 0
   if ($TurnId) { $chatArgs += @("--turn", $TurnId) }
   try {
     if ($ImagePath -and (Test-Path -LiteralPath $ImagePath)) {
@@ -648,7 +966,7 @@ function Invoke-BrainTurn {
       if ($TurnId) {
         Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "end" -Detail @{ image = [IO.Path]::GetFileName($jpg) }
       }
-      & node.exe $script:chatJs @chatArgs --image $jpg $Transcript
+      $brainExit = Invoke-ChatProcess (@($chatArgs) + @("--image", $jpg, $Transcript))
     } elseif ($script:Eyes) {
       Set-TrayTip "Tiny Engineer" "Looking…" 1000
       if ($TurnId) { Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "start" }
@@ -678,22 +996,22 @@ function Invoke-BrainTurn {
         if ($TurnId) {
           Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "end" -Detail @{ image = [IO.Path]::GetFileName($jpg) }
         }
-        & node.exe $script:chatJs @chatArgs --image $jpg $Transcript
+        $brainExit = Invoke-ChatProcess (@($chatArgs) + @("--image", $jpg, $Transcript))
       } else {
         Write-Warning "Webcam busy/unavailable — asking without eyes."
         if ($TurnId) {
           Invoke-DebugEvent -TurnId $TurnId -Stage "eyes_capture" -Status "error" -Detail @{ error = "webcam unavailable" }
         }
         Invoke-Speak "I couldn't see — turn the dashboard camera toward your hands, or free the webcam."
-        & node.exe $script:chatJs @chatArgs $Transcript
+        $brainExit = Invoke-ChatProcess (@($chatArgs) + @($Transcript))
       }
     } else {
-      & node.exe $script:chatJs @chatArgs $Transcript
+      $brainExit = Invoke-ChatProcess (@($chatArgs) + @($Transcript))
     }
-    if ($LASTEXITCODE -ne 0) {
-      Write-Warning "brain exited $LASTEXITCODE"
+    if ($brainExit -ne 0) {
+      Write-Warning "brain exited $brainExit"
       if ($TurnId) {
-        Invoke-DebugEvent -TurnId $TurnId -Stage "error" -Status "error" -Detail @{ error = "brain exit $LASTEXITCODE" }
+        Invoke-DebugEvent -TurnId $TurnId -Stage "error" -Status "error" -Detail @{ error = "brain exit $brainExit" }
       }
       Invoke-Speak "Something went wrong with my brain."
     }
@@ -719,6 +1037,12 @@ function Invoke-RecordedTurn {
     # True when re-opening after Jarvis asked a question (no second wake beep).
     [switch]$IsFollowUp
   )
+
+  # Fresh wake / F8 turn — allow a new conversational session.
+  if (-not $IsFollowUp) {
+    $script:SessionEnded = $false
+    $script:EmptyRearms = 0
+  }
 
   $turnId = New-DebugTurnId
   Invoke-DebugEvent -TurnId $turnId -Stage "wake" -Status "end" -Detail @{
@@ -775,22 +1099,41 @@ function Invoke-RecordedTurn {
   }
 
   if ($code -eq 2) { return "quit" }
-  if ($code -eq 3) {
-    Write-PttLog "record too short (exit 3)"
-    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "too short" }
-    Invoke-Speak "Too short. Say Jarviis, then ask your question."
-    return "ok"
-  }
-  if ($code -eq 4) {
-    Write-PttLog "record empty/short (exit 4)"
-    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "empty recording" }
-    Invoke-Speak "That recording was empty. Try again."
-    return "ok"
-  }
-  if ($code -eq 5) {
-    Write-PttLog "record silent (exit 5) mic=$($script:audioName)"
-    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = "silent" }
-    Invoke-Speak "I didn't hear anything. Try again a bit louder."
+  if ($code -eq 3 -or $code -eq 4 -or $code -eq 5) {
+    $why = switch ($code) {
+      3 { "too short" }
+      4 { "empty recording" }
+      5 { "silent" }
+    }
+    Write-PttLog "record $why (exit $code)"
+    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = $why }
+    if ($IsFollowUp -and (Test-ConversationSessionActive)) {
+      if ($null -eq $script:EmptyRearms) { $script:EmptyRearms = 0 }
+      $script:EmptyRearms++
+      # Cap silent re-arms so a missed hard-stop / quiet room cannot loop forever.
+      if ($script:EmptyRearms -ge 2) {
+        Write-PttLog "follow-up empty re-arm cap — ending session"
+        Stop-ConversationSession
+        $script:SessionEnded = $true
+        $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+        return "ok"
+      }
+      Write-PttLog ("follow-up $why — re-arming session listen ($($script:EmptyRearms)/2)")
+      Start-Sleep -Milliseconds 280
+      try {
+        return (Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
+      } catch {
+        Write-PttLog ("follow-up re-arm error: " + $_.Exception.Message)
+      }
+      return "ok"
+    }
+    if ($code -eq 3) {
+      Invoke-Speak "Too short. Say Jarviis, then ask your question."
+    } elseif ($code -eq 4) {
+      Invoke-Speak "That recording was empty. Try again."
+    } else {
+      Invoke-Speak "I didn't hear anything. Try again a bit louder."
+    }
     return "ok"
   }
   if ($code -ne 0) {
@@ -822,14 +1165,46 @@ function Invoke-RecordedTurn {
       Write-PttLog "whisper empty size=$((Get-Item -LiteralPath $wav).Length)"
       Copy-Item -LiteralPath $wav -Destination (Join-Path $env:TEMP "te-last-fail.wav") -Force -ErrorAction SilentlyContinue
       Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "error" -Detail @{ error = "empty transcript" }
+      if ($IsFollowUp -and (Test-ConversationSessionActive)) {
+        if ($null -eq $script:EmptyRearms) { $script:EmptyRearms = 0 }
+        $script:EmptyRearms++
+        if ($script:EmptyRearms -ge 2) {
+          Write-PttLog "follow-up empty transcript cap — ending session"
+          Stop-ConversationSession
+          $script:SessionEnded = $true
+          $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+          return "ok"
+        }
+        Write-PttLog ("follow-up empty transcript — re-arming ($($script:EmptyRearms)/2)")
+        Start-Sleep -Milliseconds 280
+        try {
+          return (Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
+        } catch {
+          Write-PttLog ("follow-up re-arm error: " + $_.Exception.Message)
+        }
+        return "ok"
+      }
       Invoke-Speak "I didn't catch that. Talk a little longer."
       return "ok"
     }
+    # Successful speech resets the empty re-arm counter.
+    $script:EmptyRearms = 0
     # If the utterance still starts with the wake word, strip it.
     $transcript = Strip-WakeWord $transcript $script:wakeStripRegex
     if ([string]::IsNullOrWhiteSpace($transcript)) {
       Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail @{ transcript = "(wake only)" }
       Invoke-Speak "Yes Boss?"
+      # Arm session so the next ask needs no second Hey Jarvis.
+      [void](Open-ConversationSession)
+      if ((Test-AndConsume-FollowUpListen) -and $FollowUpDepth -lt 12) {
+        Start-Sleep -Milliseconds 350
+        $script:wakeCooldownUntil = (Get-Date).AddSeconds(8)
+        try {
+          return (Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
+        } catch {
+          Write-PttLog ("session listen after yes-boss error: " + $_.Exception.Message)
+        }
+      }
       return "ok"
     }
     $sttDetail = @{ transcript = $transcript }
@@ -842,6 +1217,12 @@ function Invoke-RecordedTurn {
     }
     Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail $sttDetail
     Invoke-DebugEvent -TurnId $turnId -Stage "command" -Status "end" -Detail @{ transcript = $transcript }
+
+    # Hard stop — end session before eyes / brain; do not re-open follow-up mic.
+    if (Test-HardStop $transcript) {
+      Invoke-HardStop -Transcript $transcript -TurnId $turnId
+      return "ok"
+    }
 
     $needEyes = Test-NeedsEyes $transcript
     $jpg = $null
@@ -872,17 +1253,44 @@ function Invoke-RecordedTurn {
       }
     }
 
-    # After Jarvis asks a question (or "take a screenshot" follow-up), leave the
-    # mic open — no second Hey Jarvis / ready-beep. Cap depth so Q&A cannot loop forever.
-    if ((Test-AndConsume-FollowUpListen) -and $FollowUpDepth -lt 4) {
-      Write-PttLog ("follow-up listen — leaving mic open (depth=$FollowUpDepth)")
-      # Brief settle so the last robot syllable is not captured; keep short so the
-      # user can answer immediately without waiting for another beep.
-      Start-Sleep -Milliseconds 220
+    # Talked over (or hotkey): the reply is already cut; take the new ask now.
+    if ($script:LastBrainInterrupt) {
+      $cut = $script:LastBrainInterrupt
+      $script:LastBrainInterrupt = $null
+      $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+      if ($FollowUpDepth -ge 12) { return "ok" }
+      [void](Open-ConversationSession)
+      $script:EmptyRearms = 0
+      if ($cut.Reason -eq "hotkey") {
+        while (Test-HoldDown) {
+          [System.Windows.Forms.Application]::DoEvents()
+          Start-Sleep -Milliseconds 40
+        }
+        Write-Host "$(Get-Date -Format 'HH:mm:ss') Listening… (press $holdHint again when done)"
+        try { [Console]::Beep(980, 90) } catch {}
+        return (Invoke-RecordedTurn -Mode Toggle -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
+      }
+      if ($cut.Wav -and (Test-Path -LiteralPath $cut.Wav)) {
+        return (Invoke-RecordedTurn -Mode UntilSilence -ExistingWav $cut.Wav -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
+      }
+      return (Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
+    }
+
+    # Brain hard-stop (or PS hard-stop) must not leave the mic open.
+    [void](Test-AndConsume-SessionStopFlag)
+
+    # Conversational session (or screenshot follow-up): leave mic open — no second
+    # Hey Jarvis / ready-beep. Cap depth at session max (~12).
+    if (-not $script:SessionEnded -and (Test-AndConsume-FollowUpListen) -and $FollowUpDepth -lt 12) {
+      Write-PttLog ("session listen — leaving mic open (depth=$FollowUpDepth)")
+      # Settle so the last robot syllable is not captured as the next utterance.
+      Start-Sleep -Milliseconds 350
+      # Keep wake-local from double-firing while the session is still open.
+      $script:wakeCooldownUntil = (Get-Date).AddSeconds(8)
       try {
         [void](Invoke-RecordedTurn -Mode UntilSilence -FollowUpDepth ($FollowUpDepth + 1) -IsFollowUp)
       } catch {
-        Write-PttLog ("follow-up listen error: " + $_.Exception.Message)
+        Write-PttLog ("session listen error: " + $_.Exception.Message)
       }
     }
 
@@ -958,6 +1366,8 @@ $script:wakeCooldownUntil = Get-Date
 $script:wakeProc = $null
 $script:wakeOut = $null
 $script:wakeErr = $null
+$script:SessionEnded = $false
+$script:EmptyRearms = 0
 $script:useLocalWake = $false
 
 $script:shouldQuit = $false
@@ -1053,6 +1463,16 @@ try {
       $wasDown = $true
       Stop-WakeListener  # free the mic for ffmpeg
       try {
+        if ((Get-VoiceMode) -eq "live") {
+          Write-Host "$(Get-Date -Format 'HH:mm:ss') Gemini Live… (press $holdHint to end)"
+          try { [Console]::Beep(980, 90) } catch {}
+          Set-TrayTip "Tiny Engineer" "Gemini Live — press $holdHint to end" 2500
+          $liveCode = Invoke-LiveSession
+          if ($liveCode -eq 3) {
+            try { Invoke-Speak "Gemini Live could not connect. Check the Gemini key." } catch {}
+          }
+          continue
+        }
         Write-Host "$(Get-Date -Format 'HH:mm:ss') Listening… (press $holdHint again when done)"
         try { [Console]::Beep(980, 90) } catch {}
         Set-TrayTip "Tiny Engineer" "Listening… press $holdHint again when done" 2500
@@ -1117,7 +1537,15 @@ try {
       Stop-WakeListener
       Set-TrayTip "Tiny Engineer" "Hearing…" 2000
       try {
-        if ($uttWav) {
+        if ((Get-VoiceMode) -eq "live") {
+          $liveCode = Invoke-LiveSession -Wav $uttWav
+          if ($liveCode -eq 3 -and $uttWav) {
+            Write-PttLog "live connect failed — classic turn fallback"
+            $result = Invoke-RecordedTurn -Mode UntilSilence -ExistingWav $uttWav
+          } else {
+            $result = "live"
+          }
+        } elseif ($uttWav) {
           $result = Invoke-RecordedTurn -Mode UntilSilence -ExistingWav $uttWav
         } else {
           # Older wake-local without inline record — fall back to ffmpeg path.

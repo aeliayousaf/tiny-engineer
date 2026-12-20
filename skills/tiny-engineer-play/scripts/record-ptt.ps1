@@ -226,14 +226,19 @@ try {
     $heardSpeech = $false
     $speechAt = $null
     $quietSince = $null
-    $speechPeakDb = -30.0
-    $quietPeakDb = -34.0
-    $noSpeechLimit = [Math]::Max($NoSpeechSeconds, $MinSeconds + 2.0)
+    # Follow-up: slightly easier "quiet" so ambient room noise does not hold the mic open.
+    $speechPeakDb = if ($FollowUp) { -28.0 } else { -30.0 }
+    $quietPeakDb = if ($FollowUp) { -32.0 } else { -34.0 }
+    $noSpeechLimit = if ($FollowUp) {
+      [Math]::Max($NoSpeechSeconds, $MinSeconds + 1.0)
+    } else {
+      [Math]::Max($NoSpeechSeconds, $MinSeconds + 2.0)
+    }
     # Wake handoff needs a longer pad; follow-up after Jarvis already spoke can arm sooner.
-    $armAfterSec = if ($FollowUp) { 0.35 } else { 0.9 }
-    $tailMs = if ($FollowUp) { 280 } else { 450 }
-    $pollMs = if ($FollowUp) { 160 } else { 120 }
-    $sseofSec = if ($FollowUp) { 0.55 } else { 0.85 }
+    $armAfterSec = if ($FollowUp) { 0.25 } else { 0.9 }
+    $tailMs = if ($FollowUp) { 180 } else { 450 }
+    $pollMs = if ($FollowUp) { 70 } else { 120 }
+    $sseofSec = 0.85
     while (-not $proc.HasExited) {
       if (Test-KeyDown $VK_ESCAPE) {
         try { $proc.Kill() } catch {}
@@ -245,32 +250,41 @@ try {
       $held = ((Get-Date) - $started).TotalSeconds
       if ($held -ge $MaxSeconds) { break }
 
+      $tmax = $null
       if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -gt 6000)) {
-        $vdTmp = Join-Path $env:TEMP ("te-ptt-tail-{0}.txt" -f [guid]::NewGuid().ToString("n"))
-        $prev = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        & $ffmpeg -sseof (-1 * $sseofSec) -i $OutPath -af volumedetect -f null NUL 2>$vdTmp | Out-Null
-        $ErrorActionPreference = $prev
-        $tail = Get-Content -LiteralPath $vdTmp -Raw -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $vdTmp -Force -ErrorAction SilentlyContinue
-        if ($tail -match 'max_volume:\s*([-\d.]+)\s*dB') {
-          $tmax = [double]$Matches[1]
-          if ($held -lt $armAfterSec) {
-            # Still in handoff window — do not arm silence-stop yet.
-          } elseif ($tmax -ge $speechPeakDb) {
-            if (-not $heardSpeech) { $speechAt = Get-Date }
-            $heardSpeech = $true
-            $quietSince = $null
-          } elseif ($heardSpeech -and $tmax -lt $quietPeakDb) {
-            # Keep recording at least MinSeconds after speech starts.
-            $speechHeld = if ($speechAt) { ((Get-Date) - $speechAt).TotalSeconds } else { 0 }
-            if ($speechHeld -ge $MinSeconds) {
-              if ($null -eq $quietSince) { $quietSince = Get-Date }
-              elseif (((Get-Date) - $quietSince).TotalSeconds -ge $SilenceSeconds) { break }
-            }
-          } else {
-            $quietSince = $null
+        if ($FollowUp) {
+          # Fast in-process PCM peak — ffmpeg volumedetect was adding ~0.3–0.5s per poll.
+          $tmax = Get-WavTailPeakDb -Path $OutPath -Seconds 0.35
+        } else {
+          $vdTmp = Join-Path $env:TEMP ("te-ptt-tail-{0}.txt" -f [guid]::NewGuid().ToString("n"))
+          $prev = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & $ffmpeg -sseof (-1 * $sseofSec) -i $OutPath -af volumedetect -f null NUL 2>$vdTmp | Out-Null
+          $ErrorActionPreference = $prev
+          $tail = Get-Content -LiteralPath $vdTmp -Raw -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $vdTmp -Force -ErrorAction SilentlyContinue
+          if ($tail -match 'max_volume:\s*([-\d.]+)\s*dB') {
+            $tmax = [double]$Matches[1]
           }
+        }
+      }
+
+      if ($null -ne $tmax) {
+        if ($held -lt $armAfterSec) {
+          # Still in handoff window — do not arm silence-stop yet.
+        } elseif ($tmax -ge $speechPeakDb) {
+          if (-not $heardSpeech) { $speechAt = Get-Date }
+          $heardSpeech = $true
+          $quietSince = $null
+        } elseif ($heardSpeech -and $tmax -lt $quietPeakDb) {
+          # Keep recording at least MinSeconds after speech starts.
+          $speechHeld = if ($speechAt) { ((Get-Date) - $speechAt).TotalSeconds } else { 0 }
+          if ($speechHeld -ge $MinSeconds) {
+            if ($null -eq $quietSince) { $quietSince = Get-Date }
+            elseif (((Get-Date) - $quietSince).TotalSeconds -ge $SilenceSeconds) { break }
+          }
+        } else {
+          $quietSince = $null
         }
       }
 

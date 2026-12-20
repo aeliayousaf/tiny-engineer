@@ -56,6 +56,7 @@ import {
   closePanelRemote,
 } from "./panels.mjs";
 import { playSpotify, SPOTIFY_TOOL_DEF } from "./spotify.mjs";
+import { runOpenPath, OPEN_PATH_TOOL_DEF } from "./open-path.mjs";
 import {
   playYouTube,
   YOUTUBE_TOOL_DEF,
@@ -97,7 +98,13 @@ import {
   saveScreenshotToDesktop,
   setPendingScreenshot,
 } from "./screenshot.mjs";
-import { syncAwaitReplyFromSpoken } from "./await-reply.mjs";
+import {
+  syncAwaitReplyFromSpoken,
+  looksLikeHardStop,
+  hardStopAck,
+  endSession,
+  markSessionStopped,
+} from "./conversation-session.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "env");
@@ -135,6 +142,7 @@ Do not invent a real name from their face. If durable memory lists a name, use i
 For physical actions (ring bell, raise hands, look around, twist, blink, close eyes, fart, burp, dance), call the robot_action tool with the matching action id, then give a very short spoken ack.
 For turn on/off / open / start / show / close my camera or webcam (dashboard live preview), call the dashboard_camera tool with on true or false. Never use open_app for camera/webcam. Do not describe what you see and do not take a snapshot for that ask.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
+For opening a file or folder (open my Downloads folder, open the latest screenshot, open the budget spreadsheet), call open_path with a folder nickname in path or words from the name in query — never guess an absolute path, and never read a full path aloud. If it reports other_matches, mention the one you opened and offer that others exist only if the user seems unsure.
 To play a song/artist on Spotify (play X on Spotify, put on X, play the song X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
 To play or search a video/trailer/teaser/clip on YouTube (play X on YouTube, play the X trailer, watch X on YouTube), call play_youtube with the search query. It plays in the debug dashboard camera panel (over the live webcam if that is on) — do not also call play_spotify for trailers or YouTube asks. Always call play_youtube for a new ask; it replaces whatever is in the panel. Never say a video is already playing instead of calling the tool. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
 When the user packs several asks into one sentence (open X and play Y, remind me and what's the weather, ring the bell then open Chrome), call EVERY needed tool in that same turn — multiple tool calls together. Do not stop after the first ask. If open + play is really one media ask (YouTube trailer, Spotify song), prefer the single play_* tool for that service.
@@ -204,6 +212,7 @@ const TOOLS = [
   ...PANEL_TOOL_DEFS,
   SPOTIFY_TOOL_DEF,
   YOUTUBE_TOOL_DEF,
+  OPEN_PATH_TOOL_DEF,
   PC_STATS_TOOL_DEF,
   TOP_PROCESSES_TOOL_DEF,
   DASHBOARD_STATS_TOOL_DEF,
@@ -899,6 +908,97 @@ function appendHistory(userText, reply, imagePath) {
   ]);
 }
 
+/**
+ * Run one brain tool by name. Shared by the ChatGPT loop and Gemini Live.
+ * siblingTools: other tool names fired in the same model turn (open_app skips
+ * a bare "Spotify"/"YouTube" open when the matching play_* tool also fired).
+ * @returns {Promise<{result: object, acted: boolean, startedMedia: boolean}>}
+ */
+export async function runChatTool(name, args = {}, { userText = "", siblingTools = [] } = {}) {
+  let result = { ok: false, error: "unknown tool" };
+  let acted = false;
+  let startedMedia = false;
+  args = args && typeof args === "object" ? args : {};
+  if (name === "robot_action" || name === "ring_bell") {
+    const action = name === "robot_action" ? args.action : "ring_bell";
+    if (action && COMMANDS[action]) {
+      await executeVoiceCommand(action);
+      acted = true;
+      result = { ok: true, action };
+    } else {
+      result = { ok: false, error: `unknown action ${action}` };
+    }
+  } else if (name === "open_app") {
+    const appName = String(args.name || "").trim();
+    if (/^spotify$/i.test(appName) && siblingTools.includes("play_spotify")) {
+      result = { ok: true, skipped: true, name: "Spotify" };
+    } else if (/^youtube$/i.test(appName) && siblingTools.includes("play_youtube")) {
+      result = { ok: true, skipped: true, name: "YouTube" };
+    } else if (appName) {
+      const opened = await openAppByName(appName);
+      if (opened.ok) {
+        acted = true;
+        result = { ok: true, name: opened.label || appName };
+      } else {
+        result = { ok: false, error: opened.error || "app not found" };
+      }
+    } else {
+      result = { ok: false, error: "missing name" };
+    }
+  } else if (name === "open_path") {
+    result = await runOpenPath(args);
+    if (result?.ok) acted = true;
+  } else if (name === "dashboard_camera") {
+    const on = args.on !== false && args.on !== 0;
+    const cam = await setDashboardCamera(on);
+    if (cam.ok) {
+      acted = true;
+      result = { ok: true, on: cam.on ?? on };
+    } else {
+      result = { ok: false, error: cam.error || "camera failed" };
+    }
+  } else if (name === "play_spotify") {
+    const query = String(args.query || "").trim();
+    // Guard: trailer / YouTube asks must not land on Spotify.
+    if (
+      looksLikeYouTubePlay(userText) ||
+      (/\b(trailer|teaser)\b/i.test(query) && !/\bspotify\b/i.test(userText))
+    ) {
+      result = await playYouTube({
+        query: query || userText.replace(/\b(open|launch)\s+youtube\b/i, "").trim(),
+      });
+    } else {
+      result = await playSpotify({ query });
+    }
+    if (result.ok) {
+      acted = true;
+      startedMedia = true;
+    }
+  } else if (name === "play_youtube") {
+    result = await playYouTube({ query: String(args.query || "").trim() });
+    if (result.ok) {
+      acted = true;
+      startedMedia = true;
+    }
+  } else if (name === "get_pc_stats") {
+    result = await runPcStatsTool();
+    if (result?.ok) acted = true;
+  } else if (name === "get_top_processes") {
+    result = await runTopProcessesTool(args);
+    if (result?.ok) acted = true;
+  } else if (name === "get_dashboard_stats") {
+    result = await runDashboardStatsTool({ focus: String(args.focus || "all") });
+    if (result?.ok) acted = true;
+  } else if (name === "deploy_panel" || name === "close_panel") {
+    result = await runPanelTool(name, args);
+    if (result?.ok) acted = true;
+  } else {
+    result = await runWorldTool(name, args);
+    if (result?.ok) acted = true;
+  }
+  return { result, acted, startedMedia };
+}
+
 async function chatCompletion(userText, imagePath = null, { stickyFrame = false } = {}) {
   const turnId = debugTurnId();
   const brainT0 = Date.now();
@@ -1021,6 +1121,7 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
   }
 
   let acted = false;
+  let startedMedia = false;
   let usage = emptyUsage();
   let { message, usage: firstUsage } = await openaiChat(messages, {
     useTools: true,
@@ -1055,143 +1156,19 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
           detail: { tool: name, args: argsPreview },
         });
       }
-      if (name === "robot_action" || name === "ring_bell") {
-        let action = "ring_bell";
-        if (name === "robot_action") {
-          try {
-            action = JSON.parse(call.function?.arguments || "{}").action;
-          } catch {
-            action = null;
-          }
-        }
-        if (action && COMMANDS[action]) {
-          await executeVoiceCommand(action);
-          acted = true;
-          result = { ok: true, action };
-        } else {
-          result = { ok: false, error: `unknown action ${action}` };
-        }
-      } else if (name === "open_app") {
-        let appName = "";
-        try {
-          appName = String(
-            JSON.parse(call.function?.arguments || "{}").name || ""
-          ).trim();
-        } catch {
-          appName = "";
-        }
-        // "open Spotify/YouTube and play …" → prefer the play_* tool; skip bare open.
-        if (
-          /^spotify$/i.test(appName) &&
-          toolCalls.some((c) => c?.function?.name === "play_spotify")
-        ) {
-          result = { ok: true, skipped: true, name: "Spotify" };
-        } else if (
-          /^youtube$/i.test(appName) &&
-          toolCalls.some((c) => c?.function?.name === "play_youtube")
-        ) {
-          result = { ok: true, skipped: true, name: "YouTube" };
-        } else if (appName) {
-          const opened = await openAppByName(appName);
-          if (opened.ok) {
-            acted = true;
-            result = { ok: true, name: opened.label || appName };
-          } else {
-            result = { ok: false, error: opened.error || "app not found" };
-          }
-        } else {
-          result = { ok: false, error: "missing name" };
-        }
-      } else if (name === "dashboard_camera") {
-        let on = true;
-        try {
-          const args = JSON.parse(call.function?.arguments || "{}");
-          on = args.on !== false && args.on !== 0;
-        } catch {
-          on = true;
-        }
-        const cam = await setDashboardCamera(on);
-        if (cam.ok) {
-          acted = true;
-          result = { ok: true, on: cam.on ?? on };
-        } else {
-          result = { ok: false, error: cam.error || "camera failed" };
-        }
-      } else if (name === "play_spotify") {
-        let query = "";
-        try {
-          query = String(
-            JSON.parse(call.function?.arguments || "{}").query || ""
-          ).trim();
-        } catch {
-          query = "";
-        }
-        // Guard: trailer / YouTube asks must not land on Spotify.
-        if (
-          looksLikeYouTubePlay(userText) ||
-          (/\b(trailer|teaser)\b/i.test(query) &&
-            !/\bspotify\b/i.test(userText))
-        ) {
-          result = await playYouTube({
-            query: query || userText.replace(/\b(open|launch)\s+youtube\b/i, "").trim(),
-          });
-        } else {
-          result = await playSpotify({ query });
-        }
-        if (result.ok) acted = true;
-      } else if (name === "play_youtube") {
-        let query = "";
-        try {
-          query = String(
-            JSON.parse(call.function?.arguments || "{}").query || ""
-          ).trim();
-        } catch {
-          query = "";
-        }
-        result = await playYouTube({ query });
-        if (result.ok) acted = true;
-      } else if (name === "get_pc_stats") {
-        result = await runPcStatsTool();
-        if (result?.ok) acted = true;
-      } else if (name === "get_top_processes") {
-        let topArgs = {};
-        try {
-          topArgs = JSON.parse(call.function?.arguments || "{}") || {};
-        } catch {
-          topArgs = {};
-        }
-        result = await runTopProcessesTool(topArgs);
-        if (result?.ok) acted = true;
-      } else if (name === "get_dashboard_stats") {
-        let focus = "all";
-        try {
-          focus = String(
-            JSON.parse(call.function?.arguments || "{}").focus || "all"
-          );
-        } catch {
-          focus = "all";
-        }
-        result = await runDashboardStatsTool({ focus });
-        if (result?.ok) acted = true;
-      } else if (name === "deploy_panel" || name === "close_panel") {
-        let args = {};
-        try {
-          args = JSON.parse(call.function?.arguments || "{}") || {};
-        } catch {
-          args = {};
-        }
-        result = await runPanelTool(name, args);
-        if (result?.ok) acted = true;
-      } else {
-        let args = {};
-        try {
-          args = JSON.parse(call.function?.arguments || "{}") || {};
-        } catch {
-          args = {};
-        }
-        result = await runWorldTool(name, args);
-        if (result?.ok) acted = true;
+      let callArgs = {};
+      try {
+        callArgs = JSON.parse(call.function?.arguments || "{}") || {};
+      } catch {
+        callArgs = {};
       }
+      const ran = await runChatTool(name, callArgs, {
+        userText,
+        siblingTools: toolCalls.map((c) => c?.function?.name || ""),
+      });
+      result = ran.result;
+      if (ran.acted) acted = true;
+      if (ran.startedMedia) startedMedia = true;
       messages.push({
         role: "tool",
         tool_call_id: call.id,
@@ -1257,7 +1234,7 @@ async function chatCompletion(userText, imagePath = null, { stickyFrame = false 
       detail: { reply },
     });
   }
-  return { reply, acted };
+  return { reply, acted, startedMedia };
 }
 
 /** Expand signed °C / degree phrases so TTS says "minus" instead of dropping "-". */
@@ -1352,6 +1329,30 @@ async function handleMessage(
   const cleaned = userText.trim();
   if (!cleaned) throw new Error("empty message");
   const turnId = debugTurnId();
+  // Hard stop — end conversational session before tools / LLM.
+  if (looksLikeHardStop(cleaned)) {
+    markSessionStopped();
+    const ack = hardStopAck(cleaned);
+    process.stdout.write(`you: ${cleaned}\n`);
+    if (turnId) {
+      await emitDebugEvent({
+        turnId,
+        stage: "command",
+        status: "end",
+        detail: { transcript: cleaned, hard_stop: true },
+      });
+      await emitDebugEvent({
+        turnId,
+        stage: "answer",
+        status: "end",
+        detail: { reply: ack },
+      });
+    }
+    // Direct TTS — do not arm a new follow-up session via speak().
+    if (speakReply) await speakToRobot(ack, "talking");
+    markSessionStopped();
+    return ack;
+  }
   // Drop opportunistic webcam frames on non-visual asks (saves capture wait + tokens).
   if (imagePath && !looksLikeVisionQuestion(cleaned)) {
     imagePath = null;
@@ -1903,7 +1904,7 @@ async function handleMessage(
     }
   }
 
-  const { reply: rawReply, acted } = await chatCompletion(cleaned, imagePath);
+  const { reply: rawReply, acted, startedMedia } = await chatCompletion(cleaned, imagePath);
   const reply = sanitizeForSpeech(rawReply);
   process.stdout.write(
     `robot: ${reply}${acted ? " [action]" : ""}\n`
@@ -1913,6 +1914,11 @@ async function handleMessage(
     await speak(reply);
   } else {
     await postAnim("talking");
+  }
+  // Room media is now playing: return to wake/music-dance instead of holding an
+  // open follow-up mic pointed at the speakers.
+  if (startedMedia && !/\?\s*$/.test(reply)) {
+    markSessionStopped();
   }
   return reply;
 }
@@ -1978,6 +1984,9 @@ export {
   matchVoiceCommand,
   executeVoiceCommand,
   looksLikeVisionQuestion,
+  appendHistory,
+  buildSystemPrompt,
+  TOOLS as CHAT_TOOLS,
 };
 
 async function main() {

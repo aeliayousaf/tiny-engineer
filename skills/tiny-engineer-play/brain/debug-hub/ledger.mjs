@@ -1,5 +1,5 @@
 /**
- * Persistent ChatGPT / ElevenLabs spend totals (today + rolling week).
+ * Persistent ChatGPT / Gemini Live / TTS spend totals (today + rolling week).
  * Stored under %APPDATA%/tiny-engineer/debug-spend.json
  */
 import fs from "node:fs";
@@ -15,15 +15,17 @@ const LEDGER_PATH = path.join(
 const MAX_ENTRIES = 400;
 const KEEP_DAYS = 90;
 
+function emptyTokens() {
+  return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, usd: 0, calls: 0 };
+}
+
+/** Token-billed brains (ChatGPT, Gemini Live) share one shape. */
+const TOKEN_KEYS = ["chatgpt", "gemini"];
+
 function emptyBucket() {
   return {
-    chatgpt: {
-      prompt_tokens: 0,
-      completion_tokens: 0,
-      total_tokens: 0,
-      usd: 0,
-      calls: 0,
-    },
+    chatgpt: emptyTokens(),
+    gemini: emptyTokens(),
     elevenlabs: { characters: 0, character_cost: 0, usd: 0, calls: 0 },
     openai_tts: { characters: 0, usd: 0, calls: 0 },
     fish_tts: { characters: 0, usd: 0, calls: 0 },
@@ -47,6 +49,14 @@ function estimateElevenUsd(el) {
   // Match speak.mjs default (Creator ≈ $0.22 / 1k credits).
   const per1k = Number(process.env.ELEVENLABS_USD_PER_1K_CREDITS) || 0.22;
   return Math.round((credits / 1000) * per1k * 1e6) / 1e6;
+}
+
+function addTokens(dst, src) {
+  dst.prompt_tokens += Number(src.prompt_tokens) || 0;
+  dst.completion_tokens += Number(src.completion_tokens) || 0;
+  dst.total_tokens += Number(src.total_tokens) || 0;
+  dst.usd = Math.round(((Number(dst.usd) || 0) + (Number(src.usd) || 0)) * 1e6) / 1e6;
+  dst.calls += 1;
 }
 
 function addEleven(bucket, el) {
@@ -178,13 +188,13 @@ function sumDays(days, keys) {
   for (const key of keys) {
     const b = days[key];
     if (!b) continue;
-    if (b.chatgpt) {
-      merged.chatgpt.prompt_tokens += Number(b.chatgpt.prompt_tokens) || 0;
-      merged.chatgpt.completion_tokens +=
-        Number(b.chatgpt.completion_tokens) || 0;
-      merged.chatgpt.total_tokens += Number(b.chatgpt.total_tokens) || 0;
-      merged.chatgpt.usd += Number(b.chatgpt.usd) || 0;
-      merged.chatgpt.calls += Number(b.chatgpt.calls) || 0;
+    for (const k of TOKEN_KEYS) {
+      if (!b[k]) continue;
+      merged[k].prompt_tokens += Number(b[k].prompt_tokens) || 0;
+      merged[k].completion_tokens += Number(b[k].completion_tokens) || 0;
+      merged[k].total_tokens += Number(b[k].total_tokens) || 0;
+      merged[k].usd += Number(b[k].usd) || 0;
+      merged[k].calls += Number(b[k].calls) || 0;
     }
     if (b.elevenlabs) {
       const el = normalizeBucket(b).elevenlabs;
@@ -218,7 +228,7 @@ function sumDays(days, keys) {
       merged.deepgram_stt.calls += d.calls;
     }
   }
-  merged.chatgpt.usd = Math.round(merged.chatgpt.usd * 1e6) / 1e6;
+  for (const k of TOKEN_KEYS) merged[k].usd = Math.round(merged[k].usd * 1e6) / 1e6;
   merged.elevenlabs.usd = Math.round(merged.elevenlabs.usd * 1e6) / 1e6;
   merged.openai_tts.usd = Math.round(merged.openai_tts.usd * 1e6) / 1e6;
   merged.fish_tts.usd = Math.round(merged.fish_tts.usd * 1e6) / 1e6;
@@ -241,12 +251,39 @@ function weekKeys(fromMs = Date.now()) {
   return keys;
 }
 
+/**
+ * Gemini Live turns were first booked under "chatgpt" (turn ids live-*).
+ * Move them to the "gemini" bucket once.
+ */
+function migrateLiveSpend(data) {
+  let moved = false;
+  for (const e of data.entries) {
+    if (!e?.chatgpt || e.gemini || !/^live-/.test(String(e.turnId || ""))) continue;
+    const key = dayKey(Number(e.t) || Date.now());
+    const day = normalizeBucket(data.days[key]);
+    const src = e.chatgpt;
+    for (const f of ["prompt_tokens", "completion_tokens", "total_tokens"]) {
+      day.chatgpt[f] = Math.max(0, day.chatgpt[f] - (Number(src[f]) || 0));
+    }
+    day.chatgpt.usd = Math.max(0, Math.round((day.chatgpt.usd - (Number(src.usd) || 0)) * 1e6) / 1e6);
+    day.chatgpt.calls = Math.max(0, day.chatgpt.calls - 1);
+    addTokens(day.gemini, src);
+    data.days[key] = day;
+    e.gemini = src;
+    e.chatgpt = null;
+    moved = true;
+  }
+  if (moved) saveRaw(data);
+  return data;
+}
+
 /** @type {{ days: Record<string, any>, entries: any[] }} */
-let state = loadRaw();
+let state = migrateLiveSpend(loadRaw());
 
 export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", detail = {} } = {}) {
   const has =
     detail.chatgpt ||
+    detail.gemini ||
     detail.elevenlabs ||
     detail.openai_tts ||
     detail.fish_tts ||
@@ -259,14 +296,8 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
   const bucket = normalizeBucket(state.days[key]);
   state.days[key] = bucket;
 
-  if (detail.chatgpt) {
-    bucket.chatgpt.prompt_tokens += Number(detail.chatgpt.prompt_tokens) || 0;
-    bucket.chatgpt.completion_tokens +=
-      Number(detail.chatgpt.completion_tokens) || 0;
-    bucket.chatgpt.total_tokens += Number(detail.chatgpt.total_tokens) || 0;
-    bucket.chatgpt.usd += Number(detail.chatgpt.usd) || 0;
-    bucket.chatgpt.usd = Math.round(bucket.chatgpt.usd * 1e6) / 1e6;
-    bucket.chatgpt.calls += 1;
+  for (const k of TOKEN_KEYS) {
+    if (detail[k]) addTokens(bucket[k], detail[k]);
   }
   if (detail.elevenlabs) addEleven(bucket, detail.elevenlabs);
   if (detail.openai_tts) addOpenaiTts(bucket, detail.openai_tts);
@@ -279,6 +310,7 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
     source: String(source || "jarvis"),
     turnId: String(turnId || ""),
     chatgpt: detail.chatgpt || null,
+    gemini: detail.gemini || null,
     elevenlabs: detail.elevenlabs || null,
     openai_tts: detail.openai_tts || null,
     fish_tts: detail.fish_tts || null,
@@ -305,12 +337,13 @@ export function recordSpend({ t = Date.now(), source = "jarvis", turnId = "", de
 function normalizeBucket(raw) {
   const b = emptyBucket();
   if (!raw || typeof raw !== "object") return b;
-  if (raw.chatgpt) {
-    b.chatgpt.prompt_tokens = Number(raw.chatgpt.prompt_tokens) || 0;
-    b.chatgpt.completion_tokens = Number(raw.chatgpt.completion_tokens) || 0;
-    b.chatgpt.total_tokens = Number(raw.chatgpt.total_tokens) || 0;
-    b.chatgpt.usd = Number(raw.chatgpt.usd) || 0;
-    b.chatgpt.calls = Number(raw.chatgpt.calls) || 0;
+  for (const k of TOKEN_KEYS) {
+    if (!raw[k]) continue;
+    b[k].prompt_tokens = Number(raw[k].prompt_tokens) || 0;
+    b[k].completion_tokens = Number(raw[k].completion_tokens) || 0;
+    b[k].total_tokens = Number(raw[k].total_tokens) || 0;
+    b[k].usd = Number(raw[k].usd) || 0;
+    b[k].calls = Number(raw[k].calls) || 0;
   }
   if (raw.elevenlabs) {
     b.elevenlabs.characters = Number(raw.elevenlabs.characters) || 0;
@@ -364,6 +397,7 @@ function bucketTotalUsd(bucket) {
   const b = normalizeBucket(bucket);
   return Math.round(
     (b.chatgpt.usd +
+      b.gemini.usd +
       b.elevenlabs.usd +
       b.openai_tts.usd +
       b.fish_tts.usd +
@@ -387,6 +421,7 @@ export function daySeries(days = 30, now = Date.now()) {
       day: key,
       label: `${d.getMonth() + 1}/${d.getDate()}`,
       chatgptUsd: bucket.chatgpt.usd,
+      geminiUsd: bucket.gemini.usd,
       elevenUsd: bucket.elevenlabs.usd,
       openaiTtsUsd: bucket.openai_tts.usd,
       fishTtsUsd: bucket.fish_tts.usd,
@@ -394,9 +429,11 @@ export function daySeries(days = 30, now = Date.now()) {
       deepgramSttUsd: bucket.deepgram_stt.usd,
       totalUsd: bucketTotalUsd(bucket),
       chatgptTokens: bucket.chatgpt.total_tokens,
+      geminiTokens: bucket.gemini.total_tokens,
       elevenCredits: bucket.elevenlabs.character_cost,
       calls:
         (bucket.chatgpt.calls || 0) +
+        (bucket.gemini.calls || 0) +
         (bucket.elevenlabs.calls || 0) +
         (bucket.openai_tts.calls || 0) +
         (bucket.fish_tts.calls || 0) +

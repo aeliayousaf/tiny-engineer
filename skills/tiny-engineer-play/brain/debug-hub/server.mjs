@@ -23,6 +23,20 @@ import {
   refreshSystemStats,
 } from "./system-stats.mjs";
 import { getTalkMode, setTalkMode } from "../talk-mode.mjs";
+import { getMusicDance, setMusicDance } from "../music-dance.mjs";
+import {
+  getVoiceMode,
+  setVoiceMode,
+  getLiveVoice,
+  setLiveVoice,
+  getLiveSpeaker,
+  setLiveSpeaker,
+  ttsProvidersConfigured,
+  geminiConfigured,
+  LIVE_VOICES,
+} from "../voice-mode.mjs";
+import { getActionsMode, setActionsMode } from "../actions-mode.mjs";
+import { overlayTest } from "../live/overlay.mjs";
 import {
   getTtsProvider,
   setTtsProvider,
@@ -322,6 +336,7 @@ function broadcast(obj) {
 function emptySpend() {
   return {
     chatgpt: null,
+    gemini: null,
     elevenlabs: null,
     openai_tts: null,
     fish_tts: null,
@@ -334,6 +349,9 @@ function mergeSpend(turn, detail) {
   if (!turn.spend) turn.spend = emptySpend();
   if (detail.chatgpt && typeof detail.chatgpt === "object") {
     turn.spend.chatgpt = { ...detail.chatgpt };
+  }
+  if (detail.gemini && typeof detail.gemini === "object") {
+    turn.spend.gemini = { ...detail.gemini };
   }
   if (detail.elevenlabs && typeof detail.elevenlabs === "object") {
     const prev = turn.spend.elevenlabs || {
@@ -516,9 +534,13 @@ function ingestEvent(raw) {
     source,
   };
 
+  const isNew = !turns.has(turnId);
   const turn = ensureTurn(turnId, source);
   if (!turn.source) turn.source = source;
-  currentTurnId = turnId;
+  const cur = currentTurnId ? turns.get(currentTurnId) : null;
+  if (isNew || !cur || turnId === currentTurnId || turn.startedAt >= cur.startedAt) {
+    currentTurnId = turnId;
+  }
   turn.events.push(event);
 
   if (!turn.stages[stage]) {
@@ -583,6 +605,7 @@ function ingestEvent(raw) {
   let ledger = null;
   if (
     detail.chatgpt ||
+    detail.gemini ||
     detail.elevenlabs ||
     detail.openai_tts ||
     detail.fish_tts ||
@@ -639,6 +662,32 @@ function openaiDailyTokenBudget() {
   return Number.isFinite(n) && n > 0 ? n : 500_000;
 }
 
+let overlayState = { seq: 0, shapes: [] };
+let liveStatus = { state: "off", model: null, voice: null, reason: null, t: Date.now() };
+
+function overlayPayload() {
+  const now = Date.now();
+  overlayState.shapes = overlayState.shapes.filter((s) => s.expiresAt > now);
+  return {
+    seq: overlayState.seq,
+    shapes: overlayState.shapes.map(({ expiresAt, ...s }) => ({
+      ...s,
+      remainingMs: expiresAt - now,
+    })),
+  };
+}
+
+function voiceModeState() {
+  return {
+    voiceMode: getVoiceMode(),
+    liveVoice: getLiveVoice(),
+    liveVoices: LIVE_VOICES,
+    liveSpeaker: getLiveSpeaker(),
+    ttsConfigured: ttsProvidersConfigured(),
+    geminiConfigured: geminiConfigured(),
+  };
+}
+
 function snapshot() {
   pruneTurnsToToday();
   for (const turn of turns.values()) healSpeechStages(turn);
@@ -653,6 +702,10 @@ function snapshot() {
     systemStats: getSystemStatsCached(),
     talkAmplitude,
     talkMode: getTalkMode(),
+    musicDance: getMusicDance(),
+    ...voiceModeState(),
+    actions: getActionsMode(),
+    liveStatus,
     ttsProvider: getTtsProvider(),
     ttsProviderLabel: ttsProviderLabel(),
     eyesFrame,
@@ -874,6 +927,136 @@ const server = http.createServer(async (req, res) => {
       const raw = JSON.parse(buf.toString("utf8") || "{}");
       const mode = setTalkMode(raw.mode || raw.talkMode || "");
       broadcast({ type: "talkMode", talkMode: mode });
+      send(res, 200, { ok: true, mode });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/overlay") {
+    send(res, 200, overlayPayload());
+    return;
+  }
+
+  if (req.method === "POST" && p === "/overlay") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const ttl = Math.max(300, Math.min(120000, Number(raw.ttlMs) || 8000));
+      const now = Date.now();
+      const incoming = (Array.isArray(raw.shapes) ? raw.shapes : [])
+        .slice(0, 40)
+        .filter((s) => s && Number.isFinite(Number(s.x)) && Number.isFinite(Number(s.y)))
+        .map((s) => ({
+          kind: String(s.kind || "pointer"),
+          x: Number(s.x),
+          y: Number(s.y),
+          ...(Number.isFinite(Number(s.x2)) && s.x2 != null ? { x2: Number(s.x2) } : {}),
+          ...(Number.isFinite(Number(s.y2)) && s.y2 != null ? { y2: Number(s.y2) } : {}),
+          ...(Number.isFinite(Number(s.r)) && s.r != null ? { r: Number(s.r) } : {}),
+          ...(s.label ? { label: String(s.label).slice(0, 80) } : {}),
+          ...(s.color ? { color: String(s.color).slice(0, 32) } : {}),
+          expiresAt: now + ttl,
+        }));
+      const keep = raw.clear ? [] : overlayState.shapes.filter((s) => s.expiresAt > now);
+      overlayState = { seq: overlayState.seq + 1, shapes: [...keep, ...incoming].slice(-40) };
+      const payload = overlayPayload();
+      broadcast({ type: "overlay", ...payload });
+      send(res, 200, { ok: true, ...payload });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && p === "/overlay/test") {
+    // Do not await: overlayTest posts back to this server's /overlay route.
+    overlayTest()
+      .then((r) => send(res, 200, { ok: r.ok }))
+      .catch((err) => send(res, 500, { ok: false, error: String(err?.message || err) }));
+    return;
+  }
+
+  if (req.method === "GET" && p === "/live-status") {
+    send(res, 200, { ok: true, liveStatus });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/live-status") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const state = String(raw.state || "off").toLowerCase();
+      if (!["off", "connecting", "listening", "thinking", "speaking"].includes(state)) {
+        send(res, 400, { ok: false, error: "bad state" });
+        return;
+      }
+      liveStatus = {
+        state,
+        model: raw.model ? String(raw.model).slice(0, 80) : liveStatus.model,
+        voice: raw.voice ? String(raw.voice).slice(0, 40) : liveStatus.voice,
+        reason: raw.reason ? String(raw.reason).slice(0, 40) : null,
+        t: Date.now(),
+      };
+      broadcast({ type: "liveStatus", liveStatus });
+      send(res, 200, { ok: true, liveStatus });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/voice-mode") {
+    send(res, 200, { ok: true, ...voiceModeState() });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/voice-mode") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      if (raw.mode != null || raw.voiceMode != null) setVoiceMode(raw.mode ?? raw.voiceMode);
+      if (raw.voice != null || raw.liveVoice != null) setLiveVoice(raw.voice ?? raw.liveVoice);
+      if (raw.speaker != null || raw.liveSpeaker != null) setLiveSpeaker(raw.speaker ?? raw.liveSpeaker);
+      const state = voiceModeState();
+      broadcast({ type: "voiceMode", ...state });
+      send(res, 200, { ok: true, ...state });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/actions") {
+    send(res, 200, { ok: true, actions: getActionsMode() });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/actions") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const actions = setActionsMode(raw);
+      broadcast({ type: "actions", actions });
+      send(res, 200, { ok: true, actions });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/music-dance") {
+    send(res, 200, { ok: true, mode: getMusicDance() });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/music-dance") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const mode = setMusicDance(raw.mode ?? raw.musicDance ?? "");
+      broadcast({ type: "musicDance", musicDance: mode });
       send(res, 200, { ok: true, mode });
     } catch (err) {
       send(res, 400, { ok: false, error: String(err?.message || err) });

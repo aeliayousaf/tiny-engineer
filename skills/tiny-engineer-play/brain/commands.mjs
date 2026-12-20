@@ -309,8 +309,15 @@ export const COMMANDS = {
     },
   },
   dance: {
-    spoken: "Watch this!",
+    spoken: "Ta-da!",
     run: async () => {
+      // Firmware dance: 16 beats at 120 BPM after a 0.6 s count-in.
+      if (await postAnim("dance")) {
+        await sleep(8600);
+        await postAnim("none");
+        return;
+      }
+      // Firmware without the dance animation answers 400: step through poses instead.
       await postAnim("none");
       await sleep(150);
       const steps = [
@@ -465,7 +472,7 @@ export function matchOpenAppRequest(text) {
   if (!t) return null;
   if (/\b(open|close)\b.{0,12}\beyes\b/.test(t)) return null;
   // Dashboard live preview — never treat as an installed program.
-  if (/\b(camera|webcam|web\s*cam)\b/.test(t)) return null;
+  if (/\b(cameras?|webcams?|web\s*cams?)\b/.test(t)) return null;
 
   const m = t.match(
     /^(?:hey(?:\s+boss)?[, ]+)?(?:please\s+)?(?:can you\s+|could you\s+)?(?:open|launch|start|run)\s+(?:up\s+)?(?:the\s+|my\s+|an?\s+)?(.+?)(?:\s+please|\s+for me)?$/
@@ -481,7 +488,7 @@ export function matchOpenAppRequest(text) {
     /^(left|right|both)\b/.test(app) ||
     /^(your|my)\b/.test(app) ||
     app === "eyes" ||
-    /^(camera|webcam)$/.test(app) ||
+    /^(cameras?|webcams?|web\s*cams?)$/.test(app) ||
     /\b(and|play|remind|weather|news|calendar)\b/.test(app)
   ) {
     return null;

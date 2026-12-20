@@ -127,4 +127,20 @@ constexpr float ABORT_HAND_LEFT_SHRUG = 2.0f / 45.0f;
 // Power-loss collapse: chin fully down, hands parked.
 constexpr float DEAD_HEAD_DOWN = -1.0f;
 
+// Dance: fixed 120 BPM; the move changes every phrase. Offsets are from the face pose.
+constexpr uint32_t DANCE_BEAT_MS = 500;
+constexpr uint32_t DANCE_COUNT_IN_MS = 600;
+constexpr uint32_t DANCE_PHRASE_BEATS = 8;
+// Without a same-name re-POST for this long, dance returns to none.
+constexpr uint32_t DANCE_KEEPALIVE_MS = 90UL * 1000UL;
+constexpr float DANCE_BODY_SWAY = 0.35f;
+constexpr float DANCE_BODY_TWIST = 0.45f;
+constexpr float DANCE_NECK_SWAY = 0.25f;
+constexpr float DANCE_HEAD_BOB = 0.2f;
+constexpr float DANCE_HEAD_BANG = 0.35f;
+constexpr float DANCE_HAND_PUMP = 0.9f;
+constexpr float DANCE_HAND_ROOF = 1.3f;
+constexpr float DANCE_TORSO_SPEED_DEG_S = 90.0f;
+constexpr float DANCE_TWIST_SPEED_DEG_S = 120.0f;
+
 }  // namespace anim

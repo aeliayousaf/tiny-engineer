@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-Local wake-word listener for Tiny Engineer (instant beep, no cloud confirm).
-Uses openWakeWord "hey_jarvis" — that model is trained on "Hey Jarvis", so bare
-"Jarvis" alone rarely scores. On hit: beep immediately on the open mic stream,
-record until silence, write a WAV + signal file, then exit.
+Local wake-word listener for Tiny Engineer (snappy beep + Hey Jarvis gate).
+
+1. openWakeWord "hey_jarvis" hits → beep immediately and start recording.
+2. STT confirms the pre-roll in parallel — bare "Jarvis" is rejected (no WAKE).
+3. On confirm: keep recording until silence, write WAV + signal, exit.
+4. On reject: drop the turn and keep listening (rare false beep).
+5. While idle, music_detect watches for room music: the robot dances (POST
+   /anim dance, re-posted every 30 s) until the music stops (POST /anim none).
+   The dashboard "Dance" toggle (APPDATA/tiny-engineer/music-dance, on/off,
+   re-read every second) turns this on/off; TE_MUSIC_DANCE=0 is the default
+   when that file does not exist.
 
 Usage:
   python -u wake-local.py
@@ -12,10 +19,14 @@ Usage:
 """
 from __future__ import annotations
 
+import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import threading
 import time
-import wave
 from collections import deque
 from pathlib import Path
 
@@ -37,60 +48,61 @@ try:
 except ImportError:
     winsound = None  # type: ignore
 
+from music_detect import MusicDetector
+from te_audio import (
+    find_input_device,
+    peak_db,
+    post_anim,
+    read_env,
+    read_play_ref,
+    robot_speaking,
+    write_wav,
+)
 
-def device_works(index: int, sample_rate: int = 16000) -> bool:
+DANCE_KEEPALIVE_S = 6.0
+MUSIC_STATE_JSON = Path(os.environ.get("TEMP", ".")) / "te-music-dancing.json"
+# Dashboard toggle: "on" / "off" text. Missing file falls back to TE_MUSIC_DANCE.
+MUSIC_DANCE_FLAG = Path(os.environ.get("APPDATA", ".")) / "tiny-engineer" / "music-dance"
+
+
+def music_dance_wanted() -> bool:
     try:
-        with sd.InputStream(
-            samplerate=sample_rate,
-            channels=1,
-            dtype="float32",
-            blocksize=1280,
-            device=index,
-        ):
-            return True
-    except Exception:
-        return False
-
-
-def find_input_device(preferred: str) -> int | None:
-    pref = (preferred or "").strip().lower()
-    devices = sd.query_devices()
-    hostapis = sd.query_hostapis()
-    scored: list[tuple[int, int, str]] = []
-    for i, d in enumerate(devices):
-        if int(d.get("max_input_channels") or 0) <= 0:
-            continue
-        name = str(d.get("name") or "")
-        lname = name.lower()
-        score = 0
-        if pref and pref in lname:
-            score += 10
-        if "logi" in lname or "c615" in lname:
-            score += 3
-        if "mapper" in lname or "primary" in lname:
-            score -= 5
-        try:
-            api = str(hostapis[int(d["hostapi"])].get("name") or "").lower()
-            if "wdm-ks" in api:
-                score -= 3
-            if "mme" in api:
-                score += 2
-        except Exception:
-            pass
-        scored.append((score, i, name))
-    scored.sort(reverse=True)
-    for score, idx, _name in scored:
-        if score <= 0:
-            continue
-        if device_works(idx, 16000):
-            return idx
-    try:
-        default_idx = int(sd.default.device[0])
-        if device_works(default_idx, 16000):
-            return default_idx
+        if MUSIC_DANCE_FLAG.is_file():
+            value = MUSIC_DANCE_FLAG.read_text(encoding="utf-8").strip().lower()
+            if value in ("off", "0", "false", "no"):
+                return False
+            if value in ("on", "1", "true", "yes"):
+                return True
     except Exception:
         pass
-    return None
+    return read_env("TE_MUSIC_DANCE", "1") != "0"
+
+
+def read_music_state() -> dict | None:
+    try:
+        if not MUSIC_STATE_JSON.is_file():
+            return None
+        return json.loads(MUSIC_STATE_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def write_music_state(dancing: bool, floor: float) -> None:
+    try:
+        tmp = MUSIC_STATE_JSON.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"dancing": dancing, "floor": round(floor, 1), "ts": time.time()}),
+            encoding="utf-8",
+        )
+        tmp.replace(MUSIC_STATE_JSON)
+    except Exception:
+        pass
+
+# Must include "hey" — bare "Jarvis" / "Jarviis" alone must not confirm.
+# STT often inserts a comma: "Hey, Jarvis."
+HEY_JARVIS_RE = re.compile(
+    r"(?i)\bhey[\s,.\-!?]+(?:j\s*a\s*r\s*v\s*i+\s*s|jarvis|jarviis|jarves|jarvey)\b"
+)
 
 
 def write_signal(path: Path, score: float, wav_path: Path, beep_ms: int) -> None:
@@ -101,22 +113,6 @@ def write_signal(path: Path, score: float, wav_path: Path, beep_ms: int) -> None
         encoding="utf-8",
     )
     tmp.replace(path)
-
-
-def write_wav(path: Path, pcm: np.ndarray, sample_rate: int = 16000) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm.astype(np.int16).tobytes())
-
-
-def peak_db(pcm_f32: np.ndarray) -> float:
-    peak = float(np.max(np.abs(pcm_f32))) if pcm_f32.size else 0.0
-    if peak <= 1e-9:
-        return -100.0
-    return 20.0 * float(np.log10(peak))
 
 
 def beep_ack() -> None:
@@ -130,9 +126,42 @@ def beep_ack() -> None:
         pass
 
 
+def find_transcribe_js() -> Path | None:
+    here = Path(__file__).resolve().parent
+    candidate = here.parent / "brain" / "transcribe.mjs"
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def confirm_hey_jarvis(preroll_wav: Path, transcribe_js: Path | None) -> tuple[bool, str]:
+    """STT the pre-roll; accept only if transcript contains Hey Jarvis."""
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node or not transcribe_js or not transcribe_js.is_file():
+        print("CONFIRM_SKIP no node/transcribe — rejecting candidate", flush=True)
+        return False, ""
+    try:
+        proc = subprocess.run(
+            [node, str(transcribe_js), str(preroll_wav)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        text = (proc.stdout or "").strip()
+        if proc.returncode != 0 and not text:
+            err = (proc.stderr or "").strip()[:200]
+            print(f"CONFIRM_ERR stt_rc={proc.returncode} {err}", flush=True)
+            return False, ""
+        ok = bool(HEY_JARVIS_RE.search(text))
+        return ok, text
+    except Exception as exc:
+        print(f"CONFIRM_ERR {exc}", flush=True)
+        return False, ""
+
+
 def main() -> int:
     args = sys.argv[1:]
-    # Sustained local score — openWakeWord hey_jarvis (not bare "Jarvis").
     threshold = 0.5
     signal_path = Path(os.environ.get("TEMP", ".")) / "te-wake-signal.txt"
 
@@ -163,7 +192,8 @@ def main() -> int:
     sample_rate = 16000
     block = 1280  # 80 ms
     need_frames = 3  # ~240 ms sustained score before beep
-    preroll_blocks = int(2.0 * sample_rate / block)  # unused buffer keep-alive size
+    preroll_blocks = int(2.0 * sample_rate / block)  # ~2 s
+    transcribe_js = find_transcribe_js()
     try:
         if signal_path.exists():
             signal_path.unlink()
@@ -172,7 +202,7 @@ def main() -> int:
 
     print(
         f"READY device={device} name={info.get('name')} threshold={threshold} "
-        f"confirm=none signal={signal_path}",
+        f"confirm=stt-parallel signal={signal_path}",
         flush=True,
     )
 
@@ -181,13 +211,92 @@ def main() -> int:
         "score": 0.0,
         "hit_frames": 0,
         "preroll": deque(maxlen=preroll_blocks),
+        "preroll_snap": None,
         "chunks": [],
         "heard": False,
         "speech_at": None,
         "quiet_since": None,
         "record_t0": None,
         "beep": False,
+        "confirm_done": False,
+        "confirm_ok": False,
+        "confirm_heard": "",
+        "confirm_started": False,
     }
+    confirm_lock = threading.Lock()
+
+    prev_music = read_music_state()
+    prev_fresh = bool(prev_music and (time.time() - float(prev_music.get("ts") or 0)) < 60.0)
+    seed_floor = float(prev_music["floor"]) if (prev_fresh and "floor" in prev_music) else None
+    music = MusicDetector(initial_floor=seed_floor)
+    default_on_needed = music.on_needed
+    if prev_fresh and prev_music.get("dancing"):
+        # Resuming right after a voice turn while music was already playing.
+        music.on_needed = min(default_on_needed, 2)
+    music_blocks: deque = deque(maxlen=64)
+    music_state = {
+        "next_update": time.perf_counter() + 1.0,
+        "next_keepalive": 0.0,
+        "next_log": 0.0,
+        "was_busy": False,
+        "enabled": music_dance_wanted(),
+    }
+
+    def send_anim_async(name: str) -> None:
+        threading.Thread(target=post_anim, args=(name,), name=f"anim-{name}", daemon=True).start()
+
+    def service_music() -> None:
+        while music_blocks:
+            music.feed(music_blocks.popleft())
+        now = time.perf_counter()
+        if now < music_state["next_update"]:
+            return
+        music_state["next_update"] = now + 1.0
+        # Dashboard "Dance to music" toggle: re-read every second, no restart needed.
+        wanted = music_dance_wanted()
+        if wanted != music_state["enabled"]:
+            music_state["enabled"] = wanted
+            print(f"MUSIC dance {'on' if wanted else 'off'} (dashboard toggle)", flush=True)
+            if wanted:
+                music.pos_run = 0
+            else:
+                music_blocks.clear()
+                if music.playing:
+                    music.playing = False
+                    music.pos_run = 0
+                    music.neg_run = 0
+                    music.bridge_s = 0
+                    music.periods.clear()
+                    write_music_state(False, music.last["floor"])
+                    send_anim_async("none")
+        if not wanted:
+            music_blocks.clear()
+            return
+        busy = robot_speaking(read_play_ref())
+        just_finished_speaking = bool(music_state["was_busy"] and not busy)
+        music_state["was_busy"] = busy
+        event = music.update(robot_busy=busy)
+        last = music.last
+        if now >= music_state["next_log"] or event:
+            music_state["next_log"] = now + 5.0
+            print(
+                f"MUSIC beat={last['beat']:.2f} active={last['active']:.2f} bpm={last['bpm']:.0f} "
+                f"floor={last['floor']:.0f} playing={int(music.playing)}"
+                + (f" event={event}" if event else ""),
+                flush=True,
+            )
+        if event == "start":
+            music.on_needed = default_on_needed
+            write_music_state(True, last["floor"])
+            send_anim_async("dance")
+            music_state["next_keepalive"] = now + DANCE_KEEPALIVE_S
+        elif event == "stop":
+            write_music_state(False, last["floor"])
+            send_anim_async("none")
+        elif music.playing and not busy and (just_finished_speaking or now >= music_state["next_keepalive"]):
+            write_music_state(True, last["floor"])
+            send_anim_async("dance")
+            music_state["next_keepalive"] = now + DANCE_KEEPALIVE_S
 
     min_seconds = 1.15
     silence_seconds = 0.55
@@ -197,6 +306,60 @@ def main() -> int:
     speech_db = -30.0
     quiet_db = -34.0
 
+    def reset_wake() -> None:
+        state["mode"] = "wake"
+        state["hit_frames"] = 0
+        state["preroll_snap"] = None
+        state["chunks"] = []
+        state["heard"] = False
+        state["speech_at"] = None
+        state["quiet_since"] = None
+        state["record_t0"] = None
+        state["beep"] = False
+        state["confirm_done"] = False
+        state["confirm_ok"] = False
+        state["confirm_heard"] = ""
+        state["confirm_started"] = False
+
+    def start_confirm_async() -> None:
+        with confirm_lock:
+            if state["confirm_started"]:
+                return
+            state["confirm_started"] = True
+            snap = state.get("preroll_snap")
+
+        def worker() -> None:
+            if snap is None or getattr(snap, "size", 0) == 0:
+                print("REJECT empty preroll", flush=True)
+                state["confirm_ok"] = False
+                state["confirm_heard"] = ""
+                state["confirm_done"] = True
+                return
+            preroll_path = Path(os.environ.get("TEMP", ".")) / (
+                time.strftime("te-wake-pre-%Y%m%d-%H%M%S")
+                + f"-{os.getpid()}.wav"
+            )
+            pre_pcm = np.clip(snap * 32767.0, -32768, 32767).astype(np.int16)
+            write_wav(preroll_path, pre_pcm, sample_rate)
+            print(
+                f"CANDIDATE score={state['score']:.3f} preroll={preroll_path.name}",
+                flush=True,
+            )
+            ok, heard = confirm_hey_jarvis(preroll_path, transcribe_js)
+            try:
+                preroll_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            state["confirm_ok"] = ok
+            state["confirm_heard"] = heard
+            state["confirm_done"] = True
+            if ok:
+                print(f"CONFIRM heard={heard!r}", flush=True)
+            else:
+                print(f"REJECT not hey-jarvis heard={heard!r}", flush=True)
+
+        threading.Thread(target=worker, name="wake-confirm", daemon=True).start()
+
     def callback(indata, frames, time_info, status):  # noqa: ANN001
         if status:
             return
@@ -205,6 +368,8 @@ def main() -> int:
 
         if state["mode"] == "wake":
             state["preroll"].append(audio.copy())
+            if music_state["enabled"]:
+                music_blocks.append(audio.copy())
             pcm = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
             if pcm.size < block:
                 pcm = np.pad(pcm, (0, block - pcm.size))
@@ -221,6 +386,11 @@ def main() -> int:
                 state["hit_frames"] = int(state["hit_frames"]) + 1
                 state["score"] = best
                 if int(state["hit_frames"]) >= need_frames:
+                    # Instant beep path: snapshot + record now; STT gates WAKE later.
+                    if state["preroll"]:
+                        state["preroll_snap"] = np.concatenate(list(state["preroll"]))
+                    else:
+                        state["preroll_snap"] = audio.copy()
                     state["beep"] = True
                     state["chunks"] = []
                     state["heard"] = False
@@ -233,6 +403,10 @@ def main() -> int:
             return
 
         if state["mode"] != "record":
+            return
+
+        # Drop audio once STT rejected — main loop will reset to wake.
+        if state["confirm_done"] and not state["confirm_ok"]:
             return
 
         state["chunks"].append(audio.copy())
@@ -278,15 +452,26 @@ def main() -> int:
             device=device,
             callback=callback,
         ):
-            while state["mode"] == "wake":
-                time.sleep(0.01)
+            while True:
+                while state["mode"] == "wake":
+                    service_music()
+                    time.sleep(0.01)
 
-            if state.get("beep"):
-                beep_ack()
-                print(f"LISTEN score={state['score']:.3f}", flush=True)
+                if state.get("beep"):
+                    state["beep"] = False
+                    beep_ack()
+                    print(f"LISTEN score={state['score']:.3f}", flush=True)
+                    start_confirm_async()
 
-            while state["mode"] == "record":
-                time.sleep(0.02)
+                while state["mode"] == "record":
+                    if state["confirm_done"] and not state["confirm_ok"]:
+                        reset_wake()
+                        break
+                    time.sleep(0.02)
+
+                if state["mode"] == "done":
+                    break
+                # rejected → back to wake listening
     except sd.CallbackStop:
         pass
     except Exception as exc:
@@ -294,6 +479,20 @@ def main() -> int:
         return 4
 
     if state["score"] <= 0 or state["mode"] != "done":
+        return 1
+
+    # Wait for parallel STT if utterance ended first.
+    deadline = time.perf_counter() + 16.0
+    while not state["confirm_done"] and time.perf_counter() < deadline:
+        time.sleep(0.05)
+    if not state["confirm_done"]:
+        print("REJECT confirm timeout", flush=True)
+        return 1
+    if not state["confirm_ok"]:
+        print(
+            f"REJECT not hey-jarvis heard={state.get('confirm_heard')!r}",
+            flush=True,
+        )
         return 1
 
     chunks = state.get("chunks") or []

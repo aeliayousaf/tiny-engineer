@@ -832,7 +832,7 @@ curl http://tiny-engineer.local/anim
 
 | Field | Meaning |
 | --- | --- |
-| `animation` | `none`, `typing`, `reading`, `thinking`, `talking`, `waiting`, `ring`, `welcome`, `attention`, `error`, `abort`, `dead`, `wakeup`, or `sleep` |
+| `animation` | `none`, `typing`, `reading`, `thinking`, `talking`, `waiting`, `ring`, `welcome`, `attention`, `error`, `abort`, `dead`, `wakeup`, `sleep`, or `dance` |
 
 ### `POST /anim`
 
@@ -840,7 +840,7 @@ Request an animation switch. Each animation runs at least **1s**; if the current
 
 | Param | Type | Values |
 | --- | --- | --- |
-| `name` | string | `none`, `typing`, `reading`, `thinking`, `talking`, `waiting`, `ring`, `welcome`, `attention`, `error`, `abort`, `dead`, `wakeup`, `sleep` |
+| `name` | string | `none`, `typing`, `reading`, `thinking`, `talking`, `waiting`, `ring`, `welcome`, `attention`, `error`, `abort`, `dead`, `wakeup`, `sleep`, `dance` |
 
 ```bash
 curl -X POST "http://tiny-engineer.local/anim?name=typing"
@@ -855,6 +855,7 @@ curl -X POST "http://tiny-engineer.local/anim?name=attention"
 curl -X POST "http://tiny-engineer.local/anim?name=error"
 curl -X POST "http://tiny-engineer.local/anim?name=abort"
 curl -X POST "http://tiny-engineer.local/anim?name=dead"
+curl -X POST "http://tiny-engineer.local/anim?name=dance"
 curl -X POST "http://tiny-engineer.local/anim?name=none"
 ```
 
@@ -882,6 +883,7 @@ Durations and quoted lines below are the stock clips in [`assets/`](../assets/).
 | `dead` | **Hold.** Out-of-power: same obstacle pose as `error`, then `dead.wav` (~3.4 s, "Insufficient resources, shutting doooooowwwwnnnn..."). **Classic eyes:** failing-display flicker (irregular heights + brief blank pulses, denser near the end of the first line); at ~1.7 s ("shutting down") eyes squeeze nearly shut (~300 ms) while head/hands collapse over **~500 ms**, hold shut briefly (~200 ms), then snap to **X X** while the drawn-out shutdown still plays. If audio fails to start, collapse immediately. Stays with X eyes and pulsing red until another animation is requested. **Cover:** same flicker and squeeze as height changes, then both halves stay black (no X). **Dots:** same flicker and squeeze as circle size, then X marks in 12×12 boxes. **Kaomoji:** Sad face (no X). **Kawaii:** Sad face, then `x x` eyes during the X hold. Does not auto-return to `none`. Requires `dead.wav` on LittleFS. |
 | `wakeup` | **One-shot** sleep-inertia wake (~5.5 s + settle), same sequence as boot `loading=sleep_inertia`. Plays only while asleep or entering sleep (`sleep` nod-off / OLED-off sleep). If already awake (or mid eye-open), request is a no-op: current animation stays, a pending `sleep` is cancelled, and the idle sleep timer resets; HTTP still returns success. **Classic eyes:** open over 2 s (cubic ease) from closed, two blinks at 2.4 s and 3.8 s. Head rises from chin-down with a fading neck wave. Always moves head/neck/hands when it plays (API path). After completion, `GET /anim` reports `none`. Does not play welcome audio — use `welcome` for that. |
 | `sleep` | **One-shot** nod-off (~2 s). Lids droop toward nearly shut (0–0.7 s) while the head barely moves, then a small resist: lids ease back toward half open as the head starts down (0.7–1.1 s). Lids then shut and the head eases to chin-down (`SLEEP_HEAD_DOWN`, same pose `wakeup` starts from) by 2.0 s. OLED blanks when the lids hit shut (`DISPLAYOFF`). **Classic, cover, dots, kawaii:** that lid curve. **Kaomoji:** Sleep face during the close window, then blank. Same path as the idle `sleep_timeout`. Holds `sleep` until the head settles; then `GET /anim` reports `none` while the device stays asleep until another non-`sleep`/`none` animation wakes it. After the sleep pose is still for 2 s, PWM is full-off (same limp as `none`). |
+| `dance` | **Hold with keepalive.** Dances to a fixed 120 BPM beat with no sound of its own. Turns to the face-me pose (or the talking rest pose), counts in for 0.6 s, then fires one move per beat. Every 8 beats it may switch between five moves: sway and head-bob, alternating arm pumps, raise-the-roof (both hands up), head-bang with neck tilts, and a twist (body one way, neck the other). **Classic eyes:** drop and squint on each beat, spring back, and lean with the torso. LED cycles a rainbow. Not continuous, so `continuous_timeout` does not apply: instead a same-name re-`POST` keeps it going, and with no re-`POST` for **90 s** it returns to `none`. The Jarvis music listener re-posts every 30 s while it hears music and posts `none` when the music stops. |
 
 #### Kaomoji eyes
 
@@ -893,7 +895,7 @@ When `eyes_style=kaomoji`, the OLED shows looping faces from the expression libr
 | `typing`, `thinking` | Thinking |
 | `reading`, `attention` | Curious |
 | `ring` | Surprise |
-| `welcome`, `talking` | Happy |
+| `welcome`, `talking`, `dance` | Happy |
 | `error` | Angry |
 | `abort` | Panic |
 | `wakeup` | Sleepy |
@@ -933,6 +935,7 @@ While `welcome`, `attention`, `error`, `abort`, or `dead` plays its stock clip, 
 | `wakeup` | Sleepy: heavy lids, yawn |
 | `talking` | The mouth talks in syllables, shaped as `ah` (tall), `ee` (wide), or `o` (round). With `/play` audio it opens with the speech loudness and changes shape on each syllable onset. Without audio it babbles in short phrases with pauses |
 | `waiting` | The idle smile (`ω`). The pupils follow the classic eyes to each corner the head looks at |
+| `dance` | Excited, bouncing with the classic eyes on each beat |
 | `sleep` / sleep-close | Lids close, small `ω` |
 | `dead` | Sad (lids tilted down at the outer corners, frown), then `x x` eyes during the X hold. Says "Insufficient resources... shutting doooowwwnnn" |
 
@@ -941,7 +944,7 @@ Wrong params return **400**:
 | `error` | When |
 | --- | --- |
 | `missing name` | Query param `name` absent |
-| `unknown animation` | `name` not `none`, `typing`, `reading`, `thinking`, `talking`, `waiting`, `ring`, `welcome`, `attention`, `error`, `abort`, `dead`, `wakeup`, or `sleep` |
+| `unknown animation` | `name` not `none`, `typing`, `reading`, `thinking`, `talking`, `waiting`, `ring`, `welcome`, `attention`, `error`, `abort`, `dead`, `wakeup`, `sleep`, or `dance` |
 
 ### `POST /play`
 
@@ -1017,6 +1020,7 @@ Onboard WS2812 on **GPIO10** (`RGB_LED_PIN`). Byte order is the saved `rgb_order
 | `ring` | Green (full intensity, solid) — success bell; next pose restores white/off/red |
 | `attention`, `error`, `dead` | Red pulse: 500 ms 10%→100%, 500 ms hold 100%, 500 ms 100%→10%, repeat |
 | `abort` | Red (full intensity, solid) |
+| `dance` | Rainbow: full-saturation hue wheel, one turn every 4 s |
 | `none`, `sleep` | Off |
 
 Temporary evil eyes (idle prank or long coding stretch; see `eyes_style`) override the table above with solid red until the overlay clears. Pulse modes (`attention` / `error` / `dead`) are unchanged because they already clear the overlay.

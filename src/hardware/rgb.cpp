@@ -45,7 +45,11 @@ bool g_transitionActive = false;
 bool g_twoPhaseTransition = false;
 bool g_pulseActive = false;
 uint32_t g_pulseStartMs = 0;
+bool g_rainbowActive = false;
+uint32_t g_rainbowStartMs = 0;
 bool g_setupLedHold = false;
+
+constexpr uint32_t RGB_RAINBOW_CYCLE_MS = 4000;
 
 uint8_t lerpChannel(uint8_t from, uint8_t to, float t) {
   return static_cast<uint8_t>(from + (to - from) * t);
@@ -181,6 +185,24 @@ void applyPulse(uint32_t nowMs) {
   writeRgb(level, 0, 0);
 }
 
+// Dance: full-saturation hue wheel, one turn per RGB_RAINBOW_CYCLE_MS.
+void applyRainbow(uint32_t nowMs) {
+  const uint32_t elapsed = (nowMs - g_rainbowStartMs) % RGB_RAINBOW_CYCLE_MS;
+  const float hue = 6.0f * static_cast<float>(elapsed) / static_cast<float>(RGB_RAINBOW_CYCLE_MS);
+  const uint8_t sector = static_cast<uint8_t>(hue);
+  const uint8_t up = static_cast<uint8_t>(255.0f * (hue - sector));
+  const uint8_t down = static_cast<uint8_t>(255 - up);
+
+  switch (sector) {
+    case 0: writeRgb(255, up, 0); break;
+    case 1: writeRgb(down, 255, 0); break;
+    case 2: writeRgb(0, 255, up); break;
+    case 3: writeRgb(0, down, 255); break;
+    case 4: writeRgb(up, 0, 255); break;
+    default: writeRgb(255, 0, down); break;
+  }
+}
+
 void applyTransition(uint32_t nowMs) {
   if (!g_transitionActive) {
     return;
@@ -241,6 +263,7 @@ void setRgb(uint8_t r, uint8_t g, uint8_t b) {
   g_transitionActive = false;
   g_twoPhaseTransition = false;
   g_pulseActive = false;
+  g_rainbowActive = false;
 }
 
 void rgbSetupHoldWireByte(uint8_t byteIndex) {
@@ -273,6 +296,19 @@ void rgbSetupRelease() {
 }
 
 void setRgbForAnimation(AnimationId id, uint32_t nowMs) {
+  if (id == AnimationId::Dance && !eyesTemporaryEvilActive()) {
+    if (!g_rainbowActive) {
+      g_rainbowActive = true;
+      g_rainbowStartMs = nowMs;
+    }
+    g_pulseActive = false;
+    g_transitionActive = false;
+    g_twoPhaseTransition = false;
+    applyRainbow(nowMs);
+    return;
+  }
+  g_rainbowActive = false;
+
   if (isPulseAnimation(id)) {
     if (g_pulseActive) {
       return;
@@ -349,6 +385,15 @@ void updateRgb(uint32_t nowMs) {
 
   if (g_pulseActive) {
     applyPulse(nowMs);
+    return;
+  }
+
+  if (g_rainbowActive) {
+    static uint32_t lastRainbowMs = 0;
+    if (nowMs - lastRainbowMs >= 30) {
+      lastRainbowMs = nowMs;
+      applyRainbow(nowMs);
+    }
     return;
   }
 

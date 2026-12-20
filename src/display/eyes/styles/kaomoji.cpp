@@ -44,6 +44,7 @@ expressions::Expression expressionFor(
       return expressions::Expression::Surprise;
     case EyeMode::Welcome:
     case EyeMode::Talking:
+    case EyeMode::Dance:
       return expressions::Expression::Happy;
     case EyeMode::Error:
       return expressions::Expression::Angry;

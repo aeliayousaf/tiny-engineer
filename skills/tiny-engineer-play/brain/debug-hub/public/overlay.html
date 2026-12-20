@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Tiny Engineer · Overlay preview</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0e1116; color: #e6edf3; font: 13px "Segoe UI", sans-serif; }
+  #bar { position: fixed; top: 0; left: 0; right: 0; padding: 6px 10px; background: rgba(18,26,36,.9); }
+  canvas { position: fixed; inset: 28px 0 0 0; width: 100%; height: calc(100% - 28px); }
+</style>
+</head>
+<body>
+<div id="bar">Overlay preview — the same shapes the screen overlay draws, scaled to this window (screen pixels → page).</div>
+<canvas id="c"></canvas>
+<script>
+// Shapes arrive in physical screen pixels. The real overlay is scripts/overlay-window.ps1;
+// this page scales them into the window so the overlay can be checked from a browser.
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+let shapes = [];
+const screenW = Math.round(screen.width * devicePixelRatio);
+const screenH = Math.round(screen.height * devicePixelRatio);
+
+function setShapes(list) {
+  const now = performance.now();
+  shapes = (list || []).map((s) => ({ ...s, until: now + (s.remainingMs ?? 8000) }));
+}
+
+function label(text, x, y, color) {
+  if (!text) return;
+  ctx.font = "600 13px Segoe UI";
+  const w = ctx.measureText(text).width + 14;
+  ctx.fillStyle = "rgba(12,22,38,.92)";
+  ctx.fillRect(x, y, w, 22);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(x, y, w, 22);
+  ctx.fillStyle = "#fff";
+  ctx.fillText(text, x + 7, y + 15);
+}
+
+function draw() {
+  const w = (canvas.width = canvas.clientWidth * devicePixelRatio);
+  const h = (canvas.height = canvas.clientHeight * devicePixelRatio);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const k = Math.min(w / screenW, h / screenH);
+  const now = performance.now();
+  shapes = shapes.filter((s) => s.until > now);
+  for (const s of shapes) {
+    const c = s.color || "#3dd6c6";
+    const X = s.x * k, Y = s.y * k;
+    ctx.strokeStyle = c;
+    ctx.fillStyle = c;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    if (s.kind === "circle") {
+      const r = (s.r ?? 44) * k;
+      ctx.arc(X, Y, r, 0, Math.PI * 2);
+      ctx.stroke();
+      label(s.label, X + r + 6, Y - 11, c);
+    } else if (s.kind === "box") {
+      const x2 = (s.x2 ?? s.x + 160) * k, y2 = (s.y2 ?? s.y + 80) * k;
+      ctx.strokeRect(Math.min(X, x2), Math.min(Y, y2), Math.abs(x2 - X), Math.abs(y2 - Y));
+      label(s.label, Math.min(X, x2), Math.min(Y, y2) - 26, c);
+    } else if (s.kind === "arrow") {
+      const tx = (s.x2 ?? s.x - 120) * k, ty = (s.y2 ?? s.y - 120) * k;
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(X, Y);
+      ctx.stroke();
+      const a = Math.atan2(Y - ty, X - tx);
+      ctx.beginPath();
+      ctx.moveTo(X, Y);
+      ctx.lineTo(X - 14 * Math.cos(a - 0.4), Y - 14 * Math.sin(a - 0.4));
+      ctx.lineTo(X - 14 * Math.cos(a + 0.4), Y - 14 * Math.sin(a + 0.4));
+      ctx.fill();
+      label(s.label, tx - 10, ty - 28, c);
+    } else if (s.kind === "label") {
+      label(s.label || "", X, Y, c);
+    } else {
+      const pulse = (now / 625) % 1;
+      ctx.arc(X, Y, 10 + pulse * 16, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(X, Y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      label(s.label, X + 24, Y - 11, c);
+    }
+  }
+  requestAnimationFrame(draw);
+}
+
+fetch("/overlay").then((r) => r.json()).then((j) => setShapes(j.shapes)).catch(() => {});
+const es = new EventSource("/events");
+es.onmessage = (ev) => {
+  try {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "overlay") setShapes(msg.shapes);
+  } catch {}
+};
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

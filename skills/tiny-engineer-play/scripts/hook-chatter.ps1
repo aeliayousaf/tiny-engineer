@@ -1040,8 +1040,15 @@ function Start-AmbientFidget([int]$DelaySec) {
   $tmp = Join-Path $env:TEMP ("te-ambient-" + [guid]::NewGuid().ToString("N") + ".ps1")
   $tokenLiteral = if ($token) { $token.Replace("'", "''") } else { "" }
   $urlLiteral = ($robotUrl.TrimEnd("/") + "/anim?name=$pose").Replace("'", "''")
+  $musicStateLiteral = (Join-Path $env:TEMP "te-music-dancing.json").Replace("'", "''")
   @(
     "Start-Sleep -Seconds $DelaySec"
+    "try {"
+    "  if (Test-Path -LiteralPath '$musicStateLiteral') {"
+    "    `$m = Get-Content -LiteralPath '$musicStateLiteral' -Raw | ConvertFrom-Json"
+    "    if (`$m.dancing -and (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]`$m.ts) -lt 25)) { exit 0 }"
+    "  }"
+    "} catch {}"
     "`$curlArgs = @('--silent','--connect-timeout','2','--max-time','5','-X','POST','-H','Content-Type: application/json','-d','{}')"
     $(if ($token) { "`$curlArgs += @('-H', 'Authorization: Bearer $tokenLiteral')" } else { "" })
     "`$curlArgs += '$urlLiteral'"
@@ -1082,9 +1089,14 @@ function Start-SettleToThinking {
   $authLiteral = if ($robotToken) { $robotToken.Replace("'", "''") } else { "" }
   $urlLiteral = ($robotUrl.TrimEnd("/") + "/anim?name=$pose").Replace("'", "''")
   $animStateLiteral = (Get-StatePath).Replace("'", "''")
+  $musicStateLiteral = (Join-Path $env:TEMP "te-music-dancing.json").Replace("'", "''")
   @(
     "Start-Sleep -Seconds $delay"
     "try {"
+    "  if (Test-Path -LiteralPath '$musicStateLiteral') {"
+    "    `$m = Get-Content -LiteralPath '$musicStateLiteral' -Raw | ConvertFrom-Json"
+    "    if (`$m.dancing -and (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]`$m.ts) -lt 25)) { exit 0 }"
+    "  }"
     "  if (-not (Test-Path -LiteralPath '$pathLiteral')) { exit 0 }"
     "  `$s = Get-Content -LiteralPath '$pathLiteral' -Raw | ConvertFrom-Json"
     "  if ([string]`$s.token -ne '$tokenLiteral') { exit 0 }"

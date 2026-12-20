@@ -190,11 +190,16 @@ PC-side OpenAI chat that poses `thinking`, then speaks the reply through the
 robot.
 
 **Short chat history** — `%APPDATA%\tiny-engineer\brain-history.json` (keeps
-~8 turns, expires after 45 minutes). After a normal statement, say **Hey Jarvis**
-again for follow-ups like “play it” or “what about tomorrow”. When Jarvis’s
-spoken reply ends with a question, global-ptt leaves the mic open (no second
-wake beep) so you can answer right away — same pattern as the screenshot
-follow-up, with a tighter silence end so the next reply starts sooner.
+~8 turns, expires after 45 minutes).
+
+**Conversational session** — after **Hey Jarvis** or F8, Jarvis stays in a
+multi-turn listen window (~45s idle, max ~12 turns) so follow-ups like “and
+tomorrow?” or “play it” need **no second wake**. Flag:
+`%APPDATA%\tiny-engineer\conversation-session.json`. **Hard stop** (ends the
+session immediately): say **stand down** (primary), or `go to sleep` /
+`stop listening` / `that's all` / `goodbye`. Idle timeout also returns to
+wake-only. F8 push-to-talk still works when the room is noisy. Webcam eyes
+only attach when the ask is clearly visual.
 
 **Durable memory** — `%APPDATA%\tiny-engineer\profile.json` (name + facts).
 Survives `/clear`, the 45‑minute history TTL, and reboots. Say “remember my
@@ -278,12 +283,51 @@ durable profile/facts.
 ## Global push-to-talk / wake word (any app focused)
 
 Background helper: say **Hey Jarvis** (local, instant) or press **F8** → talk →
-pause → Whisper → brain → robot speak. Does not need the see-ui window focused.
+pause → Whisper → brain → robot speak → **keep listening** for follow-ups until
+idle / hard stop. Does not need the see-ui window focused.
 
 Wake uses on-device openWakeWord (`hey_jarvis`), then a short STT confirm on the
 pre-roll so only **Hey Jarvis** wakes — bare “Jarvis” is rejected before the beep.
 Disable with `-NoWakeWord`, or `TINY_ENGINEER_WAKE_WORD=off` in
-`%APPDATA%\tiny-engineer\env`.
+`%APPDATA%\tiny-engineer\env`. Optional: `TINY_ENGINEER_SESSION_IDLE_MS=45000`,
+`TINY_ENGINEER_SESSION_MAX_TURNS=12`.
+
+### Interrupt Jarvis (barge-in)
+
+Talk over Jarvis while he answers and he stops mid-sentence, then answers the
+new ask. `chat.mjs` runs in the background while `scripts/barge-in.py` listens:
+
+- `speak.mjs` publishes each clip it sends (`%TEMP%\te-play-ref.json` + WAV).
+  barge-in feeds it to WebRTC AEC3 (`livekit` package) as the echo reference,
+  so the robot's own voice is removed from the webcam mic.
+- Silero VAD on the cleaned audio: about 250 ms of speech while the robot
+  talks (or within 2.5 s after a sentence) interrupts. **Hey Jarvis** or **F8**
+  interrupt any time during the turn, also while it is still thinking.
+- global-ptt kills the reply (the robot speaker stops at once), and
+  `brain/mark-interrupted.mjs` cuts the last reply in `brain-history.json` to
+  the words heard, with an `[interrupted…]` marker.
+- barge-in keeps recording from 0.5 s before the trigger until you pause, so
+  the first words are kept. The new ask runs as a session follow-up.
+
+Logs: `%TEMP%\te-barge-out.txt` (`VAD p=… db=… armed=…`, `BARGE reason=…`).
+Off: `TE_BARGE_IN=0`. Tuning in `%APPDATA%\tiny-engineer\env`:
+`TE_BARGE_VAD=0.6`, `TE_BARGE_SPEECH_MS=250`, `TE_BARGE_MIN_DBFS=-50`.
+
+### Dance to music
+
+While idle, `wake-local.py` also listens for room music (`music_detect.py`:
+continuous sound above a capped ambient floor plus a steady 60–185 BPM pulse,
+with hysteresis for vocal bridges and track gaps). After about 5–9 s of music it
+posts `POST /anim?name=dance` and re-posts every 6 s; about 7 s after the music
+stops it posts `none`. Robot speech is ignored. Needs firmware with the `dance`
+animation (it stops by itself 90 s after the last re-post). Logs:
+`MUSIC beat=… active=… bpm=…` in `%TEMP%\te-wake-local-out.txt`. Off:
+`TE_MUSIC_DANCE=0`. Dashboard **Dance on / Dance off** button (or
+`node brain/music-dance.mjs on|off`, stored in
+`%APPDATA%\tiny-engineer\music-dance`) switches music dancing live — off stops
+a dance in progress and ignores music; "Jarvis, dance" still works. Tuning: `TE_MUSIC_BEAT=0.28`, `TE_MUSIC_KEEP_BEAT=0.18`,
+`TE_MUSIC_ACTIVE=0.82`, `TE_MUSIC_ON_S=4`, `TE_MUSIC_OFF_S=7`. "Jarvis, dance"
+plays the same animation for 16 beats.
 
 ### Autostart when the robot is online
 
@@ -337,6 +381,88 @@ the window is closed.
 Windows webcams are exclusive: if the see-ui browser tab has **Show webcam**
 on (or an old tab still open), F8 cannot capture. Close that tab, or leave
 **Show webcam** unchecked (eyes still work one-shot without holding the cam).
+
+### Gemini Live voice mode
+
+Dashboard **Voice** select: **Classic** (Whisper → ChatGPT → TTS, default) or
+**Gemini Live** (one realtime speech-to-speech session). Also
+`node brain/voice-mode.mjs live|classic` (stored in
+`%APPDATA%\tiny-engineer\voice-mode`; env `TINY_ENGINEER_VOICE_MODE`).
+
+Set the key once (hidden prompt, never echoed):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.cursor\skills\tiny-engineer-play\scripts\set-gemini-key.ps1"
+```
+
+In Live mode, "Jarviis" or F8 opens `brain/live/live-session.mjs`: the wake
+utterance is streamed in first, then `scripts/live-mic.py` streams the mic
+(16 kHz PCM). Gemini's audio is streamed to the robot speaker in one chunked
+`POST /play/talking` per reply (talking pose). Talking over Jarvis interrupts
+him. The session keeps the same tools as Classic (weather, Spotify, calendar,
+dance, …) plus the screen and action tools below. It ends on "stand down"
+(immediately), after `LIVE_IDLE_MS` of silence, when Jarvis calls
+`end_session`, or on a second F8. If Gemini cannot connect (exit code 3),
+the wake turn falls back to Classic.
+
+Env (`%APPDATA%\tiny-engineer\env`): `GEMINI_API_KEY`, `GEMINI_LIVE_MODEL`
+(default `gemini-2.5-flash-native-audio-preview-09-2025`), `GEMINI_LIVE_VOICE`
+(Charon, Puck, Kore, Fenrir, Aoede, Orus, Leda, Zephyr — also the dashboard
+voice picker), `LIVE_IDLE_MS=45000`, `LIVE_SILENCE_MS=700` (end-of-turn
+silence), `LIVE_BARGE_RMS=0.10` (mic level that counts as talking over the
+robot), `LIVE_PLAY_MODE=stream|clip`, `LIVE_DEBUG=1` (log every server
+message), `GEMINI_LIVE_USD_PER_1M_IN=3` /
+`_OUT=12` (dashboard spend). Log: `%TEMP%\te-live-session.log`. The dashboard
+chip shows connecting / listening / thinking / speaking.
+
+**Your own voice in Live mode.** The Live voice picker also lists
+**ElevenLabs**, **Fish Audio** and **OpenAI** (the same keys and voice IDs as
+Classic). With one of them, Gemini still listens and thinks, but its audio is
+dropped: its reply transcript is voiced sentence by sentence through that
+provider and streamed to the robot (adds roughly 0.5–1 s before the first
+word). Stored in `%APPDATA%\tiny-engineer\live-speaker` (`gemini` |
+`elevenlabs` | `fish` | `openai`); also `node brain/voice-mode.mjs --speaker
+elevenlabs` or `LIVE_TTS_PROVIDER` in the env file. TTS spend shows on the
+dashboard like Classic.
+
+### Screen overlay (look, point, draw)
+
+In Live mode Jarvis can call `look_at_screen` (DPI-aware capture of one
+monitor, sent to Gemini as an image), then `point_at`, `draw`
+(circle, box, arrow, label) and `clear_overlay`. With several monitors,
+say which one ("screen 3", "the left monitor", "the top one"); otherwise he
+uses the monitor under the mouse and says which he looked at
+(`capture-screenshot.ps1 -List` shows the numbering: left to right, then top
+to bottom). Coordinates are pixels in
+the latest screenshot; `%TEMP%\te-screen-map.json` maps them to the screen.
+Shapes are drawn by `scripts/overlay-window.ps1`: a native, click-through,
+topmost transparent window over all monitors that polls `GET /overlay` on
+the hub (it starts on demand and exits after 10 idle minutes). Shapes fade
+after their TTL. Dashboard **Overlay** button (or `POST /overlay/test`) draws
+a test pattern; `http://127.0.0.1:8766/overlay.html` previews shapes in a
+browser.
+
+### Open files and folders (`open_path`)
+
+Works in Classic and Live. "Open my Downloads folder", "open the latest
+screenshot", "open the budget spreadsheet": `open_path` takes a folder
+nickname (downloads, documents, desktop, pictures, screenshots, videos,
+music, home) or words to search for (newest match wins for "latest"). It
+searches Desktop, Documents, Downloads, Pictures, Videos, Music and OneDrive
+up to 5 levels deep; add more folders with `OPEN_PATH_ROOTS=E:\My-Apps;F:\Files`
+in `%APPDATA%\tiny-engineer\env`. It never opens programs or scripts
+(`.exe`, `.bat`, `.ps1`, `.lnk`, ...) or network paths, and cannot read,
+move or delete files. `reveal` shows a file selected in Explorer instead.
+
+### Screen actions (click / type) — off by default
+
+Dashboard **Actions** toggle (or `node brain/actions-mode.mjs on|off`,
+stored in `%APPDATA%\tiny-engineer\actions.json`) lets Live Jarvis use
+`click`, `type_text`, `press_keys` and `scroll` through `scripts/actions.ps1`.
+A pointer marker shows each click target first. With **Ask first** on
+(default), typing, risky keys, and clicks on send/delete/submit-style
+targets wait for you to say "yes" out loud — the model cannot confirm by
+itself. "No" cancels. With Actions off, the tools refuse and Jarvis says so.
 
 ## PC eyes + mic (browser UI)
 
@@ -408,6 +534,7 @@ Speech / DictationGrammar. Robot must be on Wi‑Fi (`ws://<host>:81/mic`).
 - `ffmpeg` installed (`winget install Gyan.FFmpeg`)
 - `OPENAI_API_KEY` for TTS fallback / brain / see-ui; optional `ELEVENLABS_API_KEY` + `ELEVENLABS_VOICE_ID` for primary voice
 - For listen STT fallback: Windows Speech / DictationGrammar; Node.js 18+, wired mic + PTT, `mic: true` in settings
+- Global PTT wake, barge-in and music dance: Python 3 with `py -m pip install openwakeword onnxruntime sounddevice numpy scipy livekit`
 
 ## Errors
 
@@ -423,3 +550,6 @@ Speech / DictationGrammar. Robot must be on Wi‑Fi (`ws://<host>:81/mic`).
 | ffmpeg not found | `winget install Gyan.FFmpeg`, then reopen the terminal |
 | webcam capture failed | Close apps using the camera; pass `-VideoDevice "Name"` from `ffmpeg -list_devices` |
 | see-chat STT empty | Hold Space longer; check default mic; Windows Speech language pack |
+| Jarvis cuts himself off | Check `%TEMP%\te-barge-out.txt`; raise `TE_BARGE_VAD` / `TE_BARGE_SPEECH_MS`, or `TE_BARGE_IN=0` |
+| Talking over Jarvis does nothing | `py -m pip install livekit`; lower `TE_BARGE_MIN_DBFS`; F8 always interrupts |
+| Robot dances to noise / never dances | `MUSIC` lines in `%TEMP%\te-wake-local-out.txt`; tune `TE_MUSIC_BEAT` / `TE_MUSIC_ACTIVE`; flash firmware with `dance` |

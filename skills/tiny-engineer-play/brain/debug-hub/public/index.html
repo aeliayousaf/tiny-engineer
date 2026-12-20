@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=hero-vert2" />
+    <link rel="stylesheet" href="/styles.css?v=task-graphs1" />
   </head>
   <body>
     <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
@@ -146,18 +146,48 @@
             <span class="btn-ico" id="talkModeIco" aria-hidden="true">🔊</span>
             <span id="talkModeLabel">Chatty</span>
           </button>
-          <label class="tts-provider-wrap" title="Robot voice provider">
-            <span class="btn-ico" id="ttsProviderIco" aria-hidden="true">🎙</span>
-            <select
-              id="ttsProviderSelect"
-              class="tts-provider-select"
-              aria-label="Robot voice"
-            >
-              <option value="elevenlabs">ElevenLabs</option>
-              <option value="fish">Fish Audio</option>
-              <option value="openai">OpenAI Fable</option>
+          <button
+            type="button"
+            id="musicDanceBtn"
+            class="music-dance-btn"
+            title="Dance to music. On: the robot dances when it hears music. Off: it stays still (Jarvis, dance still works)."
+            aria-pressed="true"
+          >
+            <span class="btn-ico" id="musicDanceIco" aria-hidden="true">💃</span>
+            <span id="musicDanceLabel">Dance on</span>
+          </button>
+          <label class="tts-provider-wrap voice-mode-wrap" title="Jarvis voice: Classic (Whisper + ChatGPT + TTS) or Gemini Live (live speech-to-speech)">
+            <span class="btn-ico" aria-hidden="true">🗣</span>
+            <select id="voiceModeSelect" class="tts-provider-select" aria-label="Jarvis voice mode">
+              <option value="classic">Classic</option>
+              <option value="live">Gemini Live</option>
+            </select>
+            <select id="liveVoiceSelect" class="tts-provider-select live-voice-select" aria-label="Jarvis voice" title="Jarvis voice">
+              <option value="classic:elevenlabs">ElevenLabs</option>
             </select>
           </label>
+          <button
+            type="button"
+            id="actionsBtn"
+            class="actions-btn off"
+            title="PC actions in Gemini Live. Off: Jarvis can point and draw but never clicks or types. On: click / type / hotkeys."
+            aria-pressed="false"
+          >
+            <span class="btn-ico" id="actionsIco" aria-hidden="true">🖱</span>
+            <span id="actionsLabel">Actions off</span>
+          </button>
+          <button
+            type="button"
+            id="askFirstBtn"
+            class="ask-first-btn"
+            title="Ask first: Jarvis asks out loud and waits for your yes before typing or clicking send / delete / submit."
+            aria-pressed="true"
+          >
+            <span id="askFirstLabel">Ask first</span>
+          </button>
+          <button type="button" id="overlayTestBtn" title="Draw a test pointer on the screen overlay">
+            <span class="btn-ico" aria-hidden="true">➚</span> Overlay
+          </button>
           <button type="button" id="clearBtn" title="Clear turns">
             <span class="btn-ico" aria-hidden="true">⌫</span> Clear
           </button>
@@ -225,24 +255,27 @@
             <div class="disk-list" id="diskList">—</div>
           </div>
           <div class="machine-section net-section">
-            <div class="net-head-row">
-              <span class="qa-label">Network traffic</span>
-              <span class="net-live" id="netLive">↓ — · ↑ —</span>
+            <div class="net-pane">
+              <div class="net-head-row">
+                <span class="qa-label">Network traffic</span>
+                <span class="net-live" id="netLive">↓ — · ↑ —</span>
+              </div>
+              <svg
+                class="net-graph"
+                id="netGraph"
+                viewBox="0 0 240 72"
+                preserveAspectRatio="none"
+                aria-label="Network traffic graph"
+              ></svg>
+              <div class="net-legend">
+                <span class="down">↓ download</span>
+                <span class="up">↑ upload</span>
+              </div>
+              <div class="net-list" id="netList">—</div>
             </div>
-            <svg
-              class="net-graph"
-              id="netGraph"
-              viewBox="0 0 240 72"
-              preserveAspectRatio="none"
-              aria-label="Network traffic graph"
-            ></svg>
-            <div class="net-legend">
-              <span class="down">↓ download</span>
-              <span class="up">↑ upload</span>
-            </div>
-            <div class="net-list" id="netList">—</div>
             <div class="apps-block">
               <span class="qa-label">Open apps <span id="appCount"></span></span>
+              <div class="app-graphs" id="appGraphs"></div>
               <div class="app-list" id="appList">—</div>
             </div>
           </div>
@@ -269,7 +302,7 @@
               </svg>
               <div class="gauge-label">
                 <strong id="gaugeTokensVal">—</strong>
-                <span>GPT tok</span>
+                <span id="gaugeTokensCap">GPT tok</span>
               </div>
             </div>
             <div class="gauge" data-gauge="credits" data-tts="elevenlabs" title="Voice quota / today’s TTS usage">
@@ -283,6 +316,7 @@
               </div>
             </div>
           </div>
+          <div class="pulse-detail" id="pulseDetail"></div>
         </section>
 
         <section class="glass card source-card">
@@ -292,15 +326,18 @@
             <span class="qa-label">Question / hook</span>
             <p id="question">—</p>
           </div>
+          <div class="source-meta" id="sourceMeta"></div>
         </section>
 
         <section class="glass card totals-card">
           <h2><span class="ico" aria-hidden="true">▣</span> Totals · today</h2>
+          <div class="spend-bars" id="totalsTodayBars"></div>
           <div class="spend" id="totalsToday">—</div>
         </section>
 
         <section class="glass card week-card">
           <h2><span class="ico" aria-hidden="true">▤</span> Totals · 7 days</h2>
+          <div class="spend-bars" id="totalsWeekBars"></div>
           <div class="spend" id="totalsWeek">—</div>
         </section>
 
@@ -448,6 +485,7 @@
             </div>
             <div class="spend-graph-legend" aria-hidden="true">
               <span><i class="lg-gpt"></i> GPT</span>
+              <span><i class="lg-gem"></i> Gemini</span>
               <span><i class="lg-dg"></i> Deepgram</span>
               <span><i class="lg-el"></i> ElevenLabs</span>
               <span><i class="lg-oai"></i> OpenAI</span>
@@ -466,6 +504,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js?v=spend-graph2" type="module"></script>
+    <script src="/app.js?v=task-graphs1" type="module"></script>
   </body>
 </html>

@@ -109,11 +109,9 @@ bool animationHoldElapsed() {
 void setAnimation(AnimationId id) {
   if (id == g_animation) {
     g_hasPendingAnimation = false;
-    // Re-requesting the same continuous anim refreshes continuous_timeout
-    // without restarting motion or the 1s min-hold clock.
-    if (animationIsContinuous(id)) {
-      g_continuousStartedMs = millis();
-    }
+    // Re-requesting the same anim refreshes continuous_timeout (and the dance
+    // keepalive) without restarting motion or the 1s min-hold clock.
+    g_continuousStartedMs = millis();
     return;
   }
 
@@ -147,6 +145,10 @@ void finishAnimation(uint32_t nowMs) {
 
 AnimationId getAnimation() {
   return g_animation;
+}
+
+uint32_t animationRequestedMs() {
+  return g_continuousStartedMs;
 }
 
 bool hasPendingAnimation() {

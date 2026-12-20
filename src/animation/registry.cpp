@@ -6,6 +6,7 @@
 
 #include "animation/abort.h"
 #include "animation/attention.h"
+#include "animation/dance.h"
 #include "animation/dead.h"
 #include "animation/error.h"
 #include "animation/reading.h"
@@ -20,6 +21,7 @@
 #include "animation/welcome.h"
 #include "display/eyes/modes/abort.h"
 #include "display/eyes/modes/attention.h"
+#include "display/eyes/modes/dance.h"
 #include "display/eyes/modes/dead.h"
 #include "display/eyes/modes/error.h"
 #include "display/eyes/modes/idle.h"
@@ -287,6 +289,17 @@ constexpr ModeEntry kModes[] = {
     updateWaiting,
     startWaitingEyes,
     updateWaitingEyes,
+  },
+  {
+    AnimationId::Dance,
+    EyeMode::Dance,
+    "dance",
+    false,
+    -1,
+    startDance,
+    updateDance,
+    startDanceEyes,
+    updateDanceEyes,
   },
 };
 

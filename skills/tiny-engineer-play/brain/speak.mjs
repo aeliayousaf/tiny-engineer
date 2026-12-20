@@ -121,6 +121,29 @@ const SPEAK_LOCK = path.join(DATA_DIR, "speak.lock");
 const LOCK_WAIT_MS = 90000;
 const LOCK_STALE_MS = 120000;
 const BUSY_RETRIES = 16;
+// What the robot is saying right now: barge-in.py feeds this clip to its echo
+// canceller, and the music detector ignores the robot's own voice while it plays.
+const PLAY_REF_JSON = path.join(os.tmpdir(), "te-play-ref.json");
+
+export function writePlayRef(ref) {
+  try {
+    const tmp = `${PLAY_REF_JSON}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(ref), "utf8");
+    fs.renameSync(tmp, PLAY_REF_JSON);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function endPlayRef(id, interrupted = false) {
+  try {
+    const cur = JSON.parse(fs.readFileSync(PLAY_REF_JSON, "utf8"));
+    if (cur?.id !== id) return;
+    writePlayRef({ ...cur, playing: false, endedAt: Date.now(), interrupted });
+  } catch {
+    /* ignore */
+  }
+}
 
 function readEnvFile() {
   const map = {};
@@ -223,8 +246,8 @@ function fishConfigured() {
 }
 
 /** @returns {"elevenlabs"|"fish"|"openai"} */
-function preferProvider() {
-  const forced = env("TTS_PROVIDER", "auto").trim().toLowerCase();
+function preferProvider(override) {
+  const forced = String(override || env("TTS_PROVIDER", "auto")).trim().toLowerCase();
   if (
     forced === "openai" ||
     forced === "fable" ||
@@ -550,8 +573,8 @@ async function synthesizeDeepgram(text) {
   };
 }
 
-async function synthesizeSpeech(text) {
-  const prefer = preferProvider();
+async function synthesizeSpeech(text, providerOverride) {
+  const prefer = preferProvider(providerOverride);
   if (prefer === "fish") {
     try {
       return { ...(await synthesizeFishAudio(text)), provider: "fish" };
@@ -594,7 +617,7 @@ function looksBusy(status, body) {
  * Chunked POST so the robot can drain its PCM jitter buffer during Wi-Fi gaps.
  * Content-Length uploads block inside WebServer::readBytes and cannot idle-drain.
  */
-function postPlayChunked(playUrl, headers, clip) {
+export function postPlayChunked(playUrl, headers, clip) {
   return new Promise((resolve, reject) => {
     let u;
     try {
@@ -682,6 +705,92 @@ function resolveSpeakTurn() {
   return { turnId, source, owned: true };
 }
 
+/** Raw TTS audio -> robot-ready 22050 Hz mono WAV (high-pass, edge fades, limiter). */
+let transcodeSeq = 0;
+function transcodeForRobot(rawBuf, ext) {
+  const tmp = path.join(
+    os.tmpdir(),
+    `te-speak-node-${process.pid}-${Date.now()}-${transcodeSeq++}`
+  );
+  const rawPath = `${tmp}-raw.${ext}`;
+  const clipWav = `${tmp}-clip.wav`;
+  fs.writeFileSync(rawPath, rawBuf);
+
+  const ffmpeg = findFfmpeg();
+  if (!ffmpeg) throw new Error("ffmpeg not found");
+  // High-quality resample + tiny edge fade cuts clicky edges; mid-clip crackle
+  // can also be bass the 2030 micro-speaker cannot play (cone rattle) — strip
+  // sub-~280 Hz before /play. Remaining underrun crackle needs firmware/Wi-Fi.
+  // Do NOT use afade=t=out without an EOF start time: st defaults to 0 and
+  // mutes the whole clip. This ffmpeg also rejects negative st, so fade-out is
+  // "fade-in at the start of the reversed stream".
+  const ffBase = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-threads",
+    "1",
+    "-i",
+    rawPath,
+  ];
+  const ffTail = ["-ar", "22050", "-ac", "1", "-c:a", "pcm_s16le", clipWav];
+  const edgeFade =
+    "afade=t=in:st=0:d=0.008,areverse,afade=t=in:st=0:d=0.012,areverse";
+  // SPEAK_HPF_HZ=0 disables. Default 280 Hz — below that a 2030 cone rattles.
+  let hpfHz = Number(env("SPEAK_HPF_HZ", "280"));
+  if (!Number.isFinite(hpfHz) || hpfHz < 0) hpfHz = 280;
+  const hpf =
+    hpfHz > 0 ? `highpass=f=${Math.round(hpfHz)}:poles=2,` : "";
+  // Post-HPF peaks were measured at ~-0.3 dBFS — that still cracks a micro
+  // amp. Soft-limit to ~-6 dBFS (override SPEAK_PEAK_LIMIT 0..1, 0=off).
+  let peakLimit = Number(env("SPEAK_PEAK_LIMIT", "0.5"));
+  if (!Number.isFinite(peakLimit) || peakLimit < 0) peakLimit = 0.5;
+  if (peakLimit > 1) peakLimit = 1;
+  const limiter =
+    peakLimit > 0 && peakLimit < 1
+      ? `,alimiter=limit=${peakLimit}:attack=5:release=50`
+      : "";
+  const afSoxr = `${hpf}aresample=resampler=soxr:precision=28,${edgeFade}${limiter}`;
+  const afBasic = `${hpf}${edgeFade}${limiter}`;
+  let ff = spawnSync(ffmpeg, [...ffBase, "-af", afSoxr, ...ffTail], {
+    encoding: "utf8",
+  });
+  if (ff.status !== 0 || !fs.existsSync(clipWav)) {
+    ff = spawnSync(ffmpeg, [...ffBase, "-af", afBasic, ...ffTail], {
+      encoding: "utf8",
+    });
+  }
+  try {
+    fs.unlinkSync(rawPath);
+  } catch {
+    /* ignore */
+  }
+  if (ff.status !== 0 || !fs.existsSync(clipWav)) {
+    throw new Error(`ffmpeg failed: ${ff.stderr || ff.status}`);
+  }
+  const clip = fs.readFileSync(clipWav);
+  try {
+    fs.unlinkSync(clipWav);
+  } catch {
+    /* ignore */
+  }
+  return clip;
+}
+
+/**
+ * TTS for callers that stream their own /play (Gemini Live).
+ * @returns {Promise<{wav: Buffer, provider: string, detail: object}>}
+ */
+export async function synthesizeRobotWav(text, provider) {
+  const synth = await synthesizeSpeech(text, provider);
+  const detail = { provider: synth.provider };
+  if (synth.elevenlabs) detail.elevenlabs = synth.elevenlabs;
+  if (synth.openai_tts) detail.openai_tts = synth.openai_tts;
+  if (synth.fish_tts) detail.fish_tts = synth.fish_tts;
+  return { wav: transcodeForRobot(synth.buffer, synth.ext), provider: synth.provider, detail };
+}
+
 export async function speakToRobot(text, animation = "talking") {
   const cleaned = String(text || "").trim();
   if (!cleaned) throw new Error("empty speak text");
@@ -736,83 +845,18 @@ export async function speakToRobot(text, animation = "talking") {
     throw err;
   }
 
-  const tmp = path.join(
-    os.tmpdir(),
-    `te-speak-node-${process.pid}-${Date.now()}`
-  );
-  const rawPath = `${tmp}-raw.${ext}`;
-  const clipWav = `${tmp}-clip.wav`;
-  fs.writeFileSync(rawPath, rawBuf);
-
-  const ffmpeg = findFfmpeg();
-  if (!ffmpeg) {
-    await emitDebugEventReliable({
-      turnId,
-      source,
-      stage: "tts",
-      status: "error",
-      detail: { error: "ffmpeg not found", source },
-    });
-    throw new Error("ffmpeg not found");
-  }
-  // High-quality resample + tiny edge fade cuts clicky edges; mid-clip crackle
-  // can also be bass the 2030 micro-speaker cannot play (cone rattle) — strip
-  // sub-~280 Hz before /play. Remaining underrun crackle needs firmware/Wi-Fi.
-  // Do NOT use afade=t=out without an EOF start time: st defaults to 0 and
-  // mutes the whole clip. This ffmpeg also rejects negative st, so fade-out is
-  // "fade-in at the start of the reversed stream".
-  const ffBase = [
-    "-y",
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-threads",
-    "1",
-    "-i",
-    rawPath,
-  ];
-  const ffTail = ["-ar", "22050", "-ac", "1", "-c:a", "pcm_s16le", clipWav];
-  const edgeFade =
-    "afade=t=in:st=0:d=0.008,areverse,afade=t=in:st=0:d=0.012,areverse";
-  // SPEAK_HPF_HZ=0 disables. Default 280 Hz — below that a 2030 cone rattles.
-  let hpfHz = Number(env("SPEAK_HPF_HZ", "280"));
-  if (!Number.isFinite(hpfHz) || hpfHz < 0) hpfHz = 280;
-  const hpf =
-    hpfHz > 0 ? `highpass=f=${Math.round(hpfHz)}:poles=2,` : "";
-  // Post-HPF peaks were measured at ~-0.3 dBFS — that still cracks a micro
-  // amp. Soft-limit to ~-6 dBFS (override SPEAK_PEAK_LIMIT 0..1, 0=off).
-  let peakLimit = Number(env("SPEAK_PEAK_LIMIT", "0.5"));
-  if (!Number.isFinite(peakLimit) || peakLimit < 0) peakLimit = 0.5;
-  if (peakLimit > 1) peakLimit = 1;
-  const limiter =
-    peakLimit > 0 && peakLimit < 1
-      ? `,alimiter=limit=${peakLimit}:attack=5:release=50`
-      : "";
-  const afSoxr = `${hpf}aresample=resampler=soxr:precision=28,${edgeFade}${limiter}`;
-  const afBasic = `${hpf}${edgeFade}${limiter}`;
-  let ff = spawnSync(ffmpeg, [...ffBase, "-af", afSoxr, ...ffTail], {
-    encoding: "utf8",
-  });
-  if (ff.status !== 0 || !fs.existsSync(clipWav)) {
-    ff = spawnSync(ffmpeg, [...ffBase, "-af", afBasic, ...ffTail], {
-      encoding: "utf8",
-    });
-  }
+  let clip;
   try {
-    fs.unlinkSync(rawPath);
-  } catch {
-    /* ignore */
-  }
-  if (ff.status !== 0 || !fs.existsSync(clipWav)) {
-    const errMsg = `ffmpeg failed: ${ff.stderr || ff.status}`;
+    clip = transcodeForRobot(rawBuf, ext);
+  } catch (err) {
     await emitDebugEventReliable({
       turnId,
       source,
       stage: "tts",
       status: "error",
-      detail: { error: errMsg, source },
+      detail: { error: String(err?.message || err), source },
     });
-    throw new Error(errMsg);
+    throw err;
   }
 
   {
@@ -841,12 +885,6 @@ export async function speakToRobot(text, animation = "talking") {
   const token = env("TINY_ENGINEER_TOKEN", "");
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const clip = fs.readFileSync(clipWav);
-  try {
-    fs.unlinkSync(clipWav);
-  } catch {
-    /* ignore */
-  }
 
   await emitDebugEvent({
     turnId,
@@ -859,11 +897,29 @@ export async function speakToRobot(text, animation = "talking") {
   // ampId scopes end events so a finished prior sentence cannot clear the
   // next clip's wave (TTS runs outside the lock; clips often overlap).
   const ampId = `${turnId || "amp"}-${Date.now().toString(36)}-${process.pid}`;
+  const refWav = path.join(os.tmpdir(), `te-play-ref-${ampId}.wav`);
   try {
     const bodyText = await withSpeakLock(async () => {
       const leadInMs = Math.max(0, Math.min(2500, Math.round(playLeadInMs)));
       // Future startedAt: dashboard stays flat until audible PCM should begin.
       const ampStartedAt = Date.now() + leadInMs;
+      try {
+        fs.writeFileSync(refWav, clip);
+        writePlayRef({
+          id: ampId,
+          wav: refWav,
+          sendAt: Date.now(),
+          leadInMs,
+          durationMs: envelope.levels.length * envelope.hopMs,
+          text: cleaned,
+          pid: process.pid,
+          turnId,
+          source,
+          playing: true,
+        });
+      } catch {
+        /* ignore */
+      }
       if (envelope.levels.length) {
         emitTalkAmplitude({
           turnId,
@@ -891,6 +947,7 @@ export async function speakToRobot(text, animation = "talking") {
       }
       return out;
     });
+    endPlayRef(ampId);
     let playedMs;
     try {
       playedMs = JSON.parse(bodyText || "{}")?.played_ms;
@@ -915,6 +972,7 @@ export async function speakToRobot(text, animation = "talking") {
     });
     return bodyText;
   } catch (err) {
+    endPlayRef(ampId);
     emitTalkAmplitudeEnd({ turnId, source, ampId }).catch(() => {});
     await emitDebugEvent({
       turnId,
@@ -924,6 +982,12 @@ export async function speakToRobot(text, animation = "talking") {
       detail: { error: String(err?.message || err), source },
     });
     throw err;
+  } finally {
+    try {
+      fs.unlinkSync(refWav);
+    } catch {
+      /* ignore */
+    }
   }
 }
 

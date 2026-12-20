@@ -81,7 +81,8 @@ void eyesUpdateIdleEvil(uint32_t nowMs) {
       || anim == AnimationId::Dead
       || anim == AnimationId::Abort
       || anim == AnimationId::Talking
-      || anim == AnimationId::Waiting) {
+      || anim == AnimationId::Waiting
+      || anim == AnimationId::Dance) {
     clearTempEvil();
     return;
   }

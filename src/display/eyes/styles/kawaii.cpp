@@ -91,6 +91,8 @@ kawaii::Mood modeMood(EyeMode mode) {
       return kawaii::Mood::Talking;
     case EyeMode::Waiting:
       return kawaii::Mood::Content;  // calm; the pupils follow the head's corners
+    case EyeMode::Dance:
+      return kawaii::Mood::Excited;
   }
 
   return kawaii::Mood::Content;

@@ -63,6 +63,7 @@ try {
           title = $title
           pid = [int]$_.Id
           mem = [int64]$_.WorkingSet64
+          cpuSec = $(try { [double]$_.CPU } catch { 0 })
         }
       }
   )
@@ -350,13 +351,31 @@ export async function refreshSystemStats() {
     nets.map((n) => [n.name, { recv: n.recv, sent: n.sent }])
   );
 
+  const logicalCores = Math.max(1, Number(raw.cpuCores) || os.cpus()?.length || 1);
+  const appsCpuByPid = {};
   const apps = (Array.isArray(raw.apps) ? raw.apps : [])
-    .map((a) => ({
-      name: String(a.name || "app"),
-      title: String(a.title || ""),
-      pid: Number(a.pid) || 0,
-      mem: Number(a.mem) || 0,
-    }))
+    .map((a) => {
+      const pid = Number(a.pid) || 0;
+      const cpuSec = Number(a.cpuSec);
+      let cpuPct = null;
+      if (pid > 0 && Number.isFinite(cpuSec) && cpuSec >= 0) {
+        appsCpuByPid[pid] = cpuSec;
+        const prevSec = prev?.appsCpuByPid?.[pid];
+        if (dtSec && prevSec != null && cpuSec >= prevSec) {
+          cpuPct = Math.min(
+            100,
+            Math.round(((cpuSec - prevSec) / (dtSec * logicalCores)) * 1000) / 10
+          );
+        }
+      }
+      return {
+        name: String(a.name || "app"),
+        title: String(a.title || ""),
+        pid,
+        mem: Number(a.mem) || 0,
+        cpuPct,
+      };
+    })
     .filter((a) => a.name);
 
   const ramSticks = (Array.isArray(raw.ramSticks) ? raw.ramSticks : [])
@@ -437,6 +456,6 @@ export async function refreshSystemStats() {
     netSentHist: [...netSentHist],
     t,
   };
-  prev = { t, cpu, netsByName };
+  prev = { t, cpu, netsByName, appsCpuByPid };
   return latest;
 }

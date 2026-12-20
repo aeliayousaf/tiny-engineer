@@ -22,7 +22,8 @@ enum class EyeMode {
   Wakeup,
   Dead,
   Talking,
-  Waiting
+  Waiting,
+  Dance
 };
 
 enum class SleepEyeResult {

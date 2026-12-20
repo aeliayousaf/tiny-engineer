@@ -1,4 +1,4 @@
-# Set Tiny Engineer talk mode: chatty (default) or quiet (no TTS / ChatGPT speech).
+# Set Cursor talk mode: chatty (default) or quiet (mute Cursor hook TTS only; Jarvis stays on).
 # Usage:
 #   set-talk-mode.ps1              # print current
 #   set-talk-mode.ps1 quiet

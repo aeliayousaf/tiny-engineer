@@ -32,6 +32,16 @@ function Test-DebugHubCurrent {
     if ($talk -ne "200") { return $false }
     $tts = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/tts-provider"
     if ($tts -ne "200") { return $false }
+    $dance = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/music-dance"
+    if ($dance -ne "200") { return $false }
+    # Gemini Live / overlay / actions routes.
+    foreach ($route in @("voice-mode", "actions", "overlay", "live-status")) {
+      $code = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/$route"
+      if ($code -ne "200") { return $false }
+    }
+    # Live TTS speaker picker (liveSpeaker on /voice-mode).
+    $vm = & curl.exe -s --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/voice-mode"
+    if ("$vm" -notmatch '"liveSpeaker"') { return $false }
     # New: POST /eyes-frame exists (200/400). Old hubs answer 405.
     $eyes = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 `
       -X POST "http://127.0.0.1:8766/eyes-frame" -H "Content-Type: image/jpeg" -d "x"

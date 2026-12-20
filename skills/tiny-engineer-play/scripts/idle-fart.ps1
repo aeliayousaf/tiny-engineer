@@ -1,5 +1,6 @@
 # Wait until the robot has been idle, then play a random fart/burp (repeat while still idle).
 # Cancel by changing %APPDATA%\tiny-engineer\idle-fart.json token.
+# Disabled: idle fart/burp no longer scheduled (on-demand voice "fart"/"burp" still works).
 param(
   [Parameter(Mandatory = $true)]
   [string]$Token,
@@ -7,6 +8,8 @@ param(
   [Parameter()]
   [int]$FirstDelaySec = 70
 )
+
+exit 0
 
 $ErrorActionPreference = "Continue"
 $statePath = Join-Path $env:APPDATA "tiny-engineer\idle-fart.json"

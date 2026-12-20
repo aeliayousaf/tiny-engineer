@@ -412,6 +412,12 @@ export function ApiReference() {
             </td>
             <td>Close eyes and sleep</td>
           </tr>
+          <tr>
+            <td>
+              <code>dance</code>
+            </td>
+            <td>Dance to a 120 BPM beat; re-POST within 90 s to keep going</td>
+          </tr>
         </tbody>
       </table>
       <p>

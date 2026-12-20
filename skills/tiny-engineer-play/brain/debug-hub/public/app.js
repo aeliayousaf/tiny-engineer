@@ -1,5 +1,6 @@
 const STAGE_ORDER = [
   "wake",
+  "live_connect",
   "listening",
   "stt",
   "command",
@@ -19,6 +20,7 @@ const STAGE_ORDER = [
 
 const STAGE_LABELS = {
   wake: "Wake",
+  live_connect: "Live connect",
   listening: "Listening",
   stt: "STT",
   command: "Command",
@@ -38,6 +40,7 @@ const STAGE_LABELS = {
 
 const STAGE_ICONS = {
   wake: "⚡",
+  live_connect: "✺",
   listening: "🎙",
   stt: "〰",
   command: "💬",
@@ -131,10 +134,31 @@ const JARVIS_CORE = [
   "play",
   "done",
 ];
+/** Gemini Live turns: no wake/command step; TTS only with a TTS live speaker. */
+const LIVE_CORE = ["listening", "stt", "brain", "tools", "answer", "tts", "play", "done"];
 const CURSOR_CORE = ["cursor", "anim", "tts", "play", "done"];
 const SPEAK_CORE = ["speak", "tts", "play", "done"];
 
+const LIVE_SPEAKER_LABELS = { elevenlabs: "ElevenLabs", fish: "Fish Audio", openai: "OpenAI TTS" };
+
+function isLiveTurn(turn) {
+  return String(turn?.id || "").startsWith("live-");
+}
+
+/** Dashboard follows Gemini Live (voice select) or the turn is a Live turn. */
+function liveView(turn) {
+  return voiceMode === "live" || isLiveTurn(turn);
+}
+
+/** Voice that speaks replies now: classic TTS provider, Live TTS speaker, or "gemini" (native). */
+function activeVoice() {
+  if (voiceMode === "live") return liveSpeaker || "gemini";
+  return ttsProvider || "elevenlabs";
+}
+
 function stageLabel(id, stage) {
+  const liveTts = !stage?.detail?.provider && voiceMode === "live" && LIVE_SPEAKER_LABELS[liveSpeaker];
+  if (id === "tts" && liveTts) return liveTts;
   if (id === "tts") {
     const p = stage?.detail?.provider;
     if (p === "deepgram" || stage?.detail?.deepgram_tts) return "Deepgram TTS";
@@ -146,6 +170,10 @@ function stageLabel(id, stage) {
   if (id === "anim" && stage?.detail?.pose) {
     return `Anim · ${stage.detail.pose}`;
   }
+  if (id === "brain" && (stage?.detail?.gemini || (voiceMode === "live" && !stage?.detail?.chatgpt))) {
+    return "Gemini Live";
+  }
+  if (id === "stt" && (stage?.detail?.live || voiceMode === "live")) return "Heard";
   return STAGE_LABELS[id] || id;
 }
 
@@ -176,6 +204,7 @@ function fmtInt(n) {
 function emptySpend() {
   return {
     chatgpt: null,
+    gemini: null,
     elevenlabs: null,
     openai_tts: null,
     fish_tts: null,
@@ -240,6 +269,9 @@ function mergeSpend(turn, detail) {
   if (!detail || typeof detail !== "object") return;
   if (detail.chatgpt && typeof detail.chatgpt === "object") {
     turn.spend.chatgpt = { ...detail.chatgpt };
+  }
+  if (detail.gemini && typeof detail.gemini === "object") {
+    turn.spend.gemini = { ...detail.gemini };
   }
   if (detail.elevenlabs && typeof detail.elevenlabs === "object") {
     const prev = turn.spend.elevenlabs || {
@@ -347,6 +379,11 @@ const el = {
   totalsToday: document.getElementById("totalsToday"),
   totalsWeek: document.getElementById("totalsWeek"),
   spendLog: document.getElementById("spendLog"),
+  totalsTodayBars: document.getElementById("totalsTodayBars"),
+  totalsWeekBars: document.getElementById("totalsWeekBars"),
+  sourceMeta: document.getElementById("sourceMeta"),
+  pulseDetail: document.getElementById("pulseDetail"),
+  gaugeTokensCap: document.getElementById("gaugeTokensCap"),
   timings: document.querySelector("#timings tbody"),
   timingsCard: document.getElementById("timingsCard"),
   centerStack: document.getElementById("centerStack"),
@@ -365,9 +402,15 @@ const el = {
   talkModeBtn: document.getElementById("talkModeBtn"),
   talkModeLabel: document.getElementById("talkModeLabel"),
   talkModeIco: document.getElementById("talkModeIco"),
-  ttsProviderSelect: document.getElementById("ttsProviderSelect"),
-  ttsProviderWrap: document.querySelector(".tts-provider-wrap"),
-  ttsProviderIco: document.getElementById("ttsProviderIco"),
+  musicDanceBtn: document.getElementById("musicDanceBtn"),
+  musicDanceLabel: document.getElementById("musicDanceLabel"),
+  musicDanceIco: document.getElementById("musicDanceIco"),
+  voiceModeSelect: document.getElementById("voiceModeSelect"),
+  liveVoiceSelect: document.getElementById("liveVoiceSelect"),
+  actionsBtn: document.getElementById("actionsBtn"),
+  actionsLabel: document.getElementById("actionsLabel"),
+  askFirstBtn: document.getElementById("askFirstBtn"),
+  overlayTestBtn: document.getElementById("overlayTestBtn"),
   opacityCtl: document.getElementById("opacityCtl"),
   opacityRange: document.getElementById("opacityRange"),
   opacityVal: document.getElementById("opacityVal"),
@@ -405,12 +448,31 @@ const el = {
   netList: document.getElementById("netList"),
   netGraph: document.getElementById("netGraph"),
   netLive: document.getElementById("netLive"),
+  appGraphs: document.getElementById("appGraphs"),
   appList: document.getElementById("appList"),
   appCount: document.getElementById("appCount"),
 };
 
 /** @type {null | object} */
 let systemStats = null;
+/** @type {Map<number, number[]>} */
+const appMemHistMap = new Map();
+let lastAppHistT = 0;
+
+const TASK_COLORS = [
+  "#38bdf8",
+  "#5ef0ff",
+  "#a78bfa",
+  "#2dd4bf",
+  "#fb923c",
+  "#f472b6",
+  "#facc15",
+  "#4ade80",
+  "#818cf8",
+  "#fb7185",
+  "#22d3ee",
+  "#c084fc",
+];
 
 function setGauge(name, pct, label) {
   const g = document.querySelector(`.gauge[data-gauge="${name}"] .value`);
@@ -450,6 +512,164 @@ function fmtBytes(n) {
   if (v < 1024 ** 2) return `${(v / 1024).toFixed(0)} KB`;
   if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`;
   return `${(v / 1024 ** 3).toFixed(1)} GB`;
+}
+
+function fmtBytesShort(n) {
+  const v = Number(n) || 0;
+  if (v < 1024 ** 2) return `${Math.max(1, Math.round(v / 1024))}K`;
+  if (v < 1024 ** 3) return `${Math.round(v / 1024 ** 2)}M`;
+  return `${(v / 1024 ** 3).toFixed(1)}G`;
+}
+
+function shortTaskLabel(raw) {
+  const cleaned = String(raw || "app")
+    .replace(/\.(exe|Root|QuickAccess)$/i, "")
+    .replace(/\.Framework.*$/i, "");
+  return cleaned.length > 9 ? `${cleaned.slice(0, 8)}…` : cleaned;
+}
+
+function buildAppSparkSvg(hist, color) {
+  const w = 88;
+  const h = 22;
+  const pad = 2.5;
+  const pts = Array.isArray(hist) ? hist : [];
+  if (pts.length < 2) {
+    const mid = (h / 2).toFixed(1);
+    return (
+      `<svg class="app-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">` +
+      `<line x1="${pad}" y1="${mid}" x2="${w - pad}" y2="${mid}" stroke="${color}" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="2 2" />` +
+      `<circle cx="${w - pad}" cy="${mid}" r="2.2" fill="${color}" />` +
+      `</svg>`
+    );
+  }
+  const minV = Math.min(...pts);
+  const maxV = Math.max(...pts);
+  const span = Math.max(maxV - minV, Math.max(4 * 1024 * 1024, maxV * 0.08));
+  const lo = Math.max(0, (minV + maxV) / 2 - span / 2);
+  const step = (w - pad * 2) / (pts.length - 1);
+  const xy = pts.map((v, i) => {
+    const x = pad + i * step;
+    const norm = Math.max(0, Math.min(1, (v - lo) / span));
+    const y = h - pad - norm * (h - pad * 2);
+    return [x, y];
+  });
+  const linePts = xy.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const last = xy[xy.length - 1];
+  const areaPts =
+    `${xy[0][0].toFixed(1)},${(h - 1).toFixed(1)} ` +
+    `${linePts} ` +
+    `${last[0].toFixed(1)},${(h - 1).toFixed(1)}`;
+  return (
+    `<svg class="app-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">` +
+    `<polygon points="${areaPts}" fill="${color}" fill-opacity="0.16" />` +
+    `<polyline points="${linePts}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" />` +
+    `<circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.3" fill="${color}" />` +
+    `</svg>`
+  );
+}
+
+function renderAppGraphs(apps, memUsed) {
+  if (!el.appGraphs) return;
+  if (!apps.length) {
+    el.appGraphs.innerHTML = "";
+    return;
+  }
+  const totalAppMem = apps.reduce((sum, a) => sum + (Number(a.mem) || 0), 0);
+  const maxMem = Math.max(1, ...apps.map((a) => Number(a.mem) || 0));
+  const usedShare =
+    Number(memUsed) > 0
+      ? Math.min(100, Math.round((totalAppMem / Number(memUsed)) * 100))
+      : 0;
+
+  const stackSegs = apps
+    .filter((a) => (Number(a.mem) || 0) > 0)
+    .map((a, i) => {
+      const c = TASK_COLORS[i % TASK_COLORS.length];
+      const w = ((Number(a.mem) / Math.max(totalAppMem, 1)) * 100).toFixed(2);
+      const pct = Math.round((Number(a.mem) / Math.max(totalAppMem, 1)) * 100);
+      return `<i style="width:${w}%;background:${c}" title="${escapeHtml(`${a.name} · ${fmtBytes(a.mem)} (${pct}% of task RAM)`)}"></i>`;
+    })
+    .join("");
+
+  const top = apps.slice(0, 10);
+  const W = 480;
+  const H = 154;
+  const padL = 8;
+  const padR = 8;
+  const padT = 22;
+  const padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const baseY = H - padB;
+  const slotW = plotW / top.length;
+  const barW = Math.min(34, Math.max(14, slotW * 0.62));
+
+  const gridLines = [0.25, 0.5, 0.75, 1]
+    .map((f) => {
+      const y = (baseY - f * plotH).toFixed(1);
+      return `<line class="ag-grid" x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" />`;
+    })
+    .join("");
+
+  const bars = top
+    .map((a, i) => {
+      const c = TASK_COLORS[i % TASK_COLORS.length];
+      const mem = Number(a.mem) || 0;
+      const bh = Math.max(3, (mem / maxMem) * plotH);
+      const cx = padL + slotW * (i + 0.5);
+      const bx = cx - barW / 2;
+      const by = baseY - bh;
+      const pct = Math.round((mem / Math.max(totalAppMem, 1)) * 100);
+      const tip =
+        `${a.name}${a.title && a.title !== a.name ? ` — ${a.title}` : ""}` +
+        ` · ${fmtBytes(mem)} (${pct}% of task RAM) · pid ${a.pid}` +
+        (a.cpuPct != null ? ` · ${a.cpuPct.toFixed(1)}% CPU` : "");
+      return (
+        `<g class="ag-bar">` +
+        `<title>${escapeHtml(tip)}</title>` +
+        `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${c}" fill-opacity="0.82" />` +
+        `<line x1="${bx.toFixed(1)}" y1="${by.toFixed(1)}" x2="${(bx + barW).toFixed(1)}" y2="${by.toFixed(1)}" stroke="#e8fbff" stroke-width="1.6" />` +
+        `<text class="ag-val" x="${cx.toFixed(1)}" y="${(by - 5).toFixed(1)}" text-anchor="middle">${escapeHtml(fmtBytesShort(mem))}</text>` +
+        `<text class="ag-lbl" x="${cx.toFixed(1)}" y="${(baseY + 16).toFixed(1)}" text-anchor="middle">${escapeHtml(shortTaskLabel(a.name))}</text>` +
+        `</g>`
+      );
+    })
+    .join("");
+
+  const cpuActive = apps
+    .map((a, i) => ({ a, color: TASK_COLORS[i % TASK_COLORS.length] }))
+    .filter(({ a }) => Number(a.cpuPct) >= 0.2)
+    .sort((x, y) => Number(y.a.cpuPct) - Number(x.a.cpuPct))
+    .slice(0, 5);
+  const maxCpu = Math.max(5, ...cpuActive.map(({ a }) => Number(a.cpuPct) || 0));
+  const cpuHtml = cpuActive.length
+    ? `<div class="ag-cpu">` +
+      `<div class="ag-cpu-head">Active CPU tasks</div>` +
+      cpuActive
+        .map(
+          ({ a, color }) =>
+            `<div class="ag-cpu-row">` +
+            `<span class="ag-cpu-name"><i style="background:${color}"></i>${escapeHtml(shortTaskLabel(a.name))}</span>` +
+            `<span class="ag-cpu-track"><i style="width:${((Number(a.cpuPct) / maxCpu) * 100).toFixed(1)}%;background:${color}"></i></span>` +
+            `<span class="ag-cpu-val">${Number(a.cpuPct).toFixed(1)}%</span>` +
+            `</div>`
+        )
+        .join("") +
+      `</div>`
+    : "";
+
+  el.appGraphs.innerHTML =
+    `<div class="ag-head">` +
+    `<span class="ag-sub">Task memory footprint</span>` +
+    `<strong class="ag-tot">${fmtBytes(totalAppMem)}${usedShare > 0 ? ` <em>· ${usedShare}% of used RAM</em>` : ""}</strong>` +
+    `</div>` +
+    `<div class="ag-stack">${stackSegs}</div>` +
+    `<svg class="ag-chart" viewBox="0 0 ${W} ${H}" aria-label="Running tasks memory bar graph">` +
+    gridLines +
+    `<line class="ag-base" x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" />` +
+    bars +
+    `</svg>` +
+    cpuHtml;
 }
 
 function drawSpark(svg, hist, className) {
@@ -536,6 +756,7 @@ function renderMachine() {
     if (el.diskList) el.diskList.textContent = "Sampling…";
     if (el.netList) el.netList.textContent = "—";
     if (el.appList) el.appList.textContent = "—";
+    if (el.appGraphs) el.appGraphs.innerHTML = "";
     if (el.appCount) el.appCount.textContent = "";
     return;
   }
@@ -585,7 +806,7 @@ function renderMachine() {
           return `<div class="disk-row">
             <div class="disk-head"><span class="name">${escapeHtml(label)}</span><span class="meta">${pct.toFixed(0)}%</span></div>
             <div class="bar ${cls}"><i style="width:${pct.toFixed(1)}%"></i></div>
-            <div class="meta" style="margin-top:0.2rem;font-size:0.62rem">${fmtBytes(d.free)} free · ${fmtBytes(d.size)}</div>
+            <div class="meta disk-sub">${fmtBytes(d.free)} free · ${fmtBytes(d.size)}</div>
           </div>`;
         })
         .join("");
@@ -610,19 +831,58 @@ function renderMachine() {
 
   if (el.appList) {
     const apps = Array.isArray(s.apps) ? s.apps : [];
+    const sampleT = Number(s.t) || 0;
+    if (sampleT && sampleT !== lastAppHistT) {
+      lastAppHistT = sampleT;
+      const livePids = new Set();
+      for (const a of apps) {
+        const pid = Number(a.pid) || 0;
+        if (!pid) continue;
+        livePids.add(pid);
+        let h = appMemHistMap.get(pid);
+        if (!h) {
+          h = [];
+          appMemHistMap.set(pid, h);
+        }
+        h.push(Number(a.mem) || 0);
+        if (h.length > 30) h.shift();
+      }
+      for (const pid of appMemHistMap.keys()) {
+        if (!livePids.has(pid)) appMemHistMap.delete(pid);
+      }
+    }
+
+    renderAppGraphs(apps, s.memUsed);
+
     if (el.appCount) {
       el.appCount.textContent = apps.length ? `(${apps.length})` : "";
     }
     if (!apps.length) {
       el.appList.textContent = "None detected";
     } else {
+      const totalAppMem = apps.reduce((sum, a) => sum + (Number(a.mem) || 0), 0);
+      const maxMem = Math.max(1, ...apps.map((a) => Number(a.mem) || 0));
       el.appList.innerHTML = apps
-        .map((a) => {
+        .map((a, idx) => {
           const label = a.title || a.name;
           const showName = a.title && a.title !== a.name;
+          const color = TASK_COLORS[idx % TASK_COLORS.length];
+          const mem = Number(a.mem) || 0;
+          const relPct = ((mem / maxMem) * 100).toFixed(1);
+          const sharePct = Math.round((mem / Math.max(totalAppMem, 1)) * 100);
+          const hist = appMemHistMap.get(Number(a.pid) || 0) || [mem];
+          const spark = buildAppSparkSvg(hist, color);
+          const cpuBadge =
+            a.cpuPct != null && Number.isFinite(Number(a.cpuPct))
+              ? `<span class="app-cpu">${Number(a.cpuPct).toFixed(1)}% CPU</span>`
+              : "";
           return `<div class="app-row" title="${escapeHtml(a.name)} · pid ${a.pid}">
-            <span class="app-name">${escapeHtml(showName ? a.name : label)}</span>
-            <span class="app-mem">${fmtBytes(a.mem)}</span>
+            <span class="app-name"><i class="app-dot" style="background:${color}"></i>${escapeHtml(showName ? a.name : label)}${cpuBadge}</span>
+            <span class="app-mem">${fmtBytes(mem)}<em class="app-pct"> · ${sharePct}%</em></span>
+            <div class="app-viz">
+              <div class="app-bar"><i style="width:${relPct}%;background:${color};box-shadow:0 0 8px ${color}66"></i></div>
+              ${spark}
+            </div>
             ${showName ? `<span class="app-title">${escapeHtml(a.title)}</span>` : ""}
           </div>`;
         })
@@ -710,6 +970,161 @@ function setTalkModeUi(mode) {
   }
 }
 
+/** @type {"on"|"off"} */
+let musicDance = "on";
+
+function setMusicDanceUi(mode) {
+  musicDance = mode === "off" ? "off" : "on";
+  const off = musicDance === "off";
+  if (el.musicDanceLabel) el.musicDanceLabel.textContent = off ? "Dance off" : "Dance on";
+  if (el.musicDanceIco) el.musicDanceIco.textContent = off ? "🚫" : "💃";
+  if (el.musicDanceBtn) {
+    el.musicDanceBtn.classList.toggle("off", off);
+    el.musicDanceBtn.setAttribute("aria-pressed", off ? "false" : "true");
+  }
+}
+
+/** @type {"classic"|"live"} */
+let voiceMode = "classic";
+let liveVoice = "Charon";
+let liveVoices = ["Charon"];
+/** "gemini" or a TTS provider that voices Gemini's transcript. */
+let liveSpeaker = "gemini";
+let ttsConfigured = {};
+const LIVE_TTS_LABELS = { elevenlabs: "ElevenLabs", fish: "Fish Audio", openai: "OpenAI" };
+let actionsState = { allowActions: false, askBeforeRisky: true };
+
+const CLASSIC_TTS_LABELS = { elevenlabs: "ElevenLabs", fish: "Fish Audio", openai: "OpenAI Fable" };
+
+/** One voice picker for both modes: Classic robot voices, or Gemini Live voices + TTS speakers. */
+function renderVoiceSelect() {
+  const sel = el.liveVoiceSelect;
+  if (!sel) return;
+  const noKey = (id) => (ttsConfigured[id] === false ? " (no key)" : "");
+  let html;
+  let value;
+  let title;
+  if (voiceMode === "live") {
+    const gemini = liveVoices.map((v) => `<option value="gemini:${v}">${v}</option>`).join("");
+    const tts = Object.entries(LIVE_TTS_LABELS)
+      .map(([id, label]) => `<option value="tts:${id}">${label}${noKey(id)}</option>`)
+      .join("");
+    html =
+      `<optgroup label="Gemini voices">${gemini}</optgroup>` +
+      `<optgroup label="Your TTS voice">${tts}</optgroup>`;
+    value = liveSpeaker === "gemini" ? `gemini:${liveVoice}` : `tts:${liveSpeaker}`;
+    title =
+      liveSpeaker === "gemini"
+        ? "Gemini Live voice"
+        : `Gemini Live replies voiced by ${LIVE_TTS_LABELS[liveSpeaker] || liveSpeaker}`;
+  } else {
+    html = Object.entries(CLASSIC_TTS_LABELS)
+      .map(([id, label]) => `<option value="classic:${id}">${label}</option>`)
+      .join("");
+    value = `classic:${ttsProvider || "elevenlabs"}`;
+    title = `Robot voice: ${CLASSIC_TTS_LABELS[ttsProvider] || "ElevenLabs"}`;
+  }
+  if (sel.dataset.mode !== voiceMode || sel.dataset.html !== html) {
+    sel.innerHTML = html;
+    sel.dataset.mode = voiceMode;
+    sel.dataset.html = html;
+  }
+  sel.value = value;
+  sel.title = title;
+  sel.setAttribute("aria-label", voiceMode === "live" ? "Gemini Live voice" : "Robot voice");
+  sel.hidden = false;
+}
+
+async function postTtsProvider(next) {
+  const prev = ttsProvider;
+  // Optimistic UI; revert if the hub rejects the change.
+  setTtsProviderUi(next);
+  try {
+    const res = await fetch("/tts-provider", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: next }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.provider) {
+      setTtsProviderUi(prev);
+      return;
+    }
+    setTtsProviderUi(body.provider, body.label);
+  } catch {
+    setTtsProviderUi(prev);
+  }
+}
+
+function setVoiceModeUi(data = {}) {
+  if (data.voiceMode) voiceMode = data.voiceMode === "live" ? "live" : "classic";
+  if (data.liveVoice) liveVoice = data.liveVoice;
+  if (Array.isArray(data.liveVoices) && data.liveVoices.length) liveVoices = data.liveVoices;
+  if (data.liveSpeaker) liveSpeaker = data.liveSpeaker;
+  if (data.ttsConfigured) ttsConfigured = data.ttsConfigured;
+  if (el.voiceModeSelect) {
+    el.voiceModeSelect.value = voiceMode;
+    const liveOpt = el.voiceModeSelect.querySelector('option[value="live"]');
+    if (liveOpt && data.geminiConfigured != null) {
+      liveOpt.textContent = data.geminiConfigured ? "Gemini Live" : "Gemini Live (no key)";
+    }
+  }
+  renderVoiceSelect();
+  const modeKey = `${voiceMode}|${liveSpeaker}|${liveVoice}`;
+  if (modeKey !== lastVoiceModeKey) {
+    lastVoiceModeKey = modeKey;
+    setTimeout(() => render(), 0);
+  }
+}
+let lastVoiceModeKey = "";
+
+/** The "Live · …" chip was removed (the pipeline shows live state); kept so callers stay valid. */
+function setLiveStatusUi(_status) {}
+
+function setActionsUi(actions) {
+  if (!actions) return;
+  actionsState = { ...actionsState, ...actions };
+  const on = Boolean(actionsState.allowActions);
+  if (el.actionsBtn) {
+    el.actionsBtn.classList.toggle("off", !on);
+    el.actionsBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  if (el.actionsLabel) el.actionsLabel.textContent = on ? "Actions on" : "Actions off";
+  if (el.askFirstBtn) {
+    el.askFirstBtn.hidden = !on;
+    el.askFirstBtn.classList.toggle("off", !actionsState.askBeforeRisky);
+    el.askFirstBtn.setAttribute("aria-pressed", actionsState.askBeforeRisky ? "true" : "false");
+  }
+}
+
+async function postVoiceMode(body) {
+  try {
+    const res = await fetch("/voice-mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (j.voiceMode) setVoiceModeUi(j);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function postActions(body) {
+  try {
+    const res = await fetch("/actions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (j.actions) setActionsUi(j.actions);
+  } catch {
+    /* ignore */
+  }
+}
+
 function setTtsProviderUi(provider, _label) {
   const p = String(provider || "").toLowerCase();
   // Deepgram is STT-only — legacy "deepgram" TTS maps to ElevenLabs voice.
@@ -725,24 +1140,7 @@ function setTtsProviderUi(provider, _label) {
   } else {
     ttsProvider = "elevenlabs";
   }
-  const fable = ttsProvider === "openai";
-  const fish = ttsProvider === "fish";
-  if (el.ttsProviderSelect && el.ttsProviderSelect.value !== ttsProvider) {
-    el.ttsProviderSelect.value = ttsProvider;
-  }
-  if (el.ttsProviderIco) {
-    el.ttsProviderIco.textContent = fable ? "🅕" : fish ? "🐟" : "🎙";
-  }
-  if (el.ttsProviderWrap) {
-    el.ttsProviderWrap.classList.toggle("fable", fable);
-    el.ttsProviderWrap.classList.toggle("fish", fish);
-    el.ttsProviderWrap.classList.remove("deepgram");
-    el.ttsProviderWrap.title = fable
-      ? "Robot voice: OpenAI Fable"
-      : fish
-        ? "Robot voice: Fish Audio"
-        : "Robot voice: ElevenLabs";
-  }
+  renderVoiceSelect();
   // Full refresh — voice gauge, totals pin, and turn spend all follow provider.
   render();
 }
@@ -799,6 +1197,10 @@ function applySnapshot(data) {
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
   if (data.talkMode) setTalkModeUi(data.talkMode);
+  if (data.musicDance) setMusicDanceUi(data.musicDance);
+  if (data.voiceMode) setVoiceModeUi(data);
+  if (data.actions) setActionsUi(data.actions);
+  if (data.liveStatus) setLiveStatusUi(data.liveStatus);
   if (data.ttsProvider) {
     setTtsProviderUi(data.ttsProvider, data.ttsProviderLabel);
   }
@@ -847,12 +1249,18 @@ function mergeEvent(msg) {
   const e = msg.event;
   const incomingId = (e && e.turnId) || msg.turnId || null;
   if (incomingId) {
-    const isNewTurn = incomingId !== currentTurnId;
-    currentTurnId = incomingId;
-    // New question/turn → always jump the diagram to a fresh pipeline.
-    if (isNewTurn || followLive || !selectedTurnId) {
-      selectedTurnId = incomingId;
-      followLive = true;
+    const known = turns.get(incomingId);
+    const cur = currentTurnId ? turns.get(currentTurnId) : null;
+    // Do not jump backwards when an older turn's late play/done event arrives.
+    const newerOrSame = !known || !cur || incomingId === currentTurnId || known.startedAt >= cur.startedAt;
+    if (newerOrSame) {
+      const isNewTurn = incomingId !== currentTurnId;
+      currentTurnId = incomingId;
+      // New question/turn → always jump the diagram to a fresh pipeline.
+      if (isNewTurn || followLive || !selectedTurnId) {
+        selectedTurnId = incomingId;
+        followLive = true;
+      }
     }
   }
   if (msg.ledger) ledger = msg.ledger;
@@ -954,6 +1362,9 @@ function activeTurn() {
 
 function detailPreview(id, stage) {
   const d = stage?.detail || {};
+  if (id === "brain" && d.gemini) {
+    return `${fmtInt(d.gemini.total_tokens)} tok · ${fmtUsd(d.gemini.usd)}`;
+  }
   if (id === "brain" && d.chatgpt) {
     const c = d.chatgpt;
     return `${fmtInt(c.total_tokens)} tok · ${fmtUsd(c.usd)}`;
@@ -1041,14 +1452,17 @@ function connectorClass(st, next) {
 function visibleStageIds(turn) {
   const stages = turn.stages || {};
   const source = turnSource(turn);
-  const core =
-    source === "cursor"
+  const live = isLiveTurn(turn);
+  const core = live
+    ? LIVE_CORE.filter((id) => id !== "tts" || activeVoice() !== "gemini")
+    : source === "cursor"
       ? CURSOR_CORE
       : source === "speak"
         ? SPEAK_CORE
         : JARVIS_CORE;
   const ids = [];
   for (const id of STAGE_ORDER) {
+    if (live && !core.includes(id) && !stages[id]) continue;
     if (stages[id] || core.includes(id)) {
       if (id === "error" && !stages.error) continue;
       if (OPTIONAL.has(id) && !stages[id]) continue;
@@ -1078,13 +1492,15 @@ function ensureStageHud(card) {
   card.prepend(hud);
 }
 
-/** Stage id with the highest finished ms this turn (null if none timed yet).
- *  Skip `play` — that clocks spoken clip length, not processing latency. */
+/** Stages that time the user talking or the robot speaking, not processing. */
+const NON_LATENCY_STAGES = new Set(["listening", "play"]);
+
+/** Stage id with the highest finished processing ms this turn (null if none timed yet). */
 function longestStageId(stages, ids) {
   let bestId = null;
   let bestMs = -1;
   for (const id of ids) {
-    if (id === "play") continue;
+    if (NON_LATENCY_STAGES.has(id)) continue;
     const ms = Number(stages?.[id]?.ms);
     if (!Number.isFinite(ms) || ms < 0) continue;
     if (ms > bestMs) {
@@ -1099,7 +1515,7 @@ function patchStageCard(card, id, st, { longest = false } = {}) {
   const status = st.status || "pending";
   card.className = `stage ${status}${longest ? " longest" : ""}`;
   card.dataset.stageId = id;
-  if (longest) card.title = "Longest processing stage (excludes play / speech length)";
+  if (longest) card.title = "Longest processing stage (excludes listening and playback)";
   else card.removeAttribute("title");
   ensureStageHud(card);
   const ico = card.querySelector(".stage-ico");
@@ -1343,7 +1759,8 @@ function fmtCompact(n) {
 function renderGauges(turn) {
   let totalMs = 0;
   if (turn?.stages) {
-    for (const st of Object.values(turn.stages)) {
+    for (const [id, st] of Object.entries(turn.stages)) {
+      if (NON_LATENCY_STAGES.has(id)) continue;
       if (st?.ms != null) totalMs += Number(st.ms) || 0;
     }
   }
@@ -1354,9 +1771,10 @@ function renderGauges(turn) {
     totalMs ? `${Math.round(totalMs)}ms` : "—"
   );
 
-  const tok =
-    turn?.spend?.chatgpt?.total_tokens ??
-    ledger?.today?.chatgpt?.total_tokens;
+  const brainKey = liveView(turn) ? "gemini" : "chatgpt";
+  const brainName = brainKey === "gemini" ? "Gemini Live" : "ChatGPT";
+  if (el.gaugeTokensCap) el.gaugeTokensCap.textContent = brainKey === "gemini" ? "Gemini tok" : "GPT tok";
+  const tok = ledger?.today?.[brainKey]?.total_tokens ?? turn?.spend?.[brainKey]?.total_tokens;
   // OpenAI has no prepaid "tokens left" wallet on a normal API key (unlike
   // ElevenLabs). The number is today's real usage from chat `usage` totals;
   // the ring is vs a soft daily budget (hub OPENAI_DAILY_TOKEN_BUDGET).
@@ -1372,18 +1790,198 @@ function renderGauges(turn) {
   );
   const tokGauge = document.querySelector('.gauge[data-gauge="tokens"]');
   if (tokGauge) {
+    tokGauge.dataset.brain = brainKey;
     tokGauge.title =
       tokN != null
-        ? `ChatGPT today · ${fmtInt(tokN)} tokens (API usage) · ring vs ${fmtCompact(tokCap)} daily budget`
-        : `ChatGPT tokens today · ring vs ${fmtCompact(tokCap)} daily budget`;
+        ? `${brainName} today · ${fmtInt(tokN)} tokens (API usage) · ring vs ${fmtCompact(tokCap)} daily budget`
+        : `${brainName} tokens today · ring vs ${fmtCompact(tokCap)} daily budget`;
   }
 
   // Voice gauge follows active TTS voice (EL quota / Fable today).
   // ChatGPT tokens stay on the middle gauge. Deepgram is STT-only.
   renderVoiceGauge(turn);
+  renderPulseDetail(turn, { totalMs, tokN, tokCap, brainKey });
+}
+
+const PULSE_STAGE_COLORS = [
+  "#38bdf8",
+  "#a78bfa",
+  "#5ef0ff",
+  "#fb923c",
+  "#2dd4bf",
+  "#f472b6",
+  "#facc15",
+  "#4ade80",
+  "#818cf8",
+  "#f87171",
+];
+
+function pulseBarRow(label, frac, value, { color, cls = "", note = "" } = {}) {
+  const w = (Math.max(0, Math.min(1, frac)) * 100).toFixed(2);
+  const style = color ? `background:${color};box-shadow:0 0 8px ${color}66;` : "";
+  return (
+    `<div class="pd-row ${cls}">` +
+    `<span class="pd-label">${color ? `<i class="pd-dot" style="background:${color}"></i>` : ""}${escapeHtml(label)}</span>` +
+    `<span class="pd-track"><i class="pd-fill" style="width:${w}%;${style}"></i></span>` +
+    `<span class="pd-val">${escapeHtml(value)}</span>` +
+    (note ? `<span class="pd-note">${escapeHtml(note)}</span>` : "") +
+    `</div>`
+  );
+}
+
+function pulseMeter(frac, label) {
+  const p = Math.max(0, Math.min(1, frac));
+  const hot = p > 0.85 ? " hot" : p > 0.6 ? " warm" : "";
+  return (
+    `<div class="pd-meter${hot}"><i style="width:${(p * 100).toFixed(2)}%"></i></div>` +
+    `<div class="pd-meter-cap">${escapeHtml(label)}</div>`
+  );
+}
+
+/** Zoomed Pipeline pulse: break each ring into a readable graphical breakdown. */
+function renderPulseDetail(turn, { totalMs, tokN, tokCap, brainKey = "chatgpt" }) {
+  if (!el.pulseDetail) return;
+
+  // Latency: per-stage stacked bar + rows.
+  const stageRows = turn?.stages
+    ? visibleStageIds(turn)
+        .map((id) => ({ id, st: turn.stages[id] }))
+        .filter(
+          (r) =>
+            !NON_LATENCY_STAGES.has(r.id) && r.st && r.st.ms != null && Number(r.st.ms) > 0
+        )
+    : [];
+  const maxStage = Math.max(1, ...stageRows.map((r) => Number(r.st.ms)));
+  const sumStage = stageRows.reduce((s, r) => s + Number(r.st.ms), 0);
+  const stack = stageRows
+    .map((r, i) => {
+      const c = PULSE_STAGE_COLORS[i % PULSE_STAGE_COLORS.length];
+      const w = ((Number(r.st.ms) / Math.max(sumStage, 1)) * 100).toFixed(2);
+      return `<i style="width:${w}%;background:${c}" title="${escapeHtml(`${stageLabel(r.id, r.st)} ${fmtDuration(r.st.ms)}`)}"></i>`;
+    })
+    .join("");
+  const latency =
+    `<div class="pd-panel">` +
+    `<div class="pd-head"><span class="qa-label">Latency</span><strong>${totalMs ? fmtDuration(totalMs) : "—"}</strong></div>` +
+    pulseMeter(totalMs / 8000, `${totalMs ? Math.round((totalMs / 8000) * 100) : 0}% of 8s ring budget`) +
+    `<div class="pd-stack">${stack || '<i class="empty" style="width:100%"></i>'}</div>` +
+    `<div class="pd-rows">` +
+    (stageRows.length
+      ? stageRows
+          .map((r, i) =>
+            pulseBarRow(stageLabel(r.id, r.st), Number(r.st.ms) / maxStage, fmtDuration(r.st.ms), {
+              color: PULSE_STAGE_COLORS[i % PULSE_STAGE_COLORS.length],
+              note: `${Math.round((Number(r.st.ms) / Math.max(sumStage, 1)) * 100)}%`,
+            })
+          )
+          .join("")
+      : `<p class="pd-empty">No timed stages yet</p>`) +
+    `</div></div>`;
+
+  // Brain tokens (ChatGPT or Gemini Live): today vs budget, this turn in/out split.
+  const brainShort = brainKey === "gemini" ? "Gemini" : "GPT";
+  const cg = turn?.spend?.[brainKey];
+  const inTok = Number(cg?.prompt_tokens) || 0;
+  const outTok = Number(cg?.completion_tokens) || 0;
+  const turnTok = inTok + outTok || Number(cg?.total_tokens) || 0;
+  const todayCg = ledger?.today?.[brainKey] || {};
+  const weekCg = ledger?.week?.[brainKey] || {};
+  const weekTok = Number(weekCg.total_tokens) || 0;
+  const tokMax = Math.max(1, turnTok, Number(todayCg.total_tokens) || 0, weekTok);
+  const splitIn = turnTok > 0 ? (inTok / turnTok) * 100 : 0;
+  const gpt =
+    `<div class="pd-panel">` +
+    `<div class="pd-head"><span class="qa-label">${brainShort} tokens · today</span><strong>${tokN != null ? fmtInt(tokN) : "—"}</strong></div>` +
+    pulseMeter((tokN || 0) / tokCap, `${tokN ? ((tokN / tokCap) * 100).toFixed(1) : 0}% of ${fmtCompact(tokCap)} daily budget`) +
+    `<div class="pd-sub qa-label">This turn${cg?.model ? ` · ${escapeHtml(cg.model)}` : ""}</div>` +
+    (turnTok > 0
+      ? `<div class="pd-split"><i class="in" style="width:${splitIn.toFixed(2)}%"></i><i class="out" style="width:${(100 - splitIn).toFixed(2)}%"></i></div>` +
+        `<div class="pd-split-legend"><span><i class="in"></i>In ${fmtInt(inTok)}</span><span><i class="out"></i>Out ${fmtInt(outTok)}</span><span>${fmtUsd(cg?.usd || 0)}</span></div>`
+      : `<p class="pd-empty">No ${brainShort} call this turn</p>`) +
+    `<div class="pd-rows">` +
+    pulseBarRow("This turn", turnTok / tokMax, fmtCompact(turnTok), { color: "#7dd3fc" }) +
+    pulseBarRow("Today", (Number(todayCg.total_tokens) || 0) / tokMax, fmtCompact(todayCg.total_tokens || 0), {
+      color: "#38bdf8",
+      note: fmtUsd(todayCg.usd || 0),
+    }) +
+    pulseBarRow("7 days", weekTok / tokMax, fmtCompact(weekTok), {
+      color: "#0ea5e9",
+      note: fmtUsd(weekCg.usd || 0),
+    }) +
+    `</div></div>`;
+
+  // Voice: active provider quota / usage + per-provider chars today.
+  const provider = activeVoice();
+  const t = ledger?.today || {};
+  const elChars = Number(t.elevenlabs?.characters) || 0;
+  const fishChars = Number(t.fish_tts?.characters) || 0;
+  const oaiChars = Number(t.openai_tts?.characters) || 0;
+  const dgChars = Number(t.deepgram_tts?.characters) || 0;
+  const sttSec = Number(t.deepgram_stt?.duration_sec) || 0;
+  const charMax = Math.max(1, elChars, fishChars, oaiChars, dgChars);
+  const q = elevenlabsQuota;
+  let voiceHead;
+  let voiceMeter;
+  if (provider === "gemini") {
+    const g = t.gemini || {};
+    const outTok = Number(g.completion_tokens) || 0;
+    voiceHead = `${fmtCompact(outTok)} tok`;
+    voiceMeter = pulseMeter(outTok / GEMINI_VOICE_SOFT_DAILY, `Gemini audio out today · ${fmtUsd(g.usd || 0)} total Live`);
+  } else if (provider === "elevenlabs" && q?.ok && q.character_limit > 0) {
+    const left = Number(q.character_remaining) || 0;
+    const limit = Number(q.character_limit) || 1;
+    voiceHead = `${fmtCompact(left)} left`;
+    voiceMeter = pulseMeter(1 - left / limit, `${fmtInt(limit - left)} / ${fmtInt(limit)} used${q.tier ? ` · ${q.tier}` : ""}`);
+  } else {
+    const chars = provider === "fish" ? fishChars : provider === "openai" ? oaiChars : elChars;
+    const cap = VOICE_SOFT_DAILY[provider] || 10_000;
+    voiceHead = `${fmtInt(chars)} chars`;
+    voiceMeter = pulseMeter(chars / cap, `${Math.round((chars / cap) * 100)}% of ${fmtCompact(cap)} soft daily cap`);
+  }
+  const providerName =
+    provider === "gemini"
+      ? `Gemini · ${liveVoice}`
+      : provider === "fish"
+        ? "Fish Audio"
+        : provider === "openai"
+          ? "OpenAI Fable"
+          : "ElevenLabs";
+  const voice =
+    `<div class="pd-panel">` +
+    `<div class="pd-head"><span class="qa-label">Voice · ${providerName}</span><strong>${voiceHead}</strong></div>` +
+    voiceMeter +
+    `<div class="pd-sub qa-label">Characters today</div>` +
+    `<div class="pd-rows">` +
+    pulseBarRow("ElevenLabs", elChars / charMax, fmtInt(elChars), {
+      color: "#5ef0ff",
+      cls: provider === "elevenlabs" ? "active" : "",
+      note: `~${fmtUsd(estimateElevenUsd(t.elevenlabs))}`,
+    }) +
+    pulseBarRow("Fish Audio", fishChars / charMax, fmtInt(fishChars), {
+      color: "#2dd4bf",
+      cls: provider === "fish" ? "active" : "",
+      note: `~${fmtUsd(estimateFishTtsUsd(t.fish_tts))}`,
+    }) +
+    pulseBarRow("OpenAI TTS", oaiChars / charMax, fmtInt(oaiChars), {
+      color: "#fb923c",
+      cls: provider === "openai" ? "active" : "",
+      note: `~${fmtUsd(estimateOpenAiTtsUsd(t.openai_tts))}`,
+    }) +
+    pulseBarRow("Deepgram TTS", dgChars / charMax, fmtInt(dgChars), {
+      color: "#a78bfa",
+      note: `~${fmtUsd(estimateDeepgramTtsUsd(t.deepgram_tts))}`,
+    }) +
+    `</div>` +
+    `<div class="pd-foot">Deepgram STT today · <strong>${sttSec.toFixed(1)}s</strong> · ~${fmtUsd(estimateDeepgramSttUsd(t.deepgram_stt))}</div>` +
+    `</div>`;
+
+  el.pulseDetail.innerHTML = latency + gpt + voice;
 }
 
 /** Soft daily char budgets for ring fill when the provider has no live quota API. */
+/** Soft daily Gemini audio-out token budget for the voice ring (native Live voice). */
+const GEMINI_VOICE_SOFT_DAILY = 100_000;
+
 const VOICE_SOFT_DAILY = {
   openai: 30_000,
   fish: 30_000,
@@ -1400,7 +1998,23 @@ function setVoiceGaugeMeta(provider, caption, title) {
 }
 
 function renderVoiceGauge(turn) {
-  const provider = ttsProvider || "elevenlabs";
+  const provider = activeVoice();
+
+  if (provider === "gemini") {
+    const g = ledger?.today?.gemini || turn?.spend?.gemini || {};
+    const outTok = Number(g.completion_tokens) || 0;
+    setGauge(
+      "credits",
+      outTok > 0 ? Math.min(1, outTok / GEMINI_VOICE_SOFT_DAILY) : 0,
+      outTok > 0 ? fmtCompact(outTok) : "0"
+    );
+    setVoiceGaugeMeta(
+      "gemini",
+      liveVoice || "Gemini",
+      `Gemini Live voice ${liveVoice} · ${fmtInt(outTok)} audio-out tokens today · ${fmtUsd(g.usd || 0)} Live spend today`
+    );
+    return;
+  }
 
   if (provider === "openai") {
     const bucket = ledger?.today?.openai_tts || turn?.spend?.openai_tts || {};
@@ -1654,6 +2268,8 @@ scheduleHeroResize();
 function formatBucketHtml(bucket) {
   if (!bucket) return "—";
   const cg = bucket.chatgpt || {};
+  const gem = bucket.gemini || {};
+  const voice = activeVoice();
   const elb = bucket.elevenlabs || {};
   const oai = bucket.openai_tts || {};
   const fish = bucket.fish_tts || {};
@@ -1668,19 +2284,27 @@ function formatBucketHtml(bucket) {
   const oaiChars = Number(oai.characters) || 0;
   const oaiUsd = estimateOpenAiTtsUsd(oai);
   const showFish =
-    fishChars > 0 || fishUsd > 0 || ttsProvider === "fish" || (Number(fish.calls) || 0) > 0;
+    fishChars > 0 || fishUsd > 0 || voice === "fish" || (Number(fish.calls) || 0) > 0;
   const showOai =
-    oaiChars > 0 || oaiUsd > 0 || ttsProvider === "openai" || (Number(oai.calls) || 0) > 0;
+    oaiChars > 0 || oaiUsd > 0 || voice === "openai" || (Number(oai.calls) || 0) > 0;
   const rows = [];
-  rows.push(
-    `<div class="spend-row"><strong>ChatGPT</strong> ${fmtInt(cg.total_tokens || 0)} tok · ${fmtUsd(cg.usd || 0)}</div>`
-  );
+  const gptRow = `<div class="spend-row"><strong>ChatGPT</strong> ${fmtInt(cg.total_tokens || 0)} tok · ${fmtUsd(cg.usd || 0)}</div>`;
+  const gemRow = `<div class="spend-row${voiceMode === "live" ? " active-tts" : ""}"><strong>Gemini Live</strong> ${fmtInt(gem.total_tokens || 0)} tok · ${fmtUsd(gem.usd || 0)}</div>`;
+  const showGem = voiceMode === "live" || (Number(gem.total_tokens) || 0) > 0;
+  if (voiceMode === "live") {
+    rows.push(gemRow, gptRow);
+  } else {
+    rows.push(gptRow);
+    if (showGem) rows.push(gemRow);
+  }
   // Active voice first so Fish/Fable are not clipped under the totals card fold.
-  if (ttsProvider === "fish") {
+  if (voice === "gemini") {
+    // Native Gemini voice is billed inside the Gemini Live row.
+  } else if (voice === "fish") {
     rows.push(
       `<div class="spend-row active-tts"><strong>Fish Audio</strong> ${fmtInt(fishChars)} chars · ~${fmtUsd(fishUsd)}</div>`
     );
-  } else if (ttsProvider === "openai") {
+  } else if (voice === "openai") {
     rows.push(
       `<div class="spend-row active-tts"><strong>OpenAI TTS</strong> ${fmtInt(oaiChars)} chars · ~${fmtUsd(oaiUsd)}</div>`
     );
@@ -1692,22 +2316,146 @@ function formatBucketHtml(bucket) {
   rows.push(
     `<div class="spend-row"><strong>Deepgram</strong> STT ${dgSttSec.toFixed(1)}s · TTS ${fmtInt(dgTts.characters || 0)} ch · ~${fmtUsd(dgUsd)}</div>`
   );
-  if (ttsProvider !== "elevenlabs") {
+  if (voice !== "elevenlabs") {
     rows.push(
       `<div class="spend-row"><strong>ElevenLabs</strong> ${fmtInt(elb.characters || 0)} chars · ${fmtInt(elb.character_cost || 0)} cr · ~${fmtUsd(estimateElevenUsd(elb))}</div>`
     );
   }
-  if (showFish && ttsProvider !== "fish") {
+  if (showFish && voice !== "fish") {
     rows.push(
       `<div class="spend-row"><strong>Fish Audio</strong> ${fmtInt(fishChars)} chars · ~${fmtUsd(fishUsd)}</div>`
     );
   }
-  if (showOai && ttsProvider !== "openai") {
+  if (showOai && voice !== "openai") {
     rows.push(
       `<div class="spend-row"><strong>OpenAI TTS</strong> ${fmtInt(oaiChars)} chars · ~${fmtUsd(oaiUsd)}</div>`
     );
   }
   return rows.join("");
+}
+
+function bucketProviderParts(bucket) {
+  const b = bucket || {};
+  const cg = b.chatgpt || {};
+  const gem = b.gemini || {};
+  const elb = b.elevenlabs || {};
+  const dgStt = b.deepgram_stt || {};
+  const dgTts = b.deepgram_tts || {};
+  return [
+    {
+      cls: "gpt",
+      label: "ChatGPT",
+      usd: Number(cg.usd) || 0,
+      note: `${fmtInt(cg.total_tokens || 0)} tok`,
+    },
+    {
+      cls: "gem",
+      label: "Gemini Live",
+      usd: Number(gem.usd) || 0,
+      note: `${fmtInt(gem.total_tokens || 0)} tok`,
+    },
+    {
+      cls: "el",
+      label: "ElevenLabs",
+      usd: estimateElevenUsd(elb),
+      note: `${fmtInt(elb.characters || 0)} chars`,
+    },
+    {
+      cls: "dg",
+      label: "Deepgram",
+      usd: estimateDeepgramSttUsd(dgStt) + estimateDeepgramTtsUsd(dgTts),
+      note: `STT ${(Number(dgStt.duration_sec) || 0).toFixed(1)}s`,
+    },
+    {
+      cls: "oai",
+      label: "OpenAI TTS",
+      usd: estimateOpenAiTtsUsd(b.openai_tts),
+      note: `${fmtInt(b.openai_tts?.characters || 0)} chars`,
+    },
+    {
+      cls: "fish",
+      label: "Fish Audio",
+      usd: estimateFishTtsUsd(b.fish_tts),
+      note: `${fmtInt(b.fish_tts?.characters || 0)} chars`,
+    },
+  ];
+}
+
+/** Stacked share bar + per-provider bars (shown only when the card is zoomed). */
+function formatBucketBarsHtml(bucket) {
+  if (!bucket) return "";
+  const parts = bucketProviderParts(bucket);
+  const total = parts.reduce((s, p) => s + p.usd, 0);
+  const max = Math.max(0.000001, ...parts.map((p) => p.usd));
+  const stack = parts
+    .filter((p) => p.usd > 0)
+    .map(
+      (p) =>
+        `<i class="sb-seg sb-${p.cls}" style="width:${((p.usd / Math.max(total, 1e-9)) * 100).toFixed(2)}%" title="${escapeHtml(`${p.label} ${fmtUsd(p.usd)}`)}"></i>`
+    )
+    .join("");
+  const rows = parts
+    .map((p) => {
+      const pct = total > 0 ? Math.round((p.usd / total) * 100) : 0;
+      return (
+        `<div class="sb-row${p.usd > 0 ? "" : " zero"}">` +
+        `<span class="sb-label"><i class="sb-dot sb-${p.cls}"></i>${p.label}</span>` +
+        `<span class="sb-track"><i class="sb-fill sb-${p.cls}" style="width:${((p.usd / max) * 100).toFixed(2)}%"></i></span>` +
+        `<span class="sb-val">${fmtUsd(p.usd)}</span>` +
+        `<span class="sb-note">${pct}% · ${escapeHtml(p.note)}</span>` +
+        `</div>`
+      );
+    })
+    .join("");
+  return (
+    `<div class="sb-total"><span class="qa-label">Total</span><strong>${fmtUsd(total)}</strong></div>` +
+    `<div class="sb-stack">${stack || '<i class="sb-seg sb-empty" style="width:100%"></i>'}</div>` +
+    `<div class="sb-rows">${rows}</div>`
+  );
+}
+
+/** Last 7 daily totals (the days summed into the week bucket), newest first. */
+function formatWeekDaysHtml(history) {
+  const days = Array.isArray(history) ? history.slice(-7) : [];
+  if (!days.length) return "";
+  const sum = days.reduce((s, d) => s + (Number(d.totalUsd) || 0), 0);
+  const max = Math.max(0.000001, ...days.map((d) => Number(d.totalUsd) || 0));
+  const rows = days
+    .slice()
+    .reverse()
+    .map((d) => {
+      const v = Number(d.totalUsd) || 0;
+      const p = dayPartsUsd(d);
+      const segs = [
+        ["gpt", p.gpt],
+        ["gem", p.gem],
+        ["el", p.elu],
+        ["dg", p.dg],
+        ["oai", p.oai],
+        ["fish", p.fish],
+      ]
+        .filter(([, x]) => x > 0)
+        .map(
+          ([cls, x]) =>
+            `<i class="sb-seg sb-${cls}" style="width:${((x / max) * 100).toFixed(2)}%"></i>`
+        )
+        .join("");
+      return (
+        `<div class="sb-row sb-day${v > 0 ? "" : " zero"}">` +
+        `<span class="sb-label">${escapeHtml(d.label || d.day)}</span>` +
+        `<span class="sb-track sb-daytrack">${segs}</span>` +
+        `<span class="sb-val">${fmtUsd(v)}</span>` +
+        `<span class="sb-note">${sum > 0 ? Math.round((v / sum) * 100) : 0}% of week</span>` +
+        `</div>`
+      );
+    })
+    .join("");
+  const range = `${days[0].label || days[0].day} – ${days[days.length - 1].label || days[days.length - 1].day}`;
+  return (
+    `<div class="sb-days-head"><span class="qa-label">By day · ${escapeHtml(range)}</span>` +
+    `<strong>Σ ${fmtUsd(sum)}</strong></div>` +
+    `<div class="sb-rows">${rows}</div>`
+  );
 }
 
 function renderTotals() {
@@ -1716,11 +2464,18 @@ function renderTotals() {
     el.totalsToday.textContent = "—";
     el.totalsWeek.textContent = "—";
     el.spendLog.textContent = "—";
+    if (el.totalsTodayBars) el.totalsTodayBars.innerHTML = "";
+    if (el.totalsWeekBars) el.totalsWeekBars.innerHTML = "";
     return;
   }
   el.totalsToday.innerHTML = formatBucketHtml(ledger.today);
   el.totalsWeek.innerHTML = formatBucketHtml(ledger.week);
-  const entries = Array.isArray(ledger.entries) ? ledger.entries.slice(0, 8) : [];
+  if (el.totalsTodayBars) el.totalsTodayBars.innerHTML = formatBucketBarsHtml(ledger.today);
+  if (el.totalsWeekBars) {
+    el.totalsWeekBars.innerHTML =
+      formatBucketBarsHtml(ledger.week) + formatWeekDaysHtml(ledger.history);
+  }
+  const entries = Array.isArray(ledger.entries) ? ledger.entries.slice(0, 40) : [];
   if (!entries.length) {
     el.spendLog.textContent = "No spend recorded yet.";
   } else {
@@ -1730,6 +2485,7 @@ function renderTotals() {
         const src = escapeHtml(e.source || "?");
         const bits = [];
         if (e.chatgpt) bits.push(`${fmtInt(e.chatgpt.total_tokens)} tok ${fmtUsd(e.chatgpt.usd)}`);
+        if (e.gemini) bits.push(`Gemini ${fmtInt(e.gemini.total_tokens)} tok ${fmtUsd(e.gemini.usd)}`);
         if (e.elevenlabs) {
           bits.push(
             `${fmtInt(e.elevenlabs.characters)} chars / ${fmtInt(e.elevenlabs.character_cost)} cr · ~${fmtUsd(estimateElevenUsd(e.elevenlabs))}`
@@ -1766,23 +2522,25 @@ function renderTotals() {
 function renderSpend(turn) {
   if (!el.spendChatgpt || !el.spendEleven) return;
   const spend = turn?.spend || emptySpend();
-  const cg = spend.chatgpt;
+  const useGem = Boolean(spend.gemini) || (!spend.chatgpt && liveView(turn));
+  const cg = useGem ? spend.gemini : spend.chatgpt;
+  const brainName = useGem ? "Gemini Live" : "ChatGPT";
   if (cg) {
     el.spendChatgpt.innerHTML =
-      `<strong>ChatGPT</strong> ${fmtInt(cg.total_tokens)} tokens` +
+      `<strong>${brainName}</strong> ${fmtInt(cg.total_tokens)} tokens` +
       ` (in ${fmtInt(cg.prompt_tokens)} / out ${fmtInt(cg.completion_tokens)})` +
       ` · ${fmtUsd(cg.usd)}` +
       (cg.model ? ` · ${escapeHtml(cg.model)}` : "");
   } else {
-    el.spendChatgpt.textContent = "ChatGPT —";
+    el.spendChatgpt.textContent = `${brainName} —`;
   }
 
-  const prefer =
-    ttsProvider === "openai"
-      ? "openai"
-      : ttsProvider === "fish"
-        ? "fish"
-        : "elevenlabs";
+  const voice = liveView(turn) && voiceMode === "live" ? activeVoice() : ttsProvider || "elevenlabs";
+  if (voice === "gemini") {
+    el.spendEleven.innerHTML = `<strong>Gemini voice</strong> ${escapeHtml(liveVoice)} · billed in Gemini Live`;
+    return;
+  }
+  const prefer = voice === "openai" ? "openai" : voice === "fish" ? "fish" : "elevenlabs";
   const elSpend = spend.elevenlabs;
   const oaiSpend = spend.openai_tts;
   const fishSpend = spend.fish_tts;
@@ -1835,8 +2593,12 @@ function renderLog() {
     const row = document.createElement("div");
     row.className = "row";
     const time = new Date(e.t).toLocaleTimeString();
-    const det = e.detail ? JSON.stringify(e.detail).slice(0, 120) : "";
-    row.innerHTML = `<strong>${time}</strong> ${e.stage}:${e.status} ${det}`;
+    const detJson = e.detail ? JSON.stringify(e.detail) : "";
+    const detShort = escapeHtml(detJson.slice(0, 120));
+    const detFull = escapeHtml(detJson.slice(0, 800));
+    row.innerHTML =
+      `<strong>${time}</strong> <span class="log-ev">${escapeHtml(`${e.stage}:${e.status}`)}</span> ` +
+      `<span class="log-det-short">${detShort}</span><span class="log-det-full">${detFull}</span>`;
     el.log.appendChild(row);
   }
 }
@@ -1855,7 +2617,7 @@ function todaySpendTotalUsd() {
   }
   const today = ledger?.today;
   if (!today) return 0;
-  const cg = Number(today.chatgpt?.usd) || 0;
+  const cg = (Number(today.chatgpt?.usd) || 0) + (Number(today.gemini?.usd) || 0);
   const el = estimateElevenUsd(today.elevenlabs || {});
   const oai = estimateOpenAiTtsUsd(today.openai_tts || {});
   const fish = estimateFishTtsUsd(today.fish_tts || {});
@@ -1921,6 +2683,7 @@ function dayTtsUsd(d) {
 function dayPartsUsd(d) {
   return {
     gpt: Math.max(0, Number(d?.chatgptUsd) || 0),
+    gem: Math.max(0, Number(d?.geminiUsd) || 0),
     elu: Math.max(0, Number(d?.elevenUsd) || 0),
     fish: Math.max(0, Number(d?.fishTtsUsd) || 0),
     oai: Math.max(0, Number(d?.openaiTtsUsd) || 0),
@@ -1959,12 +2722,13 @@ function renderSpendGraph() {
         (s, d) => s + (Number(d.chatgptUsd) || 0),
         0
       );
+      const gemSum = series.reduce((s, d) => s + (Number(d.geminiUsd) || 0), 0);
       const ttsSum = series.reduce((s, d) => s + dayTtsUsd(d), 0);
       const allSum = series.reduce((s, d) => s + (Number(d.totalUsd) || 0), 0);
       el.spendGraphTotals.textContent =
-        `GPT ${fmtUsd(gptSum)} · TTS ${fmtUsd(ttsSum)} · Σ ${fmtUsd(allSum)}`;
+        `GPT ${fmtUsd(gptSum)}${gemSum > 0 ? ` · Gemini ${fmtUsd(gemSum)}` : ""} · TTS ${fmtUsd(ttsSum)} · Σ ${fmtUsd(allSum)}`;
       el.spendGraphTotals.title =
-        `Last ${series.length} days · ChatGPT ${fmtUsd(gptSum)} · ` +
+        `Last ${series.length} days · ChatGPT ${fmtUsd(gptSum)} · Gemini Live ${fmtUsd(gemSum)} · ` +
         `TTS (ElevenLabs + Fish + OpenAI + Deepgram) ${fmtUsd(ttsSum)} · ` +
         `all ${fmtUsd(allSum)}`;
     }
@@ -1980,7 +2744,7 @@ function renderSpendGraph() {
     0.0001,
     ...series.map((d) => {
       const p = dayPartsUsd(d);
-      return Math.max(p.total, p.gpt, p.elu, p.fish, p.oai, p.dg);
+      return Math.max(p.total, p.gpt, p.gem, p.elu, p.fish, p.oai, p.dg);
     })
   );
   const n = series.length;
@@ -1994,18 +2758,19 @@ function renderSpendGraph() {
 
   series.forEach((d, i) => {
     const x = padL + i * (barW + gap);
-    const { gpt, elu, fish, oai, dg, total } = dayPartsUsd(d);
+    const { gpt, gem, elu, fish, oai, dg, total } = dayPartsUsd(d);
     const raw = [
       { cls: "sg-el", v: elu },
       { cls: "sg-oai", v: oai },
       { cls: "sg-fish", v: fish },
       { cls: "sg-dg", v: dg },
       { cls: "sg-gpt", v: gpt },
+      { cls: "sg-gem", v: gem },
     ];
     const active = raw.filter((s) => s.v > 0);
     const title =
       `${d.label || d.day}: total ${fmtUsd(total)}` +
-      ` · GPT ${fmtUsd(gpt)} · TTS ${fmtUsd(dayTtsUsd(d))}` +
+      ` · GPT ${fmtUsd(gpt)}${gem > 0 ? ` · Gemini ${fmtUsd(gem)}` : ""} · TTS ${fmtUsd(dayTtsUsd(d))}` +
       ` (EL ${fmtUsd(elu)} · Fish ${fmtUsd(fish)} · OAI ${fmtUsd(oai)} · DG ${fmtUsd(dg)})`;
 
     if (!active.length) {
@@ -2075,6 +2840,7 @@ function renderSpendGraph() {
 function formatTurnCost(turn) {
   const spend = turn?.spend || emptySpend();
   const cg = spend.chatgpt;
+  const gem = spend.gemini;
   const elb = spend.elevenlabs;
   const oai = spend.openai_tts;
   const fish = spend.fish_tts;
@@ -2083,6 +2849,7 @@ function formatTurnCost(turn) {
   const detail = [];
   const tip = [];
   const cgUsd = cg ? Number(cg.usd) || 0 : 0;
+  const gemUsd = gem ? Number(gem.usd) || 0 : 0;
   const elUsd = elb ? estimateElevenUsd(elb) : 0;
   const oaiUsd = oai ? estimateOpenAiTtsUsd(oai) : 0;
   const fishUsd = fish ? estimateFishTtsUsd(fish) : 0;
@@ -2090,9 +2857,9 @@ function formatTurnCost(turn) {
   const dgSttUsd = dgStt ? estimateDeepgramSttUsd(dgStt) : 0;
   const totalUsd =
     Math.round(
-      (cgUsd + elUsd + oaiUsd + fishUsd + dgUsd + dgSttUsd) * 1e6
+      (cgUsd + gemUsd + elUsd + oaiUsd + fishUsd + dgUsd + dgSttUsd) * 1e6
     ) / 1e6;
-  const hasSpend = !!(cg || elb || oai || fish || dg || dgStt);
+  const hasSpend = !!(cg || gem || elb || oai || fish || dg || dgStt);
 
   if (cg) {
     const tok = Number(cg.total_tokens) || 0;
@@ -2102,6 +2869,16 @@ function formatTurnCost(turn) {
         ` (in ${fmtInt(cg.prompt_tokens)} / out ${fmtInt(cg.completion_tokens)})` +
         ` · ${fmtUsd(cgUsd)}` +
         (cg.model ? ` · ${cg.model}` : "")
+    );
+  }
+  if (gem) {
+    const tok = Number(gem.total_tokens) || 0;
+    detail.push(`Gemini ${fmtInt(tok)} tok · ${fmtUsd(gemUsd)}`);
+    tip.push(
+      `Gemini Live ${fmtInt(tok)} tokens` +
+        ` (in ${fmtInt(gem.prompt_tokens)} / out ${fmtInt(gem.completion_tokens)})` +
+        ` · ${fmtUsd(gemUsd)}` +
+        (gem.model ? ` · ${gem.model}` : "")
     );
   }
   if (dgStt) {
@@ -2145,6 +2922,7 @@ function formatTurnCost(turn) {
   if (hasSpend) {
     const parts = [
       cg ? `ChatGPT ${fmtUsd(cgUsd)}` : null,
+      gem ? `Gemini ${fmtUsd(gemUsd)}` : null,
       dgStt ? `DG STT ~${fmtUsd(dgSttUsd)}` : null,
       dg ? `DG TTS ~${fmtUsd(dgUsd)}` : null,
       elb ? `ElevenLabs ~${fmtUsd(elUsd)}` : null,
@@ -2201,13 +2979,14 @@ function renderStrip() {
   }
   if (el.historyTotal) {
     const cg = Number(ledger?.today?.chatgpt?.usd) || 0;
+    const gem = Number(ledger?.today?.gemini?.usd) || 0;
     const elu = estimateElevenUsd(ledger?.today?.elevenlabs || {});
     const oai = estimateOpenAiTtsUsd(ledger?.today?.openai_tts || {});
     const fish = estimateFishTtsUsd(ledger?.today?.fish_tts || {});
     const dgTts = estimateDeepgramTtsUsd(ledger?.today?.deepgram_tts || {});
     const dgStt = estimateDeepgramSttUsd(ledger?.today?.deepgram_stt || {});
     el.historyTotal.title = hasToday
-      ? `Today ${fmtUsd(todayUsd)} · ChatGPT ${fmtUsd(cg)} + DG STT ~${fmtUsd(dgStt)} + DG TTS ~${fmtUsd(dgTts)} + ElevenLabs ~${fmtUsd(elu)} + Fish ~${fmtUsd(fish)} + OpenAI TTS ~${fmtUsd(oai)} (resets daily; graph keeps history)`
+      ? `Today ${fmtUsd(todayUsd)} · ChatGPT ${fmtUsd(cg)} + Gemini Live ${fmtUsd(gem)} + DG STT ~${fmtUsd(dgStt)} + DG TTS ~${fmtUsd(dgTts)} + ElevenLabs ~${fmtUsd(elu)} + Fish ~${fmtUsd(fish)} + OpenAI TTS ~${fmtUsd(oai)} (resets daily; graph keeps history)`
       : "No spend yet today";
   }
   renderSpendGraph();
@@ -2227,9 +3006,32 @@ function renderSource(turn) {
     el.sourceBadge.textContent = "—";
     el.sourceBadge.className = "";
     if (el.flowTitle) el.flowTitle.textContent = "Current turn";
+    if (el.sourceMeta) el.sourceMeta.innerHTML = "";
     return;
   }
   const src = turnSource(turn);
+  if (el.sourceMeta) {
+    const ids = visibleStageIds(turn);
+    const done = ids.filter((id) => turn.stages?.[id]?.status === "done").length;
+    const started = turn.startedAt;
+    const total = turnTotalMs(turn);
+    const cost = formatTurnCost(turn);
+    const cells = [
+      ["Turn", escapeHtml(String(turn.id || "—"))],
+      ["Started", started ? new Date(started).toLocaleTimeString() : "—"],
+      ["Total", total ? fmtDuration(total) : "—"],
+      ["Stages", `${done} / ${ids.length} done`],
+      ["Cost", escapeHtml(cost.totalText)],
+    ];
+    el.sourceMeta.innerHTML =
+      cells
+        .map(
+          ([k, v]) =>
+            `<div class="sm-cell"><span class="qa-label">${k}</span><strong>${v}</strong></div>`
+        )
+        .join("") +
+      `<div class="sm-answer"><span class="qa-label">Answer</span><p>${escapeHtml(turn.answer || "—")}</p></div>`;
+  }
   el.sourceBadge.textContent =
     src === "cursor" ? "Cursor" : src === "speak" ? "Robot speak" : "Jarvis";
   el.sourceBadge.className = src;
@@ -2292,6 +3094,14 @@ function connect() {
         showEyesFrame(msg.eyesFrame);
       } else if (msg.type === "talkMode" && msg.talkMode) {
         setTalkModeUi(msg.talkMode);
+      } else if (msg.type === "musicDance" && msg.musicDance) {
+        setMusicDanceUi(msg.musicDance);
+      } else if (msg.type === "voiceMode") {
+        setVoiceModeUi(msg);
+      } else if (msg.type === "actions" && msg.actions) {
+        setActionsUi(msg.actions);
+      } else if (msg.type === "liveStatus" && msg.liveStatus) {
+        setLiveStatusUi(msg.liveStatus);
       } else if (msg.type === "ttsProvider" && msg.ttsProvider) {
         setTtsProviderUi(msg.ttsProvider, msg.label);
       } else if (msg.type === "camera") {
@@ -2324,25 +3134,47 @@ el.talkModeBtn?.addEventListener("click", async () => {
   }
 });
 
-el.ttsProviderSelect?.addEventListener("change", async () => {
-  const next = el.ttsProviderSelect.value || "elevenlabs";
-  const prev = ttsProvider;
-  // Optimistic UI; revert if the hub rejects the change.
-  setTtsProviderUi(next);
+el.musicDanceBtn?.addEventListener("click", async () => {
+  const next = musicDance === "off" ? "on" : "off";
   try {
-    const res = await fetch("/tts-provider", {
+    const res = await fetch("/music-dance", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: next }),
+      body: JSON.stringify({ mode: next }),
     });
     const body = await res.json().catch(() => ({}));
-    if (!res.ok || !body.provider) {
-      setTtsProviderUi(prev);
-      return;
-    }
-    setTtsProviderUi(body.provider, body.label);
+    if (body.mode) setMusicDanceUi(body.mode);
   } catch {
-    setTtsProviderUi(prev);
+    /* ignore */
+  }
+});
+
+el.voiceModeSelect?.addEventListener("change", () => {
+  postVoiceMode({ mode: el.voiceModeSelect.value || "classic" });
+});
+
+el.liveVoiceSelect?.addEventListener("change", () => {
+  const [kind, id] = String(el.liveVoiceSelect.value || "").split(":");
+  if (kind === "classic") {
+    postTtsProvider(id || "elevenlabs");
+    return;
+  }
+  postVoiceMode(kind === "tts" ? { speaker: id } : { speaker: "gemini", voice: id || "Charon" });
+});
+
+el.actionsBtn?.addEventListener("click", () => {
+  postActions({ allowActions: !actionsState.allowActions });
+});
+
+el.askFirstBtn?.addEventListener("click", () => {
+  postActions({ askBeforeRisky: !actionsState.askBeforeRisky });
+});
+
+el.overlayTestBtn?.addEventListener("click", async () => {
+  try {
+    await fetch("/overlay/test", { method: "POST" });
+  } catch {
+    /* ignore */
   }
 });
 
@@ -2443,6 +3275,15 @@ el.themeBtn?.addEventListener("click", () => {
   applyTheme(cur === "mono" ? "color" : "mono");
 });
 
+const WIDE_ZOOM_CARDS = [
+  "history-card",
+  "log-card",
+  "spendlog-card",
+  "totals-card",
+  "week-card",
+  "source-card",
+  "gauges-card",
+];
 const EXPAND_SCALE = 1.55;
 const EXPAND_PAD = 20;
 
@@ -2474,14 +3315,18 @@ function expandTargetBox(card, rect) {
   const maxH = Math.max(120, vh - pad * 2);
   const isMachine = card.classList.contains("machine-card");
   const isHero = card.classList.contains("hero");
+  const isHistory = WIDE_ZOOM_CARDS.some((c) => card.classList.contains(c));
 
   let tw;
   let th;
-  if (isMachine) {
-    // Wider sheet so rings can sit left and details right at readable size.
+  if (isHistory) {
+    tw = Math.min(maxW, Math.max(rect.width * 2.2, Math.min(1280, vw * 0.82)));
+    th = Math.min(maxH, Math.max(rect.height * 1.6, vh * 0.9));
+  } else if (isMachine) {
+    // Wide 3-column sheet: rings left, storage/network middle, running-task graphs right.
     tw = Math.min(
       maxW,
-      Math.max(rect.width * 2.1, Math.min(920, vw * 0.72))
+      Math.max(rect.width * 2.8, Math.min(1520, vw * 0.92))
     );
     th = maxH;
   } else if (isHero) {
@@ -2502,10 +3347,10 @@ function expandTargetBox(card, rect) {
   const onLeft = rect.left < vw * 0.28;
   const onRight = rect.right > vw * 0.72;
   const onEdgeY = rect.top < vh * 0.18 || rect.bottom > vh * 0.82;
-  if (isMachine || isHero || onLeft || onRight) {
+  if (isMachine || isHero || isHistory || onLeft || onRight) {
     left = centerLeft * 0.88 + left * 0.12;
   }
-  if (isMachine || isHero || onEdgeY) {
+  if (isMachine || isHero || isHistory || onEdgeY) {
     top = centerTop * 0.88 + top * 0.12;
   }
   left = Math.min(Math.max(pad, left), vw - pad - tw);

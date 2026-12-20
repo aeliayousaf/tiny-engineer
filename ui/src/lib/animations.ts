@@ -14,6 +14,7 @@ export const ANIMATIONS = [
   ["error", "Error", "+ audio, 1 min hold"],
   ["abort", "Abort", "One-shot + audio"],
   ["dead", "Dead", "dead.wav, then X X"],
+  ["dance", "Dance", "120 BPM, 90 s keepalive"],
 ] as const;
 
 export type AnimationName = (typeof ANIMATIONS)[number][0];

@@ -65,8 +65,9 @@ function stageTimings(turn) {
   }
   list.sort((a, b) => b.ms - a.ms);
   const total_ms = list.reduce((a, s) => a + s.ms, 0);
-  // Play is speech duration (clip length), not processing — never pick it as longest.
-  const longest = list.find((s) => s.stage !== "play") || null;
+  // Listening is the user talking and play is clip length — neither is processing latency.
+  const longest =
+    list.find((s) => s.stage !== "play" && s.stage !== "listening") || null;
   return { total_ms, longest, stages: list.slice(0, 12) };
 }
 
@@ -94,6 +95,8 @@ function summarizeTurn(turn) {
     spend: {
       chatgpt_usd: cg ? Number(cg.usd) || 0 : 0,
       chatgpt_tokens: cg ? Number(cg.total_tokens) || 0 : 0,
+      gemini_usd: Number(spend.gemini?.usd) || 0,
+      gemini_tokens: Number(spend.gemini?.total_tokens) || 0,
       elevenlabs_credits: el
         ? Number(el.character_cost) || Number(el.characters) || 0
         : 0,
@@ -136,6 +139,9 @@ function summarizeSpend(ledger) {
       chatgpt_tokens: Number(cg.total_tokens) || 0,
       chatgpt_usd: Number(cg.usd) || 0,
       chatgpt_calls: Number(cg.calls) || 0,
+      gemini_tokens: Number(today.gemini?.total_tokens) || 0,
+      gemini_usd: Number(today.gemini?.usd) || 0,
+      gemini_calls: Number(today.gemini?.calls) || 0,
       elevenlabs_chars: Number(el.characters) || 0,
       elevenlabs_credits: Number(el.character_cost) || 0,
       elevenlabs_usd: estimateElevenUsd(el),
@@ -156,6 +162,8 @@ function summarizeSpend(ledger) {
     week: {
       chatgpt_tokens: Number(wcg.total_tokens) || 0,
       chatgpt_usd: Number(wcg.usd) || 0,
+      gemini_tokens: Number(week.gemini?.total_tokens) || 0,
+      gemini_usd: Number(week.gemini?.usd) || 0,
       elevenlabs_credits: Number(wel.character_cost) || 0,
       elevenlabs_usd: estimateElevenUsd(wel),
       openai_tts_chars: Number(woai.characters) || 0,
@@ -291,7 +299,8 @@ export function formatDashboardStats(s) {
     const t = s.spend.today;
     bits.push(
       `Today spend ~$${Number(s.spend.today_usd || 0).toFixed(4)}: ` +
-        `ChatGPT ${t.chatgpt_tokens} tokens ($${Number(t.chatgpt_usd).toFixed(5)}), ` +
+        `ChatGPT ${t.chatgpt_tokens} tokens (${Number(t.chatgpt_usd).toFixed(5)}), ` +
+        `Gemini Live ${t.gemini_tokens || 0} tokens (${Number(t.gemini_usd || 0).toFixed(5)}), ` +
         `Deepgram STT ${Number(t.deepgram_stt_sec || 0).toFixed(1)}s (~$${Number(t.deepgram_stt_usd || 0).toFixed(5)}), ` +
         `Deepgram TTS ${t.deepgram_tts_chars || 0} chars (~$${Number(t.deepgram_tts_usd || 0).toFixed(5)}), ` +
         `ElevenLabs ${t.elevenlabs_credits} credits / ${t.elevenlabs_chars} chars (~$${Number(t.elevenlabs_usd).toFixed(4)}), ` +
@@ -318,7 +327,7 @@ export function formatDashboardStats(s) {
   if (s.current_turn?.longest_stage) {
     const L = s.current_turn.longest_stage;
     bits.push(
-      `Current/latest turn longest processing stage (excludes play): ${L.stage} at ${L.ms} ms ` +
+      `Current/latest turn longest processing stage (excludes listening and play): ${L.stage} at ${L.ms} ms ` +
         `(turn total including play ${s.current_turn.total_stage_ms} ms).`
     );
     if (s.current_turn.stages?.length) {

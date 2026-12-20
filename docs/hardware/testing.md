@@ -74,6 +74,7 @@ During normal operation the onboard WS2812 tracks the active animation (not boot
 | `ring` | Solid green |
 | `attention`, `error`, `dead` | Pulsing red (10%↔100%, 1.5 s cycle) |
 | `abort` | Solid red |
+| `dance` | Rainbow cycle (4 s) |
 | `none`, `sleep` | Off |
 
 State changes fade over **1 s** (see [`docs/api.md`](../api.md#rgb-led)). Trigger via `POST /anim?name=…` or agent hooks / CLIs.
