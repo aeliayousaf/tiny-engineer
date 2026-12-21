@@ -212,6 +212,15 @@ function Invoke-DebugEvent {
   } catch {}
 }
 
+function Set-MicLive([bool]$On, [string]$Kind = "") {
+  # Dashboard: glow the Listening card yellow while the mic is open. Never blocks PTT.
+  try {
+    $base = if ($env:TINY_ENGINEER_DEBUG_URL) { $env:TINY_ENGINEER_DEBUG_URL.TrimEnd('/') } else { "http://127.0.0.1:8766" }
+    $body = (@{ on = $On; kind = $Kind } | ConvertTo-Json -Compress)
+    Invoke-RestMethod -Uri "$base/mic-live" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 1 | Out-Null
+  } catch {}
+}
+
 function Invoke-Speak([string]$Text) {
   if (-not (Test-Path -LiteralPath $speakScript)) {
     Write-Warning "speak.ps1 missing"
@@ -499,6 +508,8 @@ function Invoke-LiveSession([string]$Wav = "") {
   $code = 0
   try { $code = $proc.ExitCode } catch {}
   Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
+  # Live "stand down" writes the classic session-stop flag too; nothing consumes it here.
+  Remove-Item -LiteralPath (Join-Path $env:APPDATA "tiny-engineer\session-stop.json") -Force -ErrorAction SilentlyContinue
   # Wait for the F8 release so the main loop does not start a new turn.
   while ((Test-HoldDown) -and -not $script:shouldQuit) {
     [System.Windows.Forms.Application]::DoEvents()
@@ -1042,23 +1053,37 @@ function Invoke-RecordedTurn {
   if (-not $IsFollowUp) {
     $script:SessionEnded = $false
     $script:EmptyRearms = 0
+    # A stale stop flag (e.g. left by a Gemini Live "stand down") would end this
+    # new session right after its first reply. The brain re-creates it if needed.
+    Remove-Item -LiteralPath (Join-Path $env:APPDATA "tiny-engineer\session-stop.json") -Force -ErrorAction SilentlyContinue
   }
 
   $turnId = New-DebugTurnId
-  Invoke-DebugEvent -TurnId $turnId -Stage "wake" -Status "end" -Detail @{
-    mode = $Mode
-    follow_up = [bool]$IsFollowUp
+  # Speculative follow-up listen (after Jarvis's reply): hold off creating a new
+  # dashboard turn until real speech is heard, so a quiet room doesn't wipe out
+  # the completed turn with an empty/error follow-up card.
+  $deferTurnEvents = ($IsFollowUp -and -not ($ExistingWav -and (Test-Path -LiteralPath $ExistingWav)))
+  if (-not $deferTurnEvents) {
+    Invoke-DebugEvent -TurnId $turnId -Stage "wake" -Status "end" -Detail @{
+      mode = $Mode
+      follow_up = [bool]$IsFollowUp
+    }
   }
 
   $code = 0
+  $listenMs = $null
   if ($ExistingWav -and (Test-Path -LiteralPath $ExistingWav)) {
     $wav = $ExistingWav
     Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "end" -Detail @{ source = "wake-local" }
   } else {
     $wav = Join-Path $env:TEMP ("te-ptt-{0:yyyyMMdd-HHmmss-fff}.wav" -f (Get-Date))
-    Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "start"
+    $listenT0 = Get-Date
+    if (-not $deferTurnEvents) {
+      Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "start"
+    }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
+    Set-MicLive $true ($(if ($IsFollowUp) { "follow_up" } else { "record" }))
     $recArgs = @{
       HoldKey = $script:Hotkey
       OutPath = $wav
@@ -1071,7 +1096,7 @@ function Invoke-RecordedTurn {
         $recArgs.MinSeconds = 0.65
         $recArgs.MaxSeconds = 8
         $recArgs.SilenceSeconds = 0.4
-        $recArgs.NoSpeechSeconds = 3.2
+        $recArgs.NoSpeechSeconds = 5.0
         & $script:recordScript @recArgs -UntilSilence -FollowUp | Out-Null
       } else {
         $recArgs.MinSeconds = 1.8
@@ -1086,15 +1111,19 @@ function Invoke-RecordedTurn {
       & $script:recordScript @recArgs -Toggle | Out-Null
     }
     $code = $LASTEXITCODE
+    Set-MicLive $false
+    $listenMs = [int]((Get-Date) - $listenT0).TotalMilliseconds
     $ErrorActionPreference = $prevEap
     # End-beep only for F8 toggle (wake already had an instant ack beep).
     if ($Mode -eq "Toggle") {
       try { [Console]::Beep(620, 90) } catch {}
     }
-    if ($code -eq 0) {
-      Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "end"
-    } else {
-      Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "error" -Detail @{ code = $code }
+    if (-not $deferTurnEvents) {
+      if ($code -eq 0) {
+        Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "end"
+      } else {
+        Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "error" -Detail @{ code = $code }
+      }
     }
   }
 
@@ -1106,7 +1135,9 @@ function Invoke-RecordedTurn {
       5 { "silent" }
     }
     Write-PttLog "record $why (exit $code)"
-    Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = $why }
+    if (-not $deferTurnEvents) {
+      Invoke-DebugEvent -TurnId $turnId -Stage "error" -Status "error" -Detail @{ error = $why }
+    }
     if ($IsFollowUp -and (Test-ConversationSessionActive)) {
       if ($null -eq $script:EmptyRearms) { $script:EmptyRearms = 0 }
       $script:EmptyRearms++
@@ -1157,14 +1188,20 @@ function Invoke-RecordedTurn {
     try {
     Write-Host "  hearing… ($([int]((Get-Item -LiteralPath $wav).Length / 1KB)) KB)"
     Set-TrayTip "Tiny Engineer" "Hearing…" 1000
-    Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "start"
+    $sttT0 = Get-Date
+    if (-not $deferTurnEvents) {
+      Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "start"
+    }
     # Do not start webcam until we know the transcript needs vision — speculative
     # capture made Snapshot look like a ~1s bottleneck on every wake turn.
     $transcript = Invoke-WhisperStt -WavPath $wav
+    $sttMs = [int]((Get-Date) - $sttT0).TotalMilliseconds
     if ([string]::IsNullOrWhiteSpace($transcript)) {
       Write-PttLog "whisper empty size=$((Get-Item -LiteralPath $wav).Length)"
       Copy-Item -LiteralPath $wav -Destination (Join-Path $env:TEMP "te-last-fail.wav") -Force -ErrorAction SilentlyContinue
-      Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "error" -Detail @{ error = "empty transcript" }
+      if (-not $deferTurnEvents) {
+        Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "error" -Detail @{ error = "empty transcript" }
+      }
       if ($IsFollowUp -and (Test-ConversationSessionActive)) {
         if ($null -eq $script:EmptyRearms) { $script:EmptyRearms = 0 }
         $script:EmptyRearms++
@@ -1189,10 +1226,14 @@ function Invoke-RecordedTurn {
     }
     # Successful speech resets the empty re-arm counter.
     $script:EmptyRearms = 0
+    if ($deferTurnEvents) {
+      Invoke-DebugEvent -TurnId $turnId -Stage "wake" -Status "end" -Detail @{ mode = $Mode; follow_up = $true; ms = 0 }
+      Invoke-DebugEvent -TurnId $turnId -Stage "listening" -Status "end" -Detail @{ follow_up = $true; ms = $listenMs }
+    }
     # If the utterance still starts with the wake word, strip it.
     $transcript = Strip-WakeWord $transcript $script:wakeStripRegex
     if ([string]::IsNullOrWhiteSpace($transcript)) {
-      Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail @{ transcript = "(wake only)" }
+      Invoke-DebugEvent -TurnId $turnId -Stage "stt" -Status "end" -Detail @{ transcript = "(wake only)"; ms = $sttMs }
       Invoke-Speak "Yes Boss?"
       # Arm session so the next ask needs no second Hey Jarvis.
       [void](Open-ConversationSession)
@@ -1207,7 +1248,7 @@ function Invoke-RecordedTurn {
       }
       return "ok"
     }
-    $sttDetail = @{ transcript = $transcript }
+    $sttDetail = @{ transcript = $transcript; ms = $sttMs }
     $sttSpend = Read-LastSttSpend
     if ($sttSpend -and $sttSpend.deepgram_stt) {
       $sttDetail.deepgram_stt = $sttSpend.deepgram_stt

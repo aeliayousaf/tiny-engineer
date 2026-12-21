@@ -39,6 +39,10 @@ function Test-DebugHubCurrent {
       $code = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/$route"
       if ($code -ne "200") { return $false }
     }
+    # Yellow Listening glow: POST /mic-live.
+    $mic = & curl.exe -s -o NUL -w "%{http_code}" --connect-timeout 1 --max-time 2 `
+      -X POST "http://127.0.0.1:8766/mic-live" -H "Content-Type: application/json" -d '{"on":false}'
+    if ($mic -ne "200") { return $false }
     # Live TTS speaker picker (liveSpeaker on /voice-mode).
     $vm = & curl.exe -s --connect-timeout 1 --max-time 2 "http://127.0.0.1:8766/voice-mode"
     if ("$vm" -notmatch '"liveSpeaker"') { return $false }

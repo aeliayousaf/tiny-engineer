@@ -65,7 +65,8 @@ export async function emitDebugEvent({
     t: Date.now(),
   };
   if (src) body.source = src;
-  if (ms != null && Number.isFinite(Number(ms))) body.ms = Number(ms);
+  const dur = ms ?? detail?.ms;
+  if (dur != null && Number.isFinite(Number(dur))) body.ms = Number(dur);
   const det =
     detail && typeof detail === "object"
       ? { ...detail, ...(src && !detail.source ? { source: src } : {}) }

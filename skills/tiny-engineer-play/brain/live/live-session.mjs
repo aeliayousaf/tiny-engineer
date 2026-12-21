@@ -54,7 +54,8 @@ const CONNECT_TIMEOUT_MS = 12000;
 const LIVE_ADDENDUM = `
 You are in live voice mode: you hear the user directly and your voice plays on the robot's speaker.
 Keep every spoken reply short — one sentence, two at most. Never read out URLs, code or long lists.
-Use the tools exactly like in text mode. For anything on the user's screen, call look_at_screen first, then point_at / draw / click using pixel coordinates in that screenshot. The user has several monitors: when they name one ("left monitor", "screen 3", "the top one"), pass it as monitor; otherwise leave it empty and you get the monitor their mouse is on. Say in a few words which monitor you looked at.
+Use the tools exactly like in text mode. For anything on the user's screen, call look_at_screen first, then point_at / draw / click using pixel coordinates in that screenshot. The user has several monitors; their main one is the 5120x1440 ultrawide (Windows primary) and it is the default. When they name another ("left monitor", "screen 3", "the top one"), pass it as monitor; for "this screen" / "where my mouse is" pass "mouse"; otherwise leave it empty to get the main ultrawide. Say in a few words which monitor you looked at. point_at and draw only mark things already on screen; to explain something with a diagram (how code works, a process, a decision), call show_diagram instead — no screenshot or coordinates needed.
+To 3D model or design a printable object, say "On it." and call make_3d_model (action edit to change the last model). It takes up to half a minute; then say its name and size in one sentence.
 If a tool result has "say", tell the user that. If a result has needs_confirmation, ask exactly the "ask" question and wait for their answer; only after they say yes, call the same tool again with confirmed=true.
 When the user says stand down, goodbye, that's all, stop listening or go to sleep, say "Okay." and call end_session.`;
 
@@ -248,6 +249,7 @@ const READING_TOOLS = new Set([
   "get_top_processes",
   "list_memory",
   "deploy_panel",
+  "show_diagram",
 ]);
 /**
  * Firmware holds any animation at least MIN_ANIMATION_HOLD_MS = 1000ms
@@ -932,6 +934,7 @@ class LiveSession {
       const t0 = Date.now();
       this.emit("tools", "start", { detail: { tool: call.name, args: call.args || {} } });
       if (READING_TOOLS.has(call.name)) await this.workPose("reading");
+      else if (call.name === "make_3d_model") await this.workPose("typing");
       const result = await runLiveTool(call.name, call.args || {}, {
         workPose: (pose) => this.workPose(pose),
         userText: this.userTurnText,

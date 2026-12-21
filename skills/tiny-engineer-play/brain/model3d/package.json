@@ -1,0 +1,10 @@
+{
+  "name": "tiny-engineer-model3d",
+  "private": true,
+  "description": "Jarvis 3D modeling: Sculta engine + local GLB viewer for the HUD panel",
+  "type": "module",
+  "dependencies": {
+    "@google/model-viewer": "4.1.0",
+    "sculta-3d": "0.4.7"
+  }
+}

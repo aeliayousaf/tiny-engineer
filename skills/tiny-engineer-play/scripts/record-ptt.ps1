@@ -157,7 +157,7 @@ if ($UntilSilence) {
 # Warm-up + PCM wav. volume boost helps quiet mics for Whisper.
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $ffmpeg
-$psi.Arguments = "-y -f dshow -rtbufsize 100M -i audio=`"$mic`" -ac 1 -ar 16000 -c:a pcm_s16le -af `"highpass=f=80,volume=12dB`" -t $MaxSeconds `"$OutPath`""
+$psi.Arguments = "-y -f dshow -rtbufsize 100M -i audio=`"$mic`" -ac 1 -ar 16000 -c:a pcm_s16le -af `"highpass=f=80,volume=12dB`" -t $MaxSeconds -flush_packets 1 `"$OutPath`""
 $psi.UseShellExecute = $false
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardError = $true
@@ -219,6 +219,7 @@ if ($BeepWhenReady) {
 }
 
 $started = Get-Date
+$noFollowUpSpeech = $false
 try {
   if ($UntilSilence) {
     # Poll trailing audio levels (Register-ObjectEvent runspaces cannot reliably
@@ -290,6 +291,7 @@ try {
 
       # Nobody spoke after the wake — stop instead of hanging until MaxSeconds.
       if (-not $heardSpeech -and $held -ge $noSpeechLimit) {
+        $noFollowUpSpeech = $true
         Write-Host "No follow-up speech."
         break
       }
@@ -368,6 +370,9 @@ try {
 }
 
 Write-Host "Got it…"
+if ($FollowUp -and $noFollowUpSpeech) {
+  exit 5
+}
 
 # Soft failures (exit codes) so callers under $ErrorActionPreference Stop
 # do not collapse into a generic "That did not work." catch.

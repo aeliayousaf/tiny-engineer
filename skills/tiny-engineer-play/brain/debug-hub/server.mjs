@@ -49,6 +49,14 @@ import {
   listPanelCatalog,
 } from "../panels.mjs";
 import { ensureBambuCamera } from "../bambu-camera.mjs";
+import {
+  isModelId,
+  listModels,
+  model3dRoot,
+  openModelFile,
+  openModelFolder,
+  readModelMeta,
+} from "../model3d.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
@@ -274,7 +282,25 @@ const MIME = {
   ".wav": "audio/wav",
   ".mp3": "audio/mpeg",
   ".ogg": "audio/ogg",
+  ".png": "image/png",
+  ".glb": "model/gltf-binary",
+  ".stl": "model/stl",
+  ".3mf": "model/3mf",
+  ".sculta": "text/plain; charset=utf-8",
 };
+
+const MODEL_VIEWER_JS = path.join(
+  __dirname,
+  "..",
+  "model3d",
+  "node_modules",
+  "@google",
+  "model-viewer",
+  "dist",
+  "model-viewer.min.js"
+);
+/** Latest make_3d_model progress (building / ready / failed) for late-opening viewers. */
+let model3dState = { state: "idle", id: null, name: null, t: Date.now() };
 
 /** @type {Map<string, object>} */
 const turns = new Map();
@@ -662,19 +688,76 @@ function openaiDailyTokenBudget() {
   return Number.isFinite(n) && n > 0 ? n : 500_000;
 }
 
+/** Self-set soft daily cap for the Gemini Live ring (Google's free tier has no daily token quota to read). */
+function geminiDailyTokenBudget() {
+  const n = Number(env("GEMINI_DAILY_TOKEN_BUDGET", "500000"));
+  return Number.isFinite(n) && n > 0 ? n : 500_000;
+}
+
 let overlayState = { seq: 0, shapes: [] };
 let liveStatus = { state: "off", model: null, voice: null, reason: null, t: Date.now() };
+/** Mic is open and waiting for speech (follow-up / F8 / wake). Drives the yellow Listening glow. */
+let micLive = { on: false, kind: null, t: Date.now() };
+let micLiveTimer = null;
 
 function overlayPayload() {
   const now = Date.now();
   overlayState.shapes = overlayState.shapes.filter((s) => s.expiresAt > now);
   return {
     seq: overlayState.seq,
-    shapes: overlayState.shapes.map(({ expiresAt, ...s }) => ({
+    shapes: overlayState.shapes.map(({ expiresAt, showAt, ...s }) => ({
       ...s,
       remainingMs: expiresAt - now,
+      ...(showAt > now ? { delayMs: showAt - now } : {}),
     })),
   };
+}
+
+/** Windows shell / system processes the Open apps "End task" must never touch. */
+const PROTECTED_APPS = new Set(
+  [
+    "explorer", "dwm", "csrss", "winlogon", "wininit", "lsass", "services", "smss", "svchost",
+    "system", "idle", "fontdrvhost", "sihost", "ctfmon", "taskmgr", "msedgewebview2",
+    "applicationframehost", "shellexperiencehost", "startmenuexperiencehost", "searchhost",
+    "textinputhost", "lockapp", "systemsettings",
+  ].map((s) => s.toLowerCase())
+);
+
+/**
+ * End a task from the dashboard's Open apps list. Only PIDs in the latest app
+ * sample are accepted (no arbitrary kills); plain taskkill asks the window to
+ * close (it can prompt to save), force kills the process tree.
+ */
+function endAppTask(pid, force) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(pid) || pid <= 4) return resolve({ ok: false, error: "bad pid" });
+    if (pid === process.pid || pid === process.ppid) return resolve({ ok: false, error: "protected" });
+    const apps = getSystemStatsCached()?.apps || [];
+    const app = apps.find((a) => Number(a.pid) === pid);
+    if (!app) return resolve({ ok: false, error: "not in the open apps list" });
+    const name = String(app.name || "").toLowerCase();
+    if (PROTECTED_APPS.has(name) || /^tiny engineer debug/i.test(String(app.title || ""))) {
+      return resolve({ ok: false, error: `${app.name} is protected` });
+    }
+    const args = ["/PID", String(pid)];
+    if (force) args.push("/T", "/F");
+    const child = spawn("taskkill", args, { windowsHide: true });
+    let out = "";
+    child.stdout?.on("data", (d) => (out += d));
+    child.stderr?.on("data", (d) => (out += d));
+    child.on("error", (err) => resolve({ ok: false, error: String(err?.message || err) }));
+    child.on("close", (code) => {
+      const msg = out.trim().split(/\r?\n/).pop() || "";
+      if (code === 0) {
+        refreshSystemStats()
+          .then((s) => broadcast({ type: "systemStats", systemStats: s }))
+          .catch(() => {});
+        resolve({ ok: true, name: app.name, pid, force, message: msg });
+      } else {
+        resolve({ ok: false, name: app.name, pid, error: msg || `taskkill exit ${code}` });
+      }
+    });
+  });
 }
 
 function voiceModeState() {
@@ -698,6 +781,7 @@ function snapshot() {
     recentEvents: eventLog.slice(-200),
     ledger: ledgerSummary(),
     openaiTokenBudget: openaiDailyTokenBudget(),
+    geminiTokenBudget: geminiDailyTokenBudget(),
     elevenlabsQuota: getElevenQuotaCached(),
     systemStats: getSystemStatsCached(),
     talkAmplitude,
@@ -706,6 +790,7 @@ function snapshot() {
     ...voiceModeState(),
     actions: getActionsMode(),
     liveStatus,
+    micLive,
     ttsProvider: getTtsProvider(),
     ttsProviderLabel: ttsProviderLabel(),
     eyesFrame,
@@ -943,24 +1028,31 @@ const server = http.createServer(async (req, res) => {
     try {
       const buf = await readBody(req);
       const raw = JSON.parse(buf.toString("utf8") || "{}");
-      const ttl = Math.max(300, Math.min(120000, Number(raw.ttlMs) || 8000));
+      // Diagrams (show_diagram) stay up for up to 30 minutes; screen marks are short.
+      const ttl = Math.max(300, Math.min(1800000, Number(raw.ttlMs) || 8000));
       const now = Date.now();
+      const num = (v) => v != null && Number.isFinite(Number(v));
       const incoming = (Array.isArray(raw.shapes) ? raw.shapes : [])
-        .slice(0, 40)
-        .filter((s) => s && Number.isFinite(Number(s.x)) && Number.isFinite(Number(s.y)))
-        .map((s) => ({
-          kind: String(s.kind || "pointer"),
-          x: Number(s.x),
-          y: Number(s.y),
-          ...(Number.isFinite(Number(s.x2)) && s.x2 != null ? { x2: Number(s.x2) } : {}),
-          ...(Number.isFinite(Number(s.y2)) && s.y2 != null ? { y2: Number(s.y2) } : {}),
-          ...(Number.isFinite(Number(s.r)) && s.r != null ? { r: Number(s.r) } : {}),
-          ...(s.label ? { label: String(s.label).slice(0, 80) } : {}),
-          ...(s.color ? { color: String(s.color).slice(0, 32) } : {}),
-          expiresAt: now + ttl,
-        }));
+        .slice(0, 120)
+        .filter((s) => s && num(s.x) && num(s.y))
+        .map((s) => {
+          const out = { kind: String(s.kind || "pointer").slice(0, 16), x: Number(s.x), y: Number(s.y) };
+          for (const k of ["x2", "y2", "r", "size", "width", "lx", "ly"]) if (num(s[k])) out[k] = Number(s[k]);
+          for (const k of ["color", "shape", "align", "weight"]) if (s[k]) out[k] = String(s[k]).slice(0, 32);
+          if (s.label) out.label = String(s.label).slice(0, 200);
+          if (s.arrow != null) out.arrow = !!s.arrow;
+          if (Array.isArray(s.points)) {
+            out.points = s.points
+              .slice(0, 40)
+              .filter((p) => Array.isArray(p) && num(p[0]) && num(p[1]))
+              .map((p) => [Number(p[0]), Number(p[1])]);
+          }
+          out.showAt = now + (num(s.delayMs) ? Math.max(0, Math.min(60000, Number(s.delayMs))) : 0);
+          out.expiresAt = now + ttl;
+          return out;
+        });
       const keep = raw.clear ? [] : overlayState.shapes.filter((s) => s.expiresAt > now);
-      overlayState = { seq: overlayState.seq + 1, shapes: [...keep, ...incoming].slice(-40) };
+      overlayState = { seq: overlayState.seq + 1, shapes: [...keep, ...incoming].slice(-120) };
       const payload = overlayPayload();
       broadcast({ type: "overlay", ...payload });
       send(res, 200, { ok: true, ...payload });
@@ -975,6 +1067,29 @@ const server = http.createServer(async (req, res) => {
     overlayTest()
       .then((r) => send(res, 200, { ok: r.ok }))
       .catch((err) => send(res, 500, { ok: false, error: String(err?.message || err) }));
+    return;
+  }
+
+  if (req.method === "POST" && p === "/mic-live") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const on = raw.on === true || raw.on === "true" || raw.on === 1;
+      micLive = { on, kind: on && raw.kind ? String(raw.kind).slice(0, 24) : null, t: Date.now() };
+      if (micLiveTimer) clearTimeout(micLiveTimer);
+      micLiveTimer = null;
+      if (on) {
+        // Safety net: never leave the glow stuck if the "off" post is lost.
+        micLiveTimer = setTimeout(() => {
+          micLive = { on: false, kind: null, t: Date.now() };
+          broadcast({ type: "micLive", micLive });
+        }, 25_000);
+      }
+      broadcast({ type: "micLive", micLive });
+      send(res, 200, { ok: true, micLive });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
     return;
   }
 
@@ -1149,6 +1264,81 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Jarvis 3D models (make_3d_model → Sculta) for the model3d HUD panel.
+  if (req.method === "GET" && (p === "/model3d" || p === "/model3d/")) {
+    serveStatic("/model3d.html", res);
+    return;
+  }
+  if (req.method === "GET" && p === "/model3d/viewer.js") {
+    if (!fs.existsSync(MODEL_VIEWER_JS)) {
+      send(res, 404, { ok: false, error: "model-viewer not installed (npm install in brain/model3d)" });
+      return;
+    }
+    send(res, 200, fs.readFileSync(MODEL_VIEWER_JS), MIME[".js"]);
+    return;
+  }
+  if (req.method === "GET" && p === "/model3d/list") {
+    const models = listModels(24).map(({ script, ...rest }) => rest);
+    send(res, 200, { ok: true, state: model3dState, models });
+    return;
+  }
+  if (req.method === "GET" && p.startsWith("/model3d/file/")) {
+    const [id, file] = p.slice("/model3d/file/".length).split("/").map((s) => decodeURIComponent(s));
+    const meta = readModelMeta(id);
+    // Only files the build recorded in model.json are served.
+    if (!isModelId(id) || !meta || !Object.values(meta.files || {}).includes(file)) {
+      send(res, 404, { ok: false, error: "not found" });
+      return;
+    }
+    const full = path.join(model3dRoot(), id, file);
+    if (!fs.existsSync(full)) {
+      send(res, 404, { ok: false, error: "not found" });
+      return;
+    }
+    const ext = path.extname(full).toLowerCase();
+    send(res, 200, fs.readFileSync(full), MIME[ext] || "application/octet-stream");
+    return;
+  }
+  if (req.method === "POST" && p === "/model3d/notify") {
+    try {
+      const raw = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      model3dState = {
+        state: ["building", "ready", "failed"].includes(raw.state) ? raw.state : "idle",
+        id: isModelId(raw.id) ? raw.id : null,
+        name: raw.name ? String(raw.name).slice(0, 80) : null,
+        request: raw.request ? String(raw.request).slice(0, 300) : null,
+        error: raw.error ? String(raw.error).slice(0, 300) : null,
+        t: Date.now(),
+      };
+      broadcast({ type: "model3d", ...model3dState });
+      send(res, 200, { ok: true });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+  if (req.method === "POST" && p === "/model3d/folder") {
+    try {
+      const raw = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      openModelFolder(isModelId(raw.id) ? raw.id : "");
+      send(res, 200, { ok: true });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+  if (req.method === "POST" && p === "/model3d/open") {
+    try {
+      const raw = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const fmt = ["3mf", "stl", "glb"].includes(raw.fmt) ? raw.fmt : "3mf";
+      const result = isModelId(raw.id) ? openModelFile(raw.id, fmt) : { ok: false, error: "bad id" };
+      send(res, result.ok ? 200 : 404, result);
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
   // Bambu Lab LAN camera (go2rtc MJPEG) for the printer HUD panel.
   if (
     (req.method === "GET" || req.method === "POST") &&
@@ -1295,6 +1485,18 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "GET" && p === "/ledger") {
     send(res, 200, ledgerSummary());
+    return;
+  }
+
+  if (req.method === "POST" && p === "/apps/end") {
+    try {
+      const buf = await readBody(req);
+      const raw = JSON.parse(buf.toString("utf8") || "{}");
+      const r = await endAppTask(Number(raw.pid), raw.force === true);
+      send(res, r.ok ? 200 : 400, r);
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
     return;
   }
 

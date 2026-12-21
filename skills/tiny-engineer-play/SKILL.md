@@ -430,8 +430,9 @@ dashboard like Classic.
 In Live mode Jarvis can call `look_at_screen` (DPI-aware capture of one
 monitor, sent to Gemini as an image), then `point_at`, `draw`
 (circle, box, arrow, label) and `clear_overlay`. With several monitors,
-say which one ("screen 3", "the left monitor", "the top one"); otherwise he
-uses the monitor under the mouse and says which he looked at
+say which one ("screen 3", "the left monitor", "the top one"), or "this
+screen" for the monitor under the mouse. Otherwise he uses the main (Windows
+primary) monitor, the 5120x1440 ultrawide here, and says which he looked at
 (`capture-screenshot.ps1 -List` shows the numbering: left to right, then top
 to bottom). Coordinates are pixels in
 the latest screenshot; `%TEMP%\te-screen-map.json` maps them to the screen.
@@ -453,6 +454,47 @@ up to 5 levels deep; add more folders with `OPEN_PATH_ROOTS=E:\My-Apps;F:\Files`
 in `%APPDATA%\tiny-engineer\env`. It never opens programs or scripts
 (`.exe`, `.bat`, `.ps1`, `.lnk`, ...) or network paths, and cannot read,
 move or delete files. `reveal` shows a file selected in Explorer instead.
+
+### Diagrams (`show_diagram`)
+
+Works in Classic and Live. "Draw a diagram of how this code works", "map out
+the login flow", "mind map my project ideas": `show_diagram` takes boxes and
+links (`type: flow` — `box` steps, `round` start/end, `diamond` decisions,
+labelled arrows, up to 16 boxes) or a topic with branches (`type: mindmap`).
+The model never gives coordinates: `brain/diagram.mjs` lays it out (layered
+flow, loops routed around the side; direction picked to fit the monitor),
+then the overlay draws it on a dark panel in the middle of the monitor under
+the mouse (or the one named), building up step by step. It stays up 10
+minutes (`minutes`, max 30) or until "close the diagram" (`close: true`) or
+the next diagram. Bad input comes back as `problems` the model fixes and
+retries. Unlike `draw`, it needs no screenshot.
+
+### 3D modeling (`make_3d_model`, Sculta)
+
+Works in Classic and Live. "Jarvis, 3D model a phone stand 80 mm wide",
+"make it taller", "print it". `brain/model3d.mjs` asks a designer model
+(`MODEL3D_MODEL`, default `gpt-6.2-astra`; any `gemini-*` id uses
+`GEMINI_API_KEY`) for a Sculta-Pipe script, prompted with Sculta's own
+`SKILL.md` + `sculta spec`. Then it builds with
+[Sculta](https://github.com/wrong-nebula/sculta) in strict mode (watertight,
+millimetres). Build errors go back to the designer, up to
+`MODEL3D_ATTEMPTS` (default 3) tries. Each build gets its own folder under
+`Documents\Jarvis 3D` (`MODEL3D_DIR` overrides): GLB, STL, 3MF, 4-view
+`preview.png`, the `.sculta` script and `model.json`.
+
+Actions:
+
+- `make`: build a new model.
+- `edit`: change the last model; it saves as a new folder.
+- `show`: reopen the viewer.
+- `folder`: open the files in Explorer.
+- `slicer`: open the 3MF with its default app, such as Bambu Studio.
+- `close`: hide the viewer.
+
+The `model3d` HUD panel (hub `/model3d`) shows a rotating GLB viewer, the
+4-view render, and recent models. It updates live over SSE. The engine and
+the offline viewer are npm deps in `brain/model3d/`; run
+`npm install --prefix brain/model3d` after a fresh checkout.
 
 ### Screen actions (click / type) — off by default
 

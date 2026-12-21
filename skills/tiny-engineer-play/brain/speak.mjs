@@ -886,14 +886,14 @@ export async function speakToRobot(text, animation = "talking") {
   if (token) headers.Authorization = `Bearer ${token}`;
 
 
+  const envelope = wavTalkEnvelope(clip, 40);
   await emitDebugEvent({
     turnId,
     source,
     stage: "play",
     status: "start",
-    detail: { anim, source },
+    detail: { anim, source, duration_ms: envelope.levels.length * envelope.hopMs },
   });
-  const envelope = wavTalkEnvelope(clip, 40);
   // ampId scopes end events so a finished prior sentence cannot clear the
   // next clip's wave (TTS runs outside the lock; clips often overlap).
   const ampId = `${turnId || "amp"}-${Date.now().toString(36)}-${process.pid}`;

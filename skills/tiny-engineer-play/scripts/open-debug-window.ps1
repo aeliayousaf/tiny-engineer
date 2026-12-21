@@ -1045,6 +1045,53 @@ $topBar.Controls.Add($btnClose)
 $topBar.Controls.Add($btnMax)
 $topBar.Controls.Add($btnMin)
 
+# Main dashboard: no native title bar. The page header is the drag area (double-click
+# toggles maximize) and Settings has Minimize / Close app. Satellite panels keep the bar.
+if (-not $script:isPanel) { $topBar.Visible = $false }
+
+# Start a window drag from a page-side mousedown (same behaviour as the title bar).
+function Start-PageDrag {
+  if ($script:isCustomMax) {
+    $cursor = [System.Windows.Forms.Cursor]::Position
+    $rb = $script:restoreBounds
+    if (-not $rb) { $rb = New-Object System.Drawing.Rectangle $Left, $Top, $Width, $Height }
+    $nx = [Math]::Max(0, $cursor.X - [int]($rb.Width / 2))
+    $ny = [Math]::Max(0, $cursor.Y - 16)
+    $script:isCustomMax = $false
+    Set-MaximizedChrome $false
+    $form.Bounds = New-Object System.Drawing.Rectangle $nx, $ny, $rb.Width, $rb.Height
+  }
+  Start-HitDrag 2
+}
+
+function Toggle-PageMaximize {
+  # Header double-click: fill the monitor the pointer is on (where the window is being grabbed).
+  if ($script:isCustomMax) { Restore-WindowSize }
+  else { Maximize-OnScreen ([System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)) }
+  Send-ScreensToPage
+}
+
+# Settings → monitor list in the page (replaces the old right-click window menu).
+function Send-ScreensToPage {
+  try {
+    if (-not $webview -or -not $webview.CoreWebView2) { return }
+    $screens = [System.Windows.Forms.Screen]::AllScreens
+    $cur = [System.Windows.Forms.Screen]::FromControl($form)
+    $list = @()
+    for ($i = 0; $i -lt $screens.Length; $i++) {
+      $s = $screens[$i]
+      $list += [ordered]@{
+        index = $i
+        label = "Monitor $($i + 1) ($($s.Bounds.Width)×$($s.Bounds.Height))"
+        primary = [bool]$s.Primary
+        current = ($s.DeviceName -eq $cur.DeviceName)
+      }
+    }
+    $payload = [ordered]@{ type = "screens"; maximized = [bool]$script:isCustomMax; screens = $list }
+    $webview.CoreWebView2.PostWebMessageAsJson(($payload | ConvertTo-Json -Compress -Depth 4))
+  } catch {}
+}
+
 $webview = New-Object Microsoft.Web.WebView2.WinForms.WebView2
 $webview.Dock = [System.Windows.Forms.DockStyle]::Fill
 $webview.DefaultBackgroundColor = [System.Drawing.Color]::Transparent
@@ -1137,18 +1184,8 @@ $bootJs = "window.__teWindowOpacity = $bootOpacity;`n" + @'
   if (document.head) mount();
   else document.addEventListener("DOMContentLoaded", mount);
 
-  document.addEventListener("contextmenu", (ev) => {
-    ev.preventDefault();
-    try {
-      if (window.chrome && chrome.webview) {
-        chrome.webview.postMessage(JSON.stringify({
-          type: "contextmenu",
-          x: ev.screenX,
-          y: ev.screenY
-        }));
-      }
-    } catch (_) {}
-  }, true);
+  // No browser context menu; window options (monitor / opacity) live under Settings.
+  document.addEventListener("contextmenu", (ev) => ev.preventDefault());
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       try {
@@ -1225,8 +1262,21 @@ try {
       if (-not $msg) { return }
       $obj = $msg | ConvertFrom-Json
       switch ($obj.type) {
-        "contextmenu" { Show-WindowMenu $null }
         "close" { $form.Close() }
+        "getScreens" { Send-ScreensToPage }
+        "maximizeOn" {
+          $screens = [System.Windows.Forms.Screen]::AllScreens
+          $i = [int]$obj.index
+          if ($i -ge 0 -and $i -lt $screens.Length) { Maximize-OnScreen $screens[$i] }
+          Send-ScreensToPage
+        }
+        "restore" {
+          if ($script:isCustomMax) { Restore-WindowSize }
+          Send-ScreensToPage
+        }
+        "minimize" { $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized }
+        "drag" { Start-PageDrag }
+        "toggleMax" { Toggle-PageMaximize }
         "opacity" {
           if ($null -ne $obj.value) {
             Set-WindowOpacity -Value ([double]$obj.value) -Persist

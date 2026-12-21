@@ -115,6 +115,30 @@ def write_signal(path: Path, score: float, wav_path: Path, beep_ms: int) -> None
     tmp.replace(path)
 
 
+def hub_mic_live(on: bool, kind: str = "wake", wait: bool = False) -> None:
+    """Tell the debug dashboard the mic is open (expands + glows the speak panel)."""
+    def _post() -> None:
+        try:
+            import urllib.request
+
+            base = os.environ.get("TINY_ENGINEER_DEBUG_URL", "http://127.0.0.1:8766").rstrip("/")
+            body = json.dumps({"on": on, "kind": kind if on else ""}).encode("utf-8")
+            req = urllib.request.Request(
+                base + "/mic-live",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=1.0).read()
+        except Exception:
+            pass
+
+    if wait:
+        _post()
+    else:
+        threading.Thread(target=_post, name="hub-mic-live", daemon=True).start()
+
+
 def beep_ack() -> None:
     try:
         if winsound is not None:
@@ -460,16 +484,19 @@ def main() -> int:
                 if state.get("beep"):
                     state["beep"] = False
                     beep_ack()
+                    hub_mic_live(True, "wake")
                     print(f"LISTEN score={state['score']:.3f}", flush=True)
                     start_confirm_async()
 
                 while state["mode"] == "record":
                     if state["confirm_done"] and not state["confirm_ok"]:
+                        hub_mic_live(False, wait=True)
                         reset_wake()
                         break
                     time.sleep(0.02)
 
                 if state["mode"] == "done":
+                    hub_mic_live(False, wait=True)
                     break
                 # rejected → back to wake listening
     except sd.CallbackStop:

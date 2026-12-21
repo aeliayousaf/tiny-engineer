@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=task-graphs1" />
+    <link rel="stylesheet" href="/styles.css?v=pipe12" />
   </head>
   <body>
     <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
@@ -87,18 +87,61 @@
 
     <div class="app">
       <header class="top glass">
-        <div class="brand">
-          <span class="mark" aria-hidden="true"></span>
-          <div>
-            <h1>J.A.R.V.I.S. <span class="ver">debug</span></h1>
-            <p class="sub">Tiny Engineer · pipeline command center</p>
+        <div class="top-bar">
+          <div class="brand">
+            <span class="mark" aria-hidden="true"><i></i></span>
+            <div>
+              <h1>J.A.R.V.I.S. <span class="ver">/ Command Center</span></h1>
+              <p class="sub">Tiny Engineer <span class="sub-dot">•</span> Live Pipeline Command Center</p>
+            </div>
           </div>
-        </div>
-        <div class="top-clock" id="clock">—</div>
-        <div class="top-right">
           <span class="conn" id="conn">Connecting…</span>
+          <div class="top-host" title="Host PC running the hub">
+            <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="12" rx="1.5" />
+              <path d="M9 20h6M12 16v4" />
+            </svg>
+            <span class="top-host-name" id="topHost">—</span>
+            <span class="top-host-state" id="topHostState">(Connecting)</span>
+          </div>
+          <span class="top-spacer"></span>
+          <details class="menu settings-menu" id="settingsMenu">
+            <summary class="menu-btn" title="Settings">
+              <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
+              </svg>
+              <span>Settings</span>
+            </summary>
+            <div class="menu-pop">
+              <button
+                type="button"
+                id="askFirstBtn"
+                class="ask-first-btn"
+                title="Ask first: Jarvis asks out loud and waits for your yes before typing or clicking send / delete / submit."
+                aria-pressed="true"
+              >
+                <span id="askFirstLabel">Ask first</span>
+              </button>
+              <button type="button" id="overlayTestBtn" title="Draw a test pointer on the screen overlay">
+                <span class="btn-ico" aria-hidden="true">➚</span> Test overlay
+              </button>
+              <div id="screenMenu" class="host-only screen-menu" hidden></div>
+              <button type="button" id="minimizeBtn" class="host-only" title="Minimize the dashboard window" hidden>
+                <span class="btn-ico" aria-hidden="true">–</span> Minimize
+              </button>
+              <button type="button" id="closeAppBtn" class="host-only danger-btn" title="Close the dashboard window" hidden>
+                <span class="btn-ico" aria-hidden="true">✕</span> Close app
+              </button>
+            </div>
+          </details>
+          <div class="top-clock" id="clock">—</div>
+        </div>
+
+        <div class="top-tools">
           <label class="opacity-ctl" title="Window transparency" id="opacityCtl">
             <span class="opacity-ico" aria-hidden="true">α</span>
+            <span class="tool-label">Opacity</span>
             <input
               type="range"
               id="opacityRange"
@@ -115,7 +158,11 @@
             title="Robot speaker volume (POST /settings volume)"
             id="volumeCtl"
           >
-            <span class="opacity-ico" aria-hidden="true">🔊</span>
+            <svg class="ico-svg opacity-ico" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 9h4l5-4v14l-5-4H4z" />
+              <path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" />
+            </svg>
+            <span class="tool-label">Output</span>
             <input
               type="range"
               id="volumeRange"
@@ -127,14 +174,46 @@
             />
             <span class="opacity-val" id="volumeVal">70%</span>
           </label>
+          <span class="tool-sep" aria-hidden="true"></span>
+          <label class="tool-field" title="Jarvis voice">
+            <span class="tool-label">Voice</span>
+            <span class="tts-provider-wrap">
+              <select id="liveVoiceSelect" class="tts-provider-select live-voice-select" aria-label="Jarvis voice" title="Jarvis voice">
+                <option value="classic:elevenlabs">ElevenLabs</option>
+              </select>
+            </span>
+          </label>
+          <label class="tool-field" title="Jarvis pipeline: Classic (Whisper + ChatGPT + TTS) or Gemini Live (live speech-to-speech)">
+            <span class="tool-label">Style</span>
+            <span class="tts-provider-wrap">
+              <select id="voiceModeSelect" class="tts-provider-select" aria-label="Jarvis voice mode">
+                <option value="classic">Classic</option>
+                <option value="live">Gemini Live</option>
+              </select>
+            </span>
+          </label>
+          <span class="tool-sep" aria-hidden="true"></span>
           <button
             type="button"
-            id="themeBtn"
-            class="theme-btn"
-            title="Toggle color / mono blue glow"
+            id="actionsBtn"
+            class="actions-btn switch-btn off"
+            title="PC actions in Gemini Live. Off: Jarvis can point and draw but never clicks or types. On: click / type / hotkeys."
             aria-pressed="false"
           >
-            <span class="btn-ico" aria-hidden="true">◈</span> Look
+            <span class="btn-ico" id="actionsIco" aria-hidden="true">⚡</span>
+            <span id="actionsLabel">Actions Off</span>
+            <span class="switch" aria-hidden="true"></span>
+          </button>
+          <button
+            type="button"
+            id="musicDanceBtn"
+            class="music-dance-btn switch-btn"
+            title="Dance to music. On: the robot dances when it hears music. Off: it stays still (Jarvis, dance still works)."
+            aria-pressed="true"
+          >
+            <span class="btn-ico" id="musicDanceIco" aria-hidden="true">💃</span>
+            <span id="musicDanceLabel">Dance On</span>
+            <span class="switch" aria-hidden="true"></span>
           </button>
           <button
             type="button"
@@ -148,59 +227,35 @@
           </button>
           <button
             type="button"
-            id="musicDanceBtn"
-            class="music-dance-btn"
-            title="Dance to music. On: the robot dances when it hears music. Off: it stays still (Jarvis, dance still works)."
-            aria-pressed="true"
-          >
-            <span class="btn-ico" id="musicDanceIco" aria-hidden="true">💃</span>
-            <span id="musicDanceLabel">Dance on</span>
-          </button>
-          <label class="tts-provider-wrap voice-mode-wrap" title="Jarvis voice: Classic (Whisper + ChatGPT + TTS) or Gemini Live (live speech-to-speech)">
-            <span class="btn-ico" aria-hidden="true">🗣</span>
-            <select id="voiceModeSelect" class="tts-provider-select" aria-label="Jarvis voice mode">
-              <option value="classic">Classic</option>
-              <option value="live">Gemini Live</option>
-            </select>
-            <select id="liveVoiceSelect" class="tts-provider-select live-voice-select" aria-label="Jarvis voice" title="Jarvis voice">
-              <option value="classic:elevenlabs">ElevenLabs</option>
-            </select>
-          </label>
-          <button
-            type="button"
-            id="actionsBtn"
-            class="actions-btn off"
-            title="PC actions in Gemini Live. Off: Jarvis can point and draw but never clicks or types. On: click / type / hotkeys."
+            id="themeBtn"
+            class="theme-btn"
+            title="Toggle color / mono blue glow"
             aria-pressed="false"
           >
-            <span class="btn-ico" id="actionsIco" aria-hidden="true">🖱</span>
-            <span id="actionsLabel">Actions off</span>
+            <span class="btn-ico" aria-hidden="true">◈</span> Look
           </button>
-          <button
-            type="button"
-            id="askFirstBtn"
-            class="ask-first-btn"
-            title="Ask first: Jarvis asks out loud and waits for your yes before typing or clicking send / delete / submit."
-            aria-pressed="true"
-          >
-            <span id="askFirstLabel">Ask first</span>
-          </button>
-          <button type="button" id="overlayTestBtn" title="Draw a test pointer on the screen overlay">
-            <span class="btn-ico" aria-hidden="true">➚</span> Overlay
-          </button>
-          <button type="button" id="clearBtn" title="Clear turns">
-            <span class="btn-ico" aria-hidden="true">⌫</span> Clear
-          </button>
-          <button type="button" id="resetSpendBtn" title="Reset today/week totals">
-            <span class="btn-ico" aria-hidden="true">↺</span> Totals
-          </button>
-          <button
-            type="button"
-            id="rebootBtn"
-            title="Shut down hub + window and relaunch (hard restart)"
-          >
-            <span class="btn-ico" aria-hidden="true">⏻</span> Reboot
-          </button>
+          <details class="menu more-menu" id="moreMenu">
+            <summary class="menu-btn" title="More">
+              <span class="btn-ico" aria-hidden="true">⋯</span>
+              <span>More</span>
+              <span class="caret" aria-hidden="true"></span>
+            </summary>
+            <div class="menu-pop">
+              <button type="button" id="clearBtn" title="Clear turns">
+                <span class="btn-ico" aria-hidden="true">⌫</span> Clear turns
+              </button>
+              <button type="button" id="resetSpendBtn" title="Reset today/week totals">
+                <span class="btn-ico" aria-hidden="true">↺</span> Reset totals
+              </button>
+              <button
+                type="button"
+                id="rebootBtn"
+                title="Shut down hub + window and relaunch (hard restart)"
+              >
+                <span class="btn-ico" aria-hidden="true">⏻</span> Reboot
+              </button>
+            </div>
+          </details>
         </div>
       </header>
 
@@ -279,6 +334,7 @@
               <div class="app-list" id="appList">—</div>
             </div>
           </div>
+          <div class="mem-detail" id="memDetail" aria-label="Memory details"></div>
         </section>
 
         <!-- PIPELINE PULSE -->
@@ -504,6 +560,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js?v=task-graphs1" type="module"></script>
+    <script src="/app.js?v=pipe12" type="module"></script>
   </body>
 </html>

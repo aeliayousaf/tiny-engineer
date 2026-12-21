@@ -57,6 +57,8 @@ import {
 } from "./panels.mjs";
 import { playSpotify, SPOTIFY_TOOL_DEF } from "./spotify.mjs";
 import { runOpenPath, OPEN_PATH_TOOL_DEF } from "./open-path.mjs";
+import { runDiagram, DIAGRAM_TOOL_DEF } from "./diagram.mjs";
+import { runModel3d, MODEL3D_TOOL_DEF } from "./model3d.mjs";
 import {
   playYouTube,
   YOUTUBE_TOOL_DEF,
@@ -143,6 +145,8 @@ For physical actions (ring bell, raise hands, look around, twist, blink, close e
 For turn on/off / open / start / show / close my camera or webcam (dashboard live preview), call the dashboard_camera tool with on true or false. Never use open_app for camera/webcam. Do not describe what you see and do not take a snapshot for that ask.
 For open/launch/start/run app requests, call the open_app tool with the spoken app name, then a very short spoken ack. Do not invent paths.
 For opening a file or folder (open my Downloads folder, open the latest screenshot, open the budget spreadsheet), call open_path with a folder nickname in path or words from the name in query — never guess an absolute path, and never read a full path aloud. If it reports other_matches, mention the one you opened and offer that others exist only if the user seems unsure.
+When the user asks you to draw, diagram, map out or visually explain something (how code works, a process, a decision, an architecture), call show_diagram: type flow with 3 to 12 short boxes and arrows (diamond for decisions, round for start/end, labels like yes/no on decision arrows), or type mindmap for ideas grouped around one topic. Never pass coordinates. If it returns problems, fix them and call again. Then explain it in order in a few sentences. "Close the diagram" means show_diagram with close true.
+When the user asks you to 3D model, design, CAD or make a 3D printable object (a bracket, phone stand, box with lid, gear, mug, keychain…), call make_3d_model with action make and the full description including any sizes. For changes to the model just made (taller, wider, add holes, round the edges, different color) use action edit with only the change. "Show the model" = show, "open the 3D folder" = folder, "print it" / "open it in Bambu Studio" = slicer, "close the model" = close. It takes up to half a minute; afterwards say its name and overall size in one sentence. Never read file paths aloud.
 To play a song/artist on Spotify (play X on Spotify, put on X, play the song X), call play_spotify with the song/artist query — do not only open the Spotify app. play_spotify already opens Spotify, so for "open Spotify and play …" one play_spotify call is enough.
 To play or search a video/trailer/teaser/clip on YouTube (play X on YouTube, play the X trailer, watch X on YouTube), call play_youtube with the search query. It plays in the debug dashboard camera panel (over the live webcam if that is on) — do not also call play_spotify for trailers or YouTube asks. Always call play_youtube for a new ask; it replaces whatever is in the panel. Never say a video is already playing instead of calling the tool. For "open YouTube and play the Doomsday trailer", one play_youtube call is enough (skip bare open_app YouTube).
 When the user packs several asks into one sentence (open X and play Y, remind me and what's the weather, ring the bell then open Chrome), call EVERY needed tool in that same turn — multiple tool calls together. Do not stop after the first ask. If open + play is really one media ask (YouTube trailer, Spotify song), prefer the single play_* tool for that service.
@@ -213,6 +217,8 @@ const TOOLS = [
   SPOTIFY_TOOL_DEF,
   YOUTUBE_TOOL_DEF,
   OPEN_PATH_TOOL_DEF,
+  DIAGRAM_TOOL_DEF,
+  MODEL3D_TOOL_DEF,
   PC_STATS_TOOL_DEF,
   TOP_PROCESSES_TOOL_DEF,
   DASHBOARD_STATS_TOOL_DEF,
@@ -947,6 +953,12 @@ export async function runChatTool(name, args = {}, { userText = "", siblingTools
     }
   } else if (name === "open_path") {
     result = await runOpenPath(args);
+    if (result?.ok) acted = true;
+  } else if (name === "show_diagram") {
+    result = await runDiagram(args);
+    if (result?.ok) acted = true;
+  } else if (name === "make_3d_model") {
+    result = await runModel3d(args);
     if (result?.ok) acted = true;
   } else if (name === "dashboard_camera") {
     const on = args.on !== false && args.on !== 0;

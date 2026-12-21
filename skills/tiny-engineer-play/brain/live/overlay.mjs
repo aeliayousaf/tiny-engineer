@@ -115,12 +115,18 @@ function monitorSummary() {
 
 const WORD_NUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9 };
 
-/** User/model phrase -> monitor index. Empty or unclear -> the monitor under the mouse. */
+/**
+ * User/model phrase -> monitor index. Empty or unclear -> the main (Windows
+ * primary) monitor; "this / mouse / here" -> the monitor under the mouse.
+ */
 export function resolveMonitor(phrase, info) {
   const list = info?.monitors || [];
-  const fallback = info?.mouseIndex || info?.primaryIndex || 1;
+  const fallback = info?.primaryIndex || 1;
   const s = String(phrase ?? "").toLowerCase().trim();
-  if (!s || /\b(mouse|cursor|this|current|here)\b/.test(s)) return { index: fallback, how: "mouse" };
+  if (!s) return { index: fallback, how: "main" };
+  if (/\b(mouse|cursor|this|current|here)\b/.test(s)) {
+    return { index: info?.mouseIndex || fallback, how: "mouse" };
+  }
   // Number words only after monitor/screen ("the top one" is not monitor 1).
   const num =
     s.match(/\b(\d+)\b/)?.[1] ||
@@ -146,7 +152,16 @@ export function resolveMonitor(phrase, info) {
     }
   }
   if (best && bestScore >= 1) return { index: best.index, how: "name" };
-  return { index: fallback, how: "mouse" };
+  return { index: fallback, how: "main" };
+}
+
+/** Phrase -> {index, how, name, x, y, width, height} in physical screen pixels. */
+export function monitorRect(phrase) {
+  const info = listMonitorsSync() || cachedMonitors();
+  const pick = resolveMonitor(phrase, info);
+  const m = info?.monitors?.find((x) => x.index === pick.index) || info?.monitors?.[0];
+  if (!m) return { index: 1, how: "main", name: "main", x: 0, y: 0, width: 1920, height: 1080 };
+  return { index: m.index, how: pick.how, name: m.name || `monitor ${m.index}`, x: m.x, y: m.y, width: m.width, height: m.height };
 }
 
 export const OVERLAY_TOOL_DEFS = [
@@ -159,7 +174,7 @@ export const OVERLAY_TOOL_DEFS = [
         return (
           "Take a screenshot of one of the user's monitors and see it. Call before point_at, draw or click so you know where things are. Coordinates for other screen tools are pixels in this image." +
           (mons
-            ? ` The user has several monitors: ${mons}. Pass monitor when they name one ("left monitor", "screen 3", "the top one"); leave it empty to use the monitor their mouse is on. After looking, briefly say which monitor you looked at so they can correct you.`
+            ? ` The user has several monitors: ${mons}. Their main monitor is the primary ultrawide — that is the default: leave monitor empty unless they name another one ("left monitor", "screen 3", "the top one"); pass "mouse" only when they say this screen / where my mouse is. After looking, briefly say which monitor you looked at so they can correct you.`
             : "")
         );
       },
@@ -169,7 +184,7 @@ export const OVERLAY_TOOL_DEFS = [
           monitor: {
             type: "string",
             description:
-              "Which monitor: a number from the list, a name like 'main', 'top', 'bottom-left', 'left portrait', or empty for the monitor under the mouse.",
+              "Which monitor: a number from the list, a name like 'top', 'bottom-left', 'left portrait', 'mouse' for the one under the mouse, or empty for the main ultrawide (default).",
           },
         },
         additionalProperties: false,

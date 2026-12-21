@@ -90,6 +90,12 @@ export const PANEL_CATALOG = {
     url: "http://127.0.0.1:8766/bambu-camera",
     aliases: ["bambu", "x2d", "3dprinter", "3d-printer"],
   },
+  model3d: {
+    title: "Tiny Engineer · 3D Model",
+    // Local hub page: latest Sculta build in a rotating GLB viewer.
+    url: "http://127.0.0.1:8766/model3d",
+    aliases: ["3d model", "3dmodel", "3d-model", "model", "modelviewer", "sculta"],
+  },
 };
 
 export function panelCatalogIds() {
@@ -98,7 +104,7 @@ export function panelCatalogIds() {
 
 /** Short spoken list for "deploy what?" prompts. */
 export function panelCatalogSpeakList() {
-  return "Instagram, X, YouTube, Discord, Facebook, Reddit, Gmail, GitHub, Twitch, TikTok, LinkedIn, WhatsApp, Netflix, Spotify, Chrome, or the printer feed";
+  return "Instagram, X, YouTube, Discord, Facebook, Reddit, Gmail, GitHub, Twitch, TikTok, LinkedIn, WhatsApp, Netflix, Spotify, Chrome, the printer feed, or the 3D model viewer";
 }
 
 const ALIAS_TO_ID = (() => {
@@ -124,7 +130,11 @@ export function resolvePanel(id, urlOverride = "") {
   if (!nid) return { ok: false, error: `unknown panel "${id}"` };
   const meta = PANEL_CATALOG[nid];
   let url =
-    nid === "printer" ? `${panelHubBase()}/bambu-camera` : meta.url;
+    nid === "printer"
+      ? `${panelHubBase()}/bambu-camera`
+      : nid === "model3d"
+        ? `${panelHubBase()}/model3d`
+        : meta.url;
   const override = String(urlOverride || "").trim();
   if (override) {
     if (nid !== "chrome") {

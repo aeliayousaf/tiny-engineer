@@ -359,6 +359,7 @@ let recentEvents = [];
 let ledger = null;
 /** Soft daily ChatGPT token budget for the GPT tok ring (from hub env). */
 let openaiTokenBudget = 500_000;
+let geminiTokenBudget = 500_000;
 /** @type {any} */
 let elevenlabsQuota = null;
 
@@ -439,6 +440,8 @@ const el = {
   gaugeCreditsVal: document.getElementById("gaugeCreditsVal"),
   gaugeCreditsCap: document.getElementById("gaugeCreditsCap"),
   hostName: document.getElementById("hostName"),
+  topHost: document.getElementById("topHost"),
+  topHostState: document.getElementById("topHostState"),
   mCpuVal: document.getElementById("mCpuVal"),
   mMemVal: document.getElementById("mMemVal"),
   mGpuVal: document.getElementById("mGpuVal"),
@@ -451,6 +454,7 @@ const el = {
   appGraphs: document.getElementById("appGraphs"),
   appList: document.getElementById("appList"),
   appCount: document.getElementById("appCount"),
+  memDetail: document.getElementById("memDetail"),
 };
 
 /** @type {null | object} */
@@ -672,6 +676,64 @@ function renderAppGraphs(apps, memUsed) {
     cpuHtml;
 }
 
+/** Memory details: speed, used / available, and the programs using the most RAM. */
+function renderMemDetail(s) {
+  if (!el.memDetail) return;
+  const total = Number(s.memTotal) || 0;
+  const used = Number(s.memUsed) || 0;
+  const free = Number(s.memFree) || Math.max(0, total - used);
+  const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+  const barCls = pct >= 90 ? "crit" : pct >= 75 ? "warn" : "";
+
+  const sticks = Array.isArray(s.ramSticks) ? s.ramSticks : [];
+  const speed = Number(s.ramConfiguredMTs) || Number(s.ramRatedMTs) || 0;
+  const rated = Number(s.ramRatedMTs) || 0;
+  const speedTxt = speed
+    ? `${s.ramType ? `${escapeHtml(s.ramType)} · ` : ""}${speed} MT/s` +
+      (rated && rated !== speed ? ` <em>(rated ${rated})</em>` : "")
+    : s.ramType
+      ? escapeHtml(s.ramType)
+      : "speed n/a";
+  const sizes = sticks.map((r) => Number(r.capacityGb) || 0).filter((g) => g > 0);
+  const modulesTxt = sizes.length
+    ? sizes.every((g) => g === sizes[0])
+      ? `${sizes.length} × ${sizes[0]} GB`
+      : sizes.map((g) => `${g} GB`).join(" + ")
+    : "";
+
+  const procs = (Array.isArray(s.memProcs) ? s.memProcs : []).slice(0, 5);
+  const maxProc = Math.max(1, ...procs.map((p) => Number(p.mem) || 0));
+  const procHtml = procs.length
+    ? procs
+        .map((p, i) => {
+          const mem = Number(p.mem) || 0;
+          const color = TASK_COLORS[i % TASK_COLORS.length];
+          const share = total > 0 ? Math.round((mem / total) * 100) : 0;
+          const label = String(p.name).replace(/\.exe$/i, "");
+          const cnt = p.count > 1 ? ` <em>×${p.count}</em>` : "";
+          return (
+            `<div class="md-proc" title="${escapeHtml(`${p.name} · ${fmtBytes(mem)} · ${p.count} process${p.count === 1 ? "" : "es"}`)}">` +
+            `<span class="md-pname"><i style="background:${color}"></i>${escapeHtml(label)}${cnt}</span>` +
+            `<span class="md-ptrack"><i style="width:${((mem / maxProc) * 100).toFixed(1)}%;background:${color}"></i></span>` +
+            `<span class="md-pval">${fmtBytes(mem)} <em>${share}%</em></span>` +
+            `</div>`
+          );
+        })
+        .join("")
+    : `<div class="md-empty">Sampling…</div>`;
+
+  el.memDetail.innerHTML =
+    `<div class="md-head"><span class="qa-label">Memory</span>` +
+    `<span class="md-speed">${speedTxt}${modulesTxt ? ` <em>· ${escapeHtml(modulesTxt)}</em>` : ""}</span></div>` +
+    `<div class="bar md-bar ${barCls}"><i style="width:${pct.toFixed(1)}%"></i></div>` +
+    `<div class="md-stats">` +
+    `<div><span>Used</span><strong>${fmtBytes(used)}</strong><em>${pct.toFixed(0)}%</em></div>` +
+    `<div><span>Available</span><strong>${fmtBytes(free)}</strong><em>${(100 - pct).toFixed(0)}%</em></div>` +
+    `<div><span>Total</span><strong>${fmtBytes(total)}</strong></div>` +
+    `</div>` +
+    `<div class="md-procs"><div class="md-sub">Top memory users</div>${procHtml}</div>`;
+}
+
 function drawSpark(svg, hist, className) {
   if (!svg) return;
   const pts = Array.isArray(hist) ? hist : [];
@@ -750,6 +812,7 @@ function renderMachine() {
   const s = systemStats;
   if (!s || !s.ok) {
     if (el.hostName) el.hostName.textContent = "—";
+    if (el.topHost) el.topHost.textContent = "—";
     setMachineGauge("cpu", 0, "—");
     setMachineGauge("mem", 0, "—");
     setMachineGauge("gpu", 0, "—");
@@ -757,10 +820,12 @@ function renderMachine() {
     if (el.netList) el.netList.textContent = "—";
     if (el.appList) el.appList.textContent = "—";
     if (el.appGraphs) el.appGraphs.innerHTML = "";
+    if (el.memDetail) el.memDetail.innerHTML = "";
     if (el.appCount) el.appCount.textContent = "";
     return;
   }
   if (el.hostName) el.hostName.textContent = s.hostname || "host";
+  if (el.topHost) el.topHost.textContent = s.hostname || "host";
   const cpu = Number(s.cpu) || 0;
   const memPct = Number(s.memPct) || 0;
   setMachineGauge("cpu", cpu / 100, `${cpu.toFixed(0)}%`);
@@ -784,6 +849,7 @@ function renderMachine() {
   } else {
     setMachineGauge("gpu", 0, "n/a", { title: "No NVIDIA GPU temp", heat: null });
   }
+  renderMemDetail(s);
   drawSpark(el.cpuSpark, s.cpuHist, "cpu");
   drawSpark(el.memSpark, s.memHist, "mem");
   drawNetGraph(el.netGraph, s.netRecvHist, s.netSentHist);
@@ -876,7 +942,7 @@ function renderMachine() {
             a.cpuPct != null && Number.isFinite(Number(a.cpuPct))
               ? `<span class="app-cpu">${Number(a.cpuPct).toFixed(1)}% CPU</span>`
               : "";
-          return `<div class="app-row" title="${escapeHtml(a.name)} · pid ${a.pid}">
+          return `<div class="app-row" data-pid="${Number(a.pid) || 0}" data-name="${escapeHtml(label)}" title="${escapeHtml(a.name)} · pid ${a.pid} · right-click or long-press to end">
             <span class="app-name"><i class="app-dot" style="background:${color}"></i>${escapeHtml(showName ? a.name : label)}${cpuBadge}</span>
             <span class="app-mem">${fmtBytes(mem)}<em class="app-pct"> · ${sharePct}%</em></span>
             <div class="app-viz">
@@ -890,6 +956,169 @@ function renderMachine() {
     }
   }
 }
+
+/* ——— Open apps: right-click / long-press → End task ——— */
+const LONG_PRESS_MS = 550;
+let appMenuEl = null;
+/** After a long-press, eat the click from lifting the finger (Infinity = finger still down). */
+let swallowClickUntil = 0;
+
+function closeAppMenu() {
+  appMenuEl?.remove();
+  appMenuEl = null;
+}
+
+function placeAppMenu(menu, x, y) {
+  const r = menu.getBoundingClientRect();
+  const left = Math.max(6, Math.min(x, window.innerWidth - r.width - 6));
+  const top = Math.max(6, Math.min(y, window.innerHeight - r.height - 6));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function showAppMenu(pid, name, x, y) {
+  closeAppMenu();
+  if (!pid) return;
+  const menu = document.createElement("div");
+  menu.className = "app-menu glass";
+  menu.setAttribute("role", "menu");
+  document.body.appendChild(menu);
+  appMenuEl = menu;
+
+  const render = (html) => {
+    menu.innerHTML = html;
+    placeAppMenu(menu, x, y);
+  };
+  const ask = (force) =>
+    render(
+      `<div class="app-menu-title">${force ? "Force kill" : "End"} ${escapeHtml(name)}?</div>` +
+        `<div class="app-menu-note">${
+          force ? "Unsaved work will be lost." : "The app may ask to save first."
+        }</div>` +
+        `<div class="app-menu-row"><button type="button" class="danger-btn" data-act="${
+          force ? "kill" : "end"
+        }">${force ? "Kill" : "End task"}</button><button type="button" data-act="cancel">Cancel</button></div>`
+    );
+
+  render(
+    `<div class="app-menu-title">${escapeHtml(name)}</div>` +
+      `<button type="button" data-act="ask-end">End task</button>` +
+      `<button type="button" class="danger-btn" data-act="ask-kill">Force kill</button>` +
+      `<button type="button" data-act="cancel">Cancel</button>`
+  );
+
+  menu.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const act = ev.target.closest("button")?.dataset.act;
+    if (!act) return;
+    if (act === "cancel") return closeAppMenu();
+    if (act === "ask-end") return ask(false);
+    if (act === "ask-kill") return ask(true);
+    const force = act === "kill";
+    render(`<div class="app-menu-title">${force ? "Killing" : "Closing"} ${escapeHtml(name)}…</div>`);
+    let r;
+    try {
+      const res = await fetch("/apps/end", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pid, force }),
+      });
+      r = await res.json().catch(() => ({ ok: res.ok }));
+    } catch (err) {
+      r = { ok: false, error: String(err?.message || err) };
+    }
+    if (appMenuEl !== menu) return;
+    render(
+      r.ok
+        ? `<div class="app-menu-title">${force ? "Killed" : "Close sent to"} ${escapeHtml(name)}</div>`
+        : `<div class="app-menu-title">Could not end ${escapeHtml(name)}</div><div class="app-menu-note">${escapeHtml(
+            r.error || "failed"
+          )}</div>`
+    );
+    setTimeout(() => {
+      if (appMenuEl === menu) closeAppMenu();
+    }, r.ok ? 1400 : 3200);
+  });
+}
+
+function appRowInfo(target) {
+  const row = target instanceof Element ? target.closest(".app-row") : null;
+  if (!row) return null;
+  return { pid: Number(row.dataset.pid) || 0, name: row.dataset.name || "app" };
+}
+
+if (el.appList) {
+  // Own the right-click here so the window's opacity menu doesn't open instead.
+  el.appList.addEventListener("contextmenu", (ev) => {
+    const info = appRowInfo(ev.target);
+    if (!info) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (appMenuEl) return; // touch long-press already opened it
+    showAppMenu(info.pid, info.name, ev.clientX, ev.clientY);
+  });
+
+  // Touch / pen long-press. Rows re-render every stats tick, so remember the pid now.
+  let press = null;
+  const cancelPress = () => {
+    if (press) clearTimeout(press.timer);
+    press = null;
+  };
+  el.appList.addEventListener("pointerdown", (ev) => {
+    if (ev.pointerType === "mouse") return;
+    const info = appRowInfo(ev.target);
+    if (!info) return;
+    cancelPress();
+    press = {
+      x: ev.clientX,
+      y: ev.clientY,
+      timer: setTimeout(() => {
+        const p = press;
+        press = null;
+        if (!p || appMenuEl) return;
+        swallowClickUntil = Infinity;
+        navigator.vibrate?.(30);
+        showAppMenu(info.pid, info.name, p.x, p.y);
+      }, LONG_PRESS_MS),
+    };
+  });
+  el.appList.addEventListener("pointermove", (ev) => {
+    if (press && Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > 12) cancelPress();
+  });
+  for (const t of ["pointerup", "pointercancel", "pointerleave"]) {
+    el.appList.addEventListener(t, cancelPress);
+  }
+}
+document.addEventListener(
+  "pointerup",
+  () => {
+    if (swallowClickUntil === Infinity) swallowClickUntil = Date.now() + 500;
+  },
+  true
+);
+
+// The finger lift after a long-press must not also zoom the card.
+document.addEventListener(
+  "click",
+  (ev) => {
+    const inMenu = appMenuEl?.contains(ev.target);
+    if (!inMenu && Date.now() < swallowClickUntil) {
+      swallowClickUntil = 0;
+      ev.stopPropagation();
+      ev.preventDefault();
+      return;
+    }
+    if (appMenuEl && !inMenu) {
+      closeAppMenu();
+      ev.stopPropagation();
+      ev.preventDefault();
+    }
+  },
+  true
+);
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && appMenuEl) closeAppMenu();
+});
 
 function fmtDuration(ms) {
   const n = Number(ms);
@@ -944,10 +1173,10 @@ function tickClock() {
   if (el.clock) {
     const d = new Date();
     el.clock.textContent = d.toLocaleTimeString([], {
-      hour: "2-digit",
+      hour: "numeric",
       minute: "2-digit",
-      second: "2-digit",
     });
+    el.clock.title = d.toLocaleString();
   }
   const turn = activeTurn();
   if (turnTotalPending(turn)) renderTurnTotal(turn);
@@ -976,7 +1205,7 @@ let musicDance = "on";
 function setMusicDanceUi(mode) {
   musicDance = mode === "off" ? "off" : "on";
   const off = musicDance === "off";
-  if (el.musicDanceLabel) el.musicDanceLabel.textContent = off ? "Dance off" : "Dance on";
+  if (el.musicDanceLabel) el.musicDanceLabel.textContent = off ? "Dance Off" : "Dance On";
   if (el.musicDanceIco) el.musicDanceIco.textContent = off ? "🚫" : "💃";
   if (el.musicDanceBtn) {
     el.musicDanceBtn.classList.toggle("off", off);
@@ -1081,6 +1310,61 @@ let lastVoiceModeKey = "";
 /** The "Live · …" chip was removed (the pipeline shows live state); kept so callers stay valid. */
 function setLiveStatusUi(_status) {}
 
+/** True while the mic is open waiting for speech; the Listening card glows yellow. */
+let micLive = false;
+
+/** "Hey Jarvis" / F8: zoom the speak pipeline open, then fold it back once things go quiet. */
+const AUTO_COLLAPSE_MS = 10_000;
+let heroAutoExpanded = false;
+let autoCollapseTimer = 0;
+
+function touchAutoCollapse() {
+  if (!heroAutoExpanded) return;
+  if (autoCollapseTimer) clearTimeout(autoCollapseTimer);
+  autoCollapseTimer = setTimeout(() => {
+    autoCollapseTimer = 0;
+    // User folded it themselves (or opened another card): nothing to do.
+    if (!el.hero || scrollExpandCard !== el.hero) {
+      heroAutoExpanded = false;
+      return;
+    }
+    const t = activeTurn();
+    const busy =
+      micLive || (t && Object.values(t.stages || {}).some((s) => s && s.status === "active"));
+    if (busy) {
+      touchAutoCollapse();
+      return;
+    }
+    heroAutoExpanded = false;
+    clearScrollExpand({ animate: true });
+  }, AUTO_COLLAPSE_MS);
+}
+
+function autoExpandHero() {
+  if (!el.hero || scrollExpandClearing) return;
+  if (scrollExpandCard === el.hero) {
+    touchAutoCollapse();
+    return;
+  }
+  if (scrollExpandCard) return; // user has another card zoomed
+  setScrollExpandCard(el.hero);
+  heroAutoExpanded = true;
+  touchAutoCollapse();
+}
+
+function setMicLiveUi(state) {
+  const on = !!state?.on;
+  if (on && (state.kind === "wake" || state.kind === "record")) autoExpandHero();
+  else touchAutoCollapse();
+  if (on === micLive) return;
+  micLive = on;
+  try {
+    renderFlow(activeTurn());
+  } catch {
+    /* flow not ready yet */
+  }
+}
+
 function setActionsUi(actions) {
   if (!actions) return;
   actionsState = { ...actionsState, ...actions };
@@ -1089,7 +1373,7 @@ function setActionsUi(actions) {
     el.actionsBtn.classList.toggle("off", !on);
     el.actionsBtn.setAttribute("aria-pressed", on ? "true" : "false");
   }
-  if (el.actionsLabel) el.actionsLabel.textContent = on ? "Actions on" : "Actions off";
+  if (el.actionsLabel) el.actionsLabel.textContent = on ? "Actions On" : "Actions Off";
   if (el.askFirstBtn) {
     el.askFirstBtn.hidden = !on;
     el.askFirstBtn.classList.toggle("off", !actionsState.askBeforeRisky);
@@ -1193,6 +1477,10 @@ function applySnapshot(data) {
     const n = Number(data.openaiTokenBudget);
     if (Number.isFinite(n) && n > 0) openaiTokenBudget = n;
   }
+  if (data.geminiTokenBudget != null) {
+    const n = Number(data.geminiTokenBudget);
+    if (Number.isFinite(n) && n > 0) geminiTokenBudget = n;
+  }
   if (data.elevenlabsQuota) elevenlabsQuota = data.elevenlabsQuota;
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
@@ -1201,6 +1489,7 @@ function applySnapshot(data) {
   if (data.voiceMode) setVoiceModeUi(data);
   if (data.actions) setActionsUi(data.actions);
   if (data.liveStatus) setLiveStatusUi(data.liveStatus);
+  if (data.micLive) setMicLiveUi(data.micLive);
   if (data.ttsProvider) {
     setTtsProviderUi(data.ttsProvider, data.ttsProviderLabel);
   }
@@ -1242,6 +1531,7 @@ setInterval(() => {
 }, 1000);
 
 function mergeEvent(msg) {
+  touchAutoCollapse();
   if (msg.event) {
     recentEvents.push(msg.event);
     if (recentEvents.length > 300) recentEvents = recentEvents.slice(-200);
@@ -1411,34 +1701,224 @@ function detailPreview(id, stage) {
   return "";
 }
 
-function enableDetailScroll(detailEl, { force = false } = {}) {
-  const inner = detailEl.querySelector(".stage-detail-scroll");
-  if (!inner) return;
-  if (
-    !force &&
-    detailEl.dataset.scrollText === inner.textContent &&
-    detailEl.dataset.scrollSized === "1"
-  ) {
-    return;
+/** Line icons (24×24, stroke) for pipeline cards. */
+const PIPE_ICONS = {
+  wake: '<path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  live_connect: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
+  listening:
+    '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/>',
+  stt: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  command: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
+  eyes_capture: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
+  eyes_analyze: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  brain:
+    '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+  tools:
+    '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+  answer: '<path d="M4 5h16v11H9l-5 4z"/>',
+  cursor: '<path d="M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z"/>',
+  anim: '<circle cx="12" cy="4.5" r="2"/><path d="M12 7v7M7 10l5-2 5 2M9 21l3-7 3 7"/>',
+  speak: '<path d="M4 5h16v11H9l-5 4z"/><path d="M8 10h8"/>',
+  tts: '<path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/>',
+  play: '<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
+  done: '<path d="M5 21V4M5 4h13l-2.5 4L18 12H5"/>',
+  error: '<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17v.5"/>',
+};
+
+const PIPE_CLOCK =
+  '<svg viewBox="0 0 24 24" class="pc-mini" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+
+function pipePill(id, status) {
+  if (status === "active") {
+    if (id === "play") return "Playing";
+    if (id === "listening") return "Listening";
+    if (id === "brain") return "Thinking";
+    return "Running";
   }
-  detailEl.dataset.scrollText = inner.textContent;
-  detailEl.dataset.scrollSized = "0";
-  detailEl.classList.remove("scrolling");
-  detailEl.style.removeProperty("--scroll-dist");
-  detailEl.style.removeProperty("--scroll-dur");
-  // Two frames: wait for flex max-height to settle, then measure overflow.
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      const overflow = inner.scrollHeight - detailEl.clientHeight;
-      detailEl.dataset.scrollSized = "1";
-      if (overflow <= 2) return;
-      detailEl.classList.add("scrolling");
-      detailEl.style.setProperty("--scroll-dist", `${overflow}px`);
-      const secs = Math.max(6, Math.min(18, 5 + overflow / 12));
-      detailEl.style.setProperty("--scroll-dur", `${secs}s`);
-    });
-  });
+  if (status === "done") return "Complete";
+  if (status === "error") return "Error";
+  if (status === "skipped") return "Skipped";
+  return "Waiting";
 }
+
+/** Decorative waveform; heights are deterministic per seed so re-renders don't jitter. */
+function pipeWave(seed, n = 44) {
+  let bars = "";
+  for (let i = 0; i < n; i++) {
+    const env = Math.sin((i / (n - 1)) * Math.PI);
+    const v = 0.16 + env * (0.4 + 0.42 * Math.abs(Math.sin(i * 1.7 + seed) * Math.cos(i * 0.6 + seed * 2)));
+    bars += `<i style="height:${Math.round(v * 100)}%;--d:${((i % 9) * 0.08).toFixed(2)}s"></i>`;
+  }
+  return `<div class="pc-wave">${bars}</div>`;
+}
+
+function pipeMs(st) {
+  return st.ms != null ? `${Math.round(st.ms)} ms` : st.status === "active" ? "…" : "—";
+}
+
+function pipeFoot(st, extra = "") {
+  return `${PIPE_CLOCK}<span>${pipeMs(st)}${extra ? ` · ${escapeHtml(extra)}` : ""}</span>`;
+}
+
+const pipeOk = (text) => `<span class="pc-ok">✓ ${escapeHtml(text)}</span>`;
+const pipeDim = (text) => `<span class="pc-dim">${escapeHtml(text)}</span>`;
+const pipeKv = (k, v) => `<div class="pc-kv"><span>${escapeHtml(k)}:</span> <b>${escapeHtml(v)}</b></div>`;
+const pipeText = (t, cls = "") => `<p class="pc-text ${cls}">${escapeHtml(t)}</p>`;
+
+/** Body + footer HTML for one pipeline card, from the stage's debug-event detail. */
+function pipeContent(id, st, turn) {
+  const d = st.detail || {};
+  const done = st.status === "done";
+  const active = st.status === "active";
+  switch (id) {
+    case "wake": {
+      const hotkey = /toggle/i.test(String(d.mode || ""));
+      return {
+        body:
+          pipeText(hotkey ? "F8 hotkey" : "\u201CHey Jarvis\u201D", "pc-quote") +
+          (done
+            ? pipeOk(hotkey ? "Hotkey pressed" : "Wake word detected")
+            : pipeDim(active ? "Waking…" : "Waiting for wake word")),
+        foot: pipeFoot(st),
+      };
+    }
+    case "listening":
+      return {
+        body:
+          pipeWave(1.3) +
+          (done ? pipeOk("User speech captured") : pipeDim(active ? "Listening…" : "Mic idle")),
+        foot: `${PIPE_CLOCK}<span>${
+          st.ms != null ? `${(st.ms / 1000).toFixed(1)} s audio` : active ? "recording…" : "—"
+        }</span>`,
+      };
+    case "stt": {
+      if (st.status === "error") {
+        const msg = d.error === "empty transcript" ? "No speech detected" : String(d.error || "STT failed");
+        return { body: pipeText(msg, "pc-err"), foot: pipeFoot(st) };
+      }
+      const t = d.transcript || turn.question || "";
+      const extra = d.deepgram_stt ? "Deepgram" : done ? "Final transcript" : "";
+      return {
+        body: t ? pipeText(t) : pipeText(active ? "Transcribing…" : "—", "pc-dim"),
+        foot: pipeFoot(st, extra),
+      };
+    }
+    case "command": {
+      const tool = turn.stages?.tools?.detail?.tool;
+      const intent = d.hard_stop
+        ? "session.stop"
+        : tool
+          ? String(tool).replace(/_/g, ".")
+          : turn.stages?.brain
+            ? "chat.reply"
+            : "—";
+      const ask = String(d.transcript || turn.question || "—");
+      return {
+        body: pipeKv("Intent", intent) + pipeKv("Request", ask.length > 52 ? `${ask.slice(0, 51)}…` : ask),
+        foot: pipeFoot(st),
+      };
+    }
+    case "brain": {
+      const c = d.chatgpt || d.gemini || null;
+      const name = stageLabel(id, st);
+      const segs = 24;
+      let segHtml = "";
+      for (let i = 0; i < segs; i++) segHtml += `<i${done ? ' class="on"' : ""} style="--i:${i}"></i>`;
+      const extra = c
+        ? `${fmtInt(c.total_tokens)} tokens · ${fmtUsd(c.usd)}`
+        : d.deterministic
+          ? `direct · ${d.deterministic}`
+          : "";
+      return {
+        body:
+          pipeKv("Model", c?.model ? `${name} · ${c.model}` : name) +
+          `<div class="pc-sub">${done ? "Output" : "Streaming output"}:</div>` +
+          `<div class="pc-segs${active ? " streaming" : ""}">${segHtml}</div>`,
+        foot: pipeFoot(st, extra),
+      };
+    }
+    case "tools":
+      return {
+        body:
+          pipeKv("Tool", d.tool || "—") +
+          (d.summary ? pipeKv("Result", String(d.summary)) : d.ok != null ? pipeKv("Result", d.ok ? "ok" : "failed") : ""),
+        foot: pipeFoot(st),
+      };
+    case "answer": {
+      const t = turn.answer || d.reply || "";
+      return {
+        body: t ? pipeText(t) : pipeText(active ? "Composing…" : "—", "pc-dim"),
+        foot: done || t ? pipeOk("Response ready") : pipeFoot(st),
+      };
+    }
+    case "tts": {
+      const chars =
+        d.elevenlabs?.characters ?? d.openai_tts?.characters ?? d.fish_tts?.characters ?? d.deepgram_tts?.characters;
+      const bits = [];
+      if (chars != null) bits.push(`${fmtInt(chars)} chars`);
+      if (d.elevenlabs?.character_cost != null) bits.push(`${fmtInt(d.elevenlabs.character_cost)} credits`);
+      return {
+        body: pipeKv("Provider", stageLabel(id, st)) + pipeWave(4.1),
+        foot: pipeFoot(st, bits.join(" · ")),
+      };
+    }
+    case "play": {
+      const dur = Number(d.duration_ms) || 0;
+      const played = st.ms != null ? Number(st.ms) : 0;
+      const total = dur || played;
+      const timeTxt = total
+        ? `${((done ? played : 0) / 1000).toFixed(1)} / ${(total / 1000).toFixed(1)} s`
+        : "—";
+      const live = active && st.startedAt && dur ? ` data-play-start="${st.startedAt}" data-play-dur="${dur}"` : "";
+      let foot = pipeFoot(st);
+      if (d.interrupted) {
+        foot = `<span class="pc-warn">⏹ Interrupted after ${(Number(d.heard_ms || played) / 1000).toFixed(1)} s</span>`;
+      } else if (done) foot = pipeOk("Playback finished");
+      else if (active) foot = pipeDim("Speaking on robot…");
+      return {
+        body:
+          pipeKv("Output", "Robot speaker") +
+          pipeWave(2.2) +
+          `<div class="pc-progress"${live}><span class="pc-track"><i style="width:${done ? 100 : 0}%"></i></span>` +
+          `<span class="pc-time">${timeTxt}</span></div>`,
+        foot,
+      };
+    }
+    case "done": {
+      const total =
+        done && st.endedAt && turn.startedAt ? `${((st.endedAt - turn.startedAt) / 1000).toFixed(1)} s total` : "";
+      return {
+        body: done
+          ? pipeText("Turn complete")
+          : pipeText(stagePastStart(turn.stages?.play) ? "Waiting for playback" : "Waiting for pipeline", "pc-dim"),
+        foot: total ? `${PIPE_CLOCK}<span>${total}</span>` : pipeFoot(st),
+      };
+    }
+    case "error":
+      return { body: pipeText(String(d.error || "Error"), "pc-err"), foot: pipeFoot(st) };
+    default: {
+      const t = detailPreview(id, st);
+      return {
+        body: t ? pipeText(t) : pipeText(active ? "Working…" : "—", "pc-dim"),
+        foot: pipeFoot(st),
+      };
+    }
+  }
+}
+
+// Advance the Playback card's progress bar between hub events.
+setInterval(() => {
+  for (const p of document.querySelectorAll(".pc-progress[data-play-start]")) {
+    const start = Number(p.dataset.playStart);
+    const dur = Number(p.dataset.playDur);
+    if (!dur) continue;
+    const t = Math.max(0, Math.min(dur, Date.now() - start));
+    const bar = p.querySelector(".pc-track i");
+    const time = p.querySelector(".pc-time");
+    if (bar) bar.style.width = `${(t / dur) * 100}%`;
+    if (time) time.textContent = `${(t / 1000).toFixed(1)} / ${(dur / 1000).toFixed(1)} s`;
+  }
+}, 200);
 
 function connectorClass(st, next) {
   let cls = "connector";
@@ -1480,18 +1960,6 @@ function visibleStageIds(turn) {
   return ids;
 }
 
-function ensureStageHud(card) {
-  if (card.querySelector(".stage-hud")) return;
-  const hud = document.createElement("span");
-  hud.className = "stage-hud";
-  hud.setAttribute("aria-hidden", "true");
-  hud.innerHTML =
-    '<i class="ch tl"></i><i class="ch tr"></i><i class="ch bl"></i><i class="ch br"></i>' +
-    '<span class="stage-hud-rail"></span><span class="stage-hud-ticks"></span>' +
-    '<span class="stage-hud-node"></span>';
-  card.prepend(hud);
-}
-
 /** Stages that time the user talking or the robot speaking, not processing. */
 const NON_LATENCY_STAGES = new Set(["listening", "play"]);
 
@@ -1511,41 +1979,38 @@ function longestStageId(stages, ids) {
   return bestId;
 }
 
-function patchStageCard(card, id, st, { longest = false } = {}) {
+function patchPipeCard(card, id, st, turn, num, { longest = false } = {}) {
+  // Mic open (waiting for speech) forces the Listening card active, even on a finished turn.
+  const mic = id === "listening" && micLive;
+  if (mic) st = { ...st, status: "active", detail: { ...(st.detail || {}), error: false } };
   const status = st.status || "pending";
-  card.className = `stage ${status}${longest ? " longest" : ""}`;
+  card.className = `pcard ${status}${longest ? " longest" : ""}${mic ? " mic-live" : ""}`;
   card.dataset.stageId = id;
   if (longest) card.title = "Longest processing stage (excludes listening and playback)";
   else card.removeAttribute("title");
-  ensureStageHud(card);
-  const ico = card.querySelector(".stage-ico");
-  const name = card.querySelector(".stage-name");
-  const ms = card.querySelector(".stage-ms");
-  const det = card.querySelector(".stage-detail");
-  const scroll = det?.querySelector(".stage-detail-scroll");
-  if (ico) ico.textContent = STAGE_ICONS[id] || "•";
-  if (name) name.textContent = stageLabel(id, st);
-  if (ms) {
-    ms.textContent =
-      st.ms != null
-        ? `${Math.round(st.ms)} ms`
-        : status === "active"
-          ? "…"
-          : "—";
+  const { body, foot } = pipeContent(id, st, turn);
+  const html =
+    `<div class="pc-head"><svg viewBox="0 0 24 24" class="pc-ico" aria-hidden="true">${
+      PIPE_ICONS[id] || PIPE_ICONS.tools
+    }</svg><span class="pc-num">${String(num).padStart(2, "0")}</span>` +
+    `<span class="pc-name">${escapeHtml(stageLabel(id, st))}</span>` +
+    `<span class="pc-pill">${pipePill(id, status)}</span></div>` +
+    `<div class="pc-body">${body}</div><div class="pc-foot">${foot}</div>`;
+  if (card.dataset.html !== html) {
+    card.innerHTML = html;
+    card.dataset.html = html;
   }
-  const text = detailPreview(id, st);
-  if (scroll) {
-    const changed = scroll.textContent !== text;
-    if (changed) scroll.textContent = text;
-    if (text) enableDetailScroll(det, { force: changed });
-  }
+}
+
+/** Cards per row in the snake layout, from the flow's width. */
+function pipeCols() {
+  const w = el.flow?.clientWidth || el.hero?.clientWidth || 420;
+  return w >= 760 ? 3 : w >= 470 ? 2 : 1;
 }
 
 function estimateFlowRows(stageCount) {
   if (!stageCount) return 1;
-  const width = el.flow?.clientWidth || el.hero?.clientWidth || 420;
-  const cols = Math.max(1, Math.floor((width + 4) / 148));
-  return Math.max(1, Math.ceil(stageCount / cols));
+  return Math.max(1, Math.ceil(stageCount / pipeCols()));
 }
 
 function syncHeroFlowMeta(stageCount) {
@@ -1618,61 +2083,80 @@ function renderFlow(turn) {
     return;
   }
   el.idleHint.classList.add("hidden");
+  el.flow.classList.add("pipe");
 
   const stages = turn.stages || {};
   const ids = visibleStageIds(turn);
   const longest = longestStageId(stages, ids);
-  const idKey = ids.join(",");
+  const cols = pipeCols();
+  const idKey = `${ids.join(",")}|${cols}`;
   const sameLayout =
     el.flow.dataset.turnId === turn.id && el.flow.dataset.ids === idKey;
 
   syncHeroFlowMeta(ids.length);
 
-  if (sameLayout) {
-    const cards = [...el.flow.querySelectorAll(".stage")];
-    const connectors = [...el.flow.querySelectorAll(".connector")];
-    ids.forEach((id, i) => {
-      const st = stages[id] || { status: "pending", ms: null, detail: {} };
-      const card = cards[i];
-      if (card) patchStageCard(card, id, st, { longest: id === longest });
-      if (i < ids.length - 1 && connectors[i]) {
-        const next = stages[ids[i + 1]];
-        connectors[i].className = connectorClass(st, next);
-      }
+  // Snake layout: rows alternate direction; cards sit on odd grid columns/rows,
+  // arrows in the gaps between them (and a down-arrow where a row wraps).
+  if (!sameLayout) {
+    el.flow.innerHTML = "";
+    el.flow.dataset.turnId = turn.id;
+    el.flow.dataset.ids = idKey;
+    el.flow.style.gridTemplateColumns = Array.from({ length: cols }, () => "minmax(0, 1fr)").join(
+      " var(--pipe-gap) "
+    );
+    // Card rows alternate with arrow rows. Zoomed view splits the height evenly so
+    // every card fits without scrolling; the normal view sizes rows to content.
+    const rowCount = Math.max(1, Math.ceil(ids.length / cols));
+    el.flow.style.setProperty(
+      "--pipe-rows-auto",
+      Array.from({ length: rowCount }, () => "auto").join(" var(--pipe-vgap) ")
+    );
+    el.flow.style.setProperty(
+      "--pipe-rows-fit",
+      Array.from({ length: rowCount }, () => "minmax(0, 1fr)").join(" var(--pipe-vgap) ")
+    );
+    const pos = ids.map((_, i) => {
+      const r = Math.floor(i / cols);
+      const c = r % 2 ? cols - 1 - (i % cols) : i % cols;
+      return { r, c };
     });
-    scheduleHeroResize();
-    return;
+    ids.forEach((id, i) => {
+      const card = document.createElement("div");
+      card.className = "pcard";
+      card.style.gridRow = String(pos[i].r * 2 + 1);
+      card.style.gridColumn = String(pos[i].c * 2 + 1);
+      el.flow.appendChild(card);
+      if (i === ids.length - 1) return;
+      const a = pos[i];
+      const b = pos[i + 1];
+      const conn = document.createElement("div");
+      conn.className = "pconn";
+      if (a.r === b.r) {
+        conn.dataset.dir = b.c > a.c ? "right" : "left";
+        conn.style.gridRow = String(a.r * 2 + 1);
+        conn.style.gridColumn = String(Math.min(a.c, b.c) * 2 + 2);
+      } else {
+        conn.dataset.dir = "down";
+        conn.dataset.side = cols === 1 ? "center" : a.c === cols - 1 ? "end" : "start";
+        conn.style.gridRow = String(a.r * 2 + 2);
+        conn.style.gridColumn = String(a.c * 2 + 1);
+      }
+      conn.innerHTML = '<span class="pconn-line"></span><span class="pconn-head"></span>';
+      el.flow.appendChild(conn);
+    });
   }
 
-  el.flow.innerHTML = "";
-  el.flow.dataset.turnId = turn.id;
-  el.flow.dataset.ids = idKey;
-
+  const cards = el.flow.querySelectorAll(":scope > .pcard");
+  const conns = el.flow.querySelectorAll(":scope > .pconn");
   ids.forEach((id, i) => {
     const st = stages[id] || { status: "pending", ms: null, detail: {} };
-    const card = document.createElement("div");
-    card.innerHTML = `
-      <span class="stage-hud" aria-hidden="true">
-        <i class="ch tl"></i><i class="ch tr"></i><i class="ch bl"></i><i class="ch br"></i>
-        <span class="stage-hud-rail"></span>
-        <span class="stage-hud-ticks"></span>
-        <span class="stage-hud-node"></span>
-      </span>
-      <span class="stage-ico" aria-hidden="true"></span>
-      <span class="stage-name"></span>
-      <span class="stage-ms"></span>
-      <span class="stage-detail"><span class="stage-detail-scroll"></span></span>
-    `;
-    patchStageCard(card, id, st, { longest: id === longest });
-    el.flow.appendChild(card);
-
-    if (i < ids.length - 1) {
-      const next = stages[ids[i + 1]];
-      const connector = document.createElement("div");
-      connector.className = connectorClass(st, next);
-      connector.innerHTML =
-        '<div class="connector-line"></div><div class="connector-packet" aria-hidden="true"></div><div class="connector-head"></div>';
-      el.flow.appendChild(connector);
+    if (cards[i]) patchPipeCard(cards[i], id, st, turn, i + 1, { longest: id === longest });
+    if (conns[i]) {
+      const dir = conns[i].dataset.dir;
+      const side = conns[i].dataset.side;
+      conns[i].className = connectorClass(st, stages[ids[i + 1]]).replace("connector", "pconn");
+      conns[i].dataset.dir = dir;
+      if (side) conns[i].dataset.side = side;
     }
   });
   scheduleHeroResize();
@@ -1775,13 +2259,12 @@ function renderGauges(turn) {
   const brainName = brainKey === "gemini" ? "Gemini Live" : "ChatGPT";
   if (el.gaugeTokensCap) el.gaugeTokensCap.textContent = brainKey === "gemini" ? "Gemini tok" : "GPT tok";
   const tok = ledger?.today?.[brainKey]?.total_tokens ?? turn?.spend?.[brainKey]?.total_tokens;
-  // OpenAI has no prepaid "tokens left" wallet on a normal API key (unlike
-  // ElevenLabs). The number is today's real usage from chat `usage` totals;
-  // the ring is vs a soft daily budget (hub OPENAI_DAILY_TOKEN_BUDGET).
-  const tokCap = Math.max(
-    1,
-    Number(openaiTokenBudget) > 0 ? Number(openaiTokenBudget) : 500_000
-  );
+  // Neither OpenAI nor Gemini exposes a "tokens left" wallet or a daily token
+  // quota to an API key. The number is today's usage as reported per turn; the
+  // ring is vs a self-set soft limit (OPENAI_ / GEMINI_DAILY_TOKEN_BUDGET).
+  const budget = brainKey === "gemini" ? geminiTokenBudget : openaiTokenBudget;
+  const tokCap = Math.max(1, Number(budget) > 0 ? Number(budget) : 500_000);
+  const budgetEnv = brainKey === "gemini" ? "GEMINI_DAILY_TOKEN_BUDGET" : "OPENAI_DAILY_TOKEN_BUDGET";
   const tokN = tok != null ? Number(tok) : null;
   setGauge(
     "tokens",
@@ -1791,10 +2274,13 @@ function renderGauges(turn) {
   const tokGauge = document.querySelector('.gauge[data-gauge="tokens"]');
   if (tokGauge) {
     tokGauge.dataset.brain = brainKey;
+    const softNote =
+      `ring vs your ${fmtCompact(tokCap)} soft daily limit (${budgetEnv}) — not a provider quota` +
+      (brainKey === "gemini" ? "; Google's free-tier limits are per minute, see AI Studio" : "");
     tokGauge.title =
       tokN != null
-        ? `${brainName} today · ${fmtInt(tokN)} tokens (API usage) · ring vs ${fmtCompact(tokCap)} daily budget`
-        : `${brainName} tokens today · ring vs ${fmtCompact(tokCap)} daily budget`;
+        ? `${brainName} today · ${fmtInt(tokN)} tokens (as reported per turn) · ${softNote}`
+        : `${brainName} tokens today · ${softNote}`;
   }
 
   // Voice gauge follows active TTS voice (EL quota / Fable today).
@@ -1892,7 +2378,10 @@ function renderPulseDetail(turn, { totalMs, tokN, tokCap, brainKey = "chatgpt" }
   const gpt =
     `<div class="pd-panel">` +
     `<div class="pd-head"><span class="qa-label">${brainShort} tokens · today</span><strong>${tokN != null ? fmtInt(tokN) : "—"}</strong></div>` +
-    pulseMeter((tokN || 0) / tokCap, `${tokN ? ((tokN / tokCap) * 100).toFixed(1) : 0}% of ${fmtCompact(tokCap)} daily budget`) +
+    pulseMeter(
+      (tokN || 0) / tokCap,
+      `${tokN ? ((tokN / tokCap) * 100).toFixed(1) : 0}% of your ${fmtCompact(tokCap)} soft daily limit (not a ${brainKey === "gemini" ? "Google" : "OpenAI"} quota)`
+    ) +
     `<div class="pd-sub qa-label">This turn${cg?.model ? ` · ${escapeHtml(cg.model)}` : ""}</div>` +
     (turnTok > 0
       ? `<div class="pd-split"><i class="in" style="width:${splitIn.toFixed(2)}%"></i><i class="out" style="width:${(100 - splitIn).toFixed(2)}%"></i></div>` +
@@ -2255,6 +2744,7 @@ if (el.hero && typeof ResizeObserver !== "undefined") {
     lastW = w;
     const n = Number(el.hero.dataset.stageCount || 0);
     syncHeroFlowMeta(n);
+    renderFlow(activeTurn());
     scheduleHeroResize();
   }).observe(el.hero);
 }
@@ -3062,15 +3552,24 @@ function render() {
   renderStrip();
 }
 
+function setHostStateUi(ok) {
+  if (!el.topHostState) return;
+  el.topHostState.textContent = ok ? "(Connected)" : "(Reconnecting)";
+  el.topHostState.classList.toggle("ok", ok);
+  el.topHostState.classList.toggle("bad", !ok);
+}
+
 function connect() {
   const es = new EventSource("/events");
   es.onopen = () => {
     el.conn.textContent = "Live";
     el.conn.className = "conn ok";
+    setHostStateUi(true);
   };
   es.onerror = () => {
     el.conn.textContent = "Reconnecting…";
     el.conn.className = "conn bad";
+    setHostStateUi(false);
   };
   es.onmessage = (ev) => {
     try {
@@ -3102,6 +3601,8 @@ function connect() {
         setActionsUi(msg.actions);
       } else if (msg.type === "liveStatus" && msg.liveStatus) {
         setLiveStatusUi(msg.liveStatus);
+      } else if (msg.type === "micLive" && msg.micLive) {
+        setMicLiveUi(msg.micLive);
       } else if (msg.type === "ttsProvider" && msg.ttsProvider) {
         setTtsProviderUi(msg.ttsProvider, msg.label);
       } else if (msg.type === "camera") {
@@ -3509,12 +4010,105 @@ function postHostMessage(payload) {
   }
 }
 
+// Borderless window: the header bar is the drag handle; Settings has Minimize / Close app.
+if (globalThis.chrome?.webview) {
+  for (const id of ["minimizeBtn", "closeAppBtn", "screenMenu"]) {
+    document.getElementById(id)?.removeAttribute("hidden");
+  }
+  const NO_DRAG = "button, input, select, textarea, summary, label, a, details, .menu-pop";
+  const headerEl = document.querySelector("header.top");
+  // The host's native drag loop swallows the page's dblclick, so detect the
+  // second press here: a quick second press toggles maximize instead of dragging.
+  let lastDown = { t: 0, x: 0, y: 0 };
+  headerEl?.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0 || ev.target.closest(NO_DRAG)) return;
+    const now = Date.now();
+    const isDouble =
+      now - lastDown.t < 450 &&
+      Math.abs(ev.screenX - lastDown.x) < 8 &&
+      Math.abs(ev.screenY - lastDown.y) < 8;
+    if (isDouble) {
+      lastDown = { t: 0, x: 0, y: 0 };
+      postHostMessage({ type: "toggleMax" });
+      return;
+    }
+    lastDown = { t: now, x: ev.screenX, y: ev.screenY };
+    postHostMessage({ type: "drag" });
+  });
+
+  // Settings → Restore / Maximize on Monitor N (host replies with the monitor list).
+  const screenMenu = document.getElementById("screenMenu");
+  const settingsMenu = document.getElementById("settingsMenu");
+  settingsMenu?.addEventListener("toggle", () => {
+    if (settingsMenu.open) postHostMessage({ type: "getScreens" });
+  });
+  globalThis.chrome.webview.addEventListener("message", (ev) => {
+    const msg = ev.data;
+    if (!msg || msg.type !== "screens" || !screenMenu) return;
+    const screens = Array.isArray(msg.screens) ? msg.screens : [msg.screens].filter(Boolean);
+    screenMenu.innerHTML =
+      (msg.maximized
+        ? `<button type="button" data-screen-act="restore"><span class="btn-ico" aria-hidden="true">❐</span> Restore size</button>`
+        : "") +
+      screens
+        .map(
+          (s) =>
+            `<button type="button" data-screen-act="max" data-index="${Number(s.index) || 0}"${
+              s.current && msg.maximized ? ' class="on"' : ""
+            }><span class="btn-ico" aria-hidden="true">▣</span> Maximize on ${escapeHtml(s.label)}${
+              s.primary ? " · Primary" : ""
+            }</button>`
+        )
+        .join("");
+  });
+  screenMenu?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-screen-act]");
+    if (!btn) return;
+    if (btn.dataset.screenAct === "restore") postHostMessage({ type: "restore" });
+    else postHostMessage({ type: "maximizeOn", index: Number(btn.dataset.index) || 0 });
+    if (settingsMenu) settingsMenu.open = false;
+  });
+  document.getElementById("minimizeBtn")?.addEventListener("click", () => postHostMessage({ type: "minimize" }));
+  document.getElementById("closeAppBtn")?.addEventListener("click", () => postHostMessage({ type: "close" }));
+}
+
+/** Filled-track sliders read --fill (CSS can't style the left part of a range in Chromium). */
+function paintRange(input) {
+  if (!input) return;
+  const min = Number(input.min) || 0;
+  const max = Number(input.max) || 100;
+  const pct = ((Number(input.value) - min) / (max - min || 1)) * 100;
+  input.style.setProperty("--fill", `${Math.max(0, Math.min(100, pct))}%`);
+}
+document.addEventListener("input", (ev) => {
+  if (ev.target instanceof HTMLInputElement && ev.target.type === "range") paintRange(ev.target);
+});
+paintRange(el.volumeRange);
+
+// Header dropdowns: one open at a time; close on outside click, Esc, or after picking an item.
+const headerMenus = [...document.querySelectorAll(".top details.menu")];
+for (const m of headerMenus) {
+  m.addEventListener("toggle", () => {
+    if (m.open) for (const o of headerMenus) if (o !== m) o.open = false;
+  });
+  m.querySelector(".menu-pop")?.addEventListener("click", (ev) => {
+    if (ev.target.closest("button") && !ev.target.closest(".ask-first-btn")) m.open = false;
+  });
+}
+document.addEventListener("click", (ev) => {
+  for (const m of headerMenus) if (m.open && !m.contains(ev.target)) m.open = false;
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") for (const m of headerMenus) m.open = false;
+});
+
 function applyOpacityUi(pct, { notifyHost = false } = {}) {
   const n = Math.max(40, Math.min(100, Math.round(Number(pct) || 94)));
   if (el.opacityRange && Number(el.opacityRange.value) !== n) {
     el.opacityRange.value = String(n);
   }
   if (el.opacityVal) el.opacityVal.textContent = `${n}%`;
+  paintRange(el.opacityRange);
   if (notifyHost) {
     postHostMessage({ type: "opacity", value: n / 100 });
   }
@@ -3554,6 +4148,7 @@ function setRobotVolumeUi(state, { force = false } = {}) {
     if (Number(el.volumeRange.value) !== n) el.volumeRange.value = String(n);
   }
   if (el.volumeVal) el.volumeVal.textContent = `${n}%`;
+  paintRange(el.volumeRange);
   el.volumeCtl?.classList.toggle("err", state.ok === false);
   if (state.ok === false && state.error && el.volumeCtl) {
     el.volumeCtl.title = `Robot volume — ${state.error}`;

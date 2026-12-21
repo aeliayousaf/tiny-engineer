@@ -68,6 +68,21 @@ try {
       }
   )
 } catch {}
+# Memory by program: every process grouped by name (Chrome = all its helpers),
+# not just windowed apps, so the biggest RAM users show up.
+$memProcs = @()
+try {
+  $memProcs = @(
+    Get-Process | Group-Object ProcessName | ForEach-Object {
+      $sum = ($_.Group | Measure-Object -Property WorkingSet64 -Sum).Sum
+      [ordered]@{
+        name = Sanitize ([string]$_.Name)
+        mem = [int64]$sum
+        count = [int]$_.Count
+      }
+    } | Sort-Object { $_.mem } -Descending | Select-Object -First 8
+  )
+} catch {}
 # Physical DIMM speed / type (Win32_PhysicalMemory). ConfiguredClockSpeed is the
 # running rate; Speed is the module rating. Both are mega-transfers (MT/s).
 $ramSticks = @()
@@ -147,6 +162,7 @@ $payload = [ordered]@{
   disks = @($disks)
   nets = @($nets)
   apps = @($apps)
+  memProcs = @($memProcs)
   ramSticks = @($ramSticks)
   boardManufacturer = $boardManufacturer
   boardProduct = $boardProduct
@@ -219,6 +235,7 @@ async function sampleRaw() {
     raw.nets = asArray(raw.nets);
     raw.apps = asArray(raw.apps);
     raw.ramSticks = asArray(raw.ramSticks);
+    raw.memProcs = asArray(raw.memProcs);
     raw.boardPorts = asArray(raw.boardPorts);
     raw.boardSlots = asArray(raw.boardSlots);
     return raw;
@@ -431,6 +448,13 @@ export async function refreshSystemStats() {
     memUsed,
     memPct,
     ramSticks,
+    memProcs: asArray(raw.memProcs)
+      .map((p) => ({
+        name: String(p?.name || "").trim(),
+        mem: Number(p?.mem) || 0,
+        count: Number(p?.count) || 1,
+      }))
+      .filter((p) => p.name && p.mem > 0),
     ramConfiguredMTs: ramConfigured.length
       ? Math.max(...ramConfigured)
       : null,

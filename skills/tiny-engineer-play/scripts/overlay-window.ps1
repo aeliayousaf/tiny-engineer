@@ -53,6 +53,23 @@ public class TeOverlayShape {
   public Color Color = Color.FromArgb(61, 214, 198);
   public DateTime Expires;
   public DateTime Born;
+  public DateTime ShowAt;
+  // Diagram primitives (panel / text / node / edge from brain/diagram.mjs).
+  public float? Size, Width, Lx, Ly;
+  public string Shape, Align, Weight;
+  public bool Arrow;
+  public PointF[] Points;
+  public int Rank {
+    get {
+      switch (Kind) {
+        case "panel": return 0;
+        case "text": return 1;
+        case "edge": return 2;
+        case "node": return 3;
+        default: return 4;
+      }
+    }
+  }
 }
 
 public class TeOverlayForm : Form {
@@ -112,22 +129,27 @@ public class TeOverlayForm : Form {
   }
 
   void OnTick() {
-    bool any;
+    bool any, moving;
+    int count;
     lock (gate) {
       var now = DateTime.UtcNow;
       shapes.RemoveAll(s => s.Expires <= now);
       any = shapes.Count > 0;
+      count = shapes.Count;
+      // Pointers pulse and diagrams reveal over time; a finished diagram is static.
+      moving = shapes.Exists(s => s.Rank == 4 || now < s.ShowAt.AddMilliseconds(100));
     }
-    bool dirty = needsClear;
+    bool dirty = needsClear || count != lastCount;
     needsClear = false;
+    lastCount = count;
     if (any) lastShapeAt = DateTime.UtcNow;
-    // Keep animating while shapes exist; one more repaint wipes the last one.
-    if (any || dirty || hadShapes) Invalidate();
+    if (moving || dirty || (hadShapes && !any)) Invalidate();
     hadShapes = any;
     if (!any && (DateTime.UtcNow - lastShapeAt).TotalMinutes > idleExitMin) Close();
   }
   volatile bool needsClear;
   bool hadShapes;
+  int lastCount;
 
   void PollLoop() {
     var json = new JavaScriptSerializer();
@@ -194,9 +216,39 @@ public class TeOverlayForm : Form {
       try { s.Color = ColorTranslator.FromHtml(v.ToString()); } catch { }
     }
     if (s.Color.ToArgb() == Key.ToArgb()) s.Color = Color.Cyan;
+    s.Size = FN(d, "size");
+    s.Width = FN(d, "width");
+    var lx = FN(d, "lx"); var ly = FN(d, "ly");
+    if (lx.HasValue && ly.HasValue) { s.Lx = lx.Value - vs.X; s.Ly = ly.Value - vs.Y; }
+    if (d.TryGetValue("shape", out v) && v != null) s.Shape = v.ToString();
+    if (d.TryGetValue("align", out v) && v != null) s.Align = v.ToString();
+    if (d.TryGetValue("weight", out v) && v != null) s.Weight = v.ToString();
+    if (d.TryGetValue("arrow", out v) && v is bool) s.Arrow = (bool)v;
+    if (d.TryGetValue("points", out v) && v != null) {
+      var pts = new List<PointF>();
+      foreach (var p in AsArray(v)) {
+        var xy = AsArray(p);
+        if (xy.Length < 2) continue;
+        try {
+          pts.Add(new PointF(
+            Convert.ToSingle(xy[0], System.Globalization.CultureInfo.InvariantCulture) - vs.X,
+            Convert.ToSingle(xy[1], System.Globalization.CultureInfo.InvariantCulture) - vs.Y));
+        } catch { }
+      }
+      if (pts.Count >= 2) s.Points = pts.ToArray();
+    }
     s.Born = DateTime.UtcNow;
+    s.ShowAt = s.Born.AddMilliseconds(Math.Max(0, F(d, "delayMs", 0)));
     s.Expires = DateTime.UtcNow.AddMilliseconds(Math.Max(300, F(d, "remainingMs", 8000)));
     return s;
+  }
+
+  static object[] AsArray(object v) {
+    var a = v as object[];
+    if (a != null) return a;
+    var al = v as ArrayList;
+    if (al != null) return al.ToArray();
+    return new object[0];
   }
 
   protected override void OnPaint(PaintEventArgs e) {
@@ -208,7 +260,112 @@ public class TeOverlayForm : Form {
     List<TeOverlayShape> snap;
     lock (gate) { snap = new List<TeOverlayShape>(shapes); }
     double t = (DateTime.UtcNow - DateTime.UtcNow.Date).TotalSeconds;
-    foreach (var s in snap) DrawShape(g, s, t);
+    var now = DateTime.UtcNow;
+    // Stable sort: panel, text, edges, nodes, then screen marks on top.
+    var ordered = new List<TeOverlayShape>();
+    for (int rank = 0; rank <= 4; rank++) foreach (var s in snap) if (s.Rank == rank) ordered.Add(s);
+    foreach (var s in ordered) {
+      if (now < s.ShowAt) continue;
+      g.SmoothingMode = SmoothingMode.None;
+      g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
+      if (s.Rank < 4) DrawDiagramPart(g, s);
+      else DrawShape(g, s, t);
+    }
+  }
+
+  static readonly Color PanelBg = Color.FromArgb(255, 11, 17, 26);
+
+  static Color Mix(Color a, Color b, float t) {
+    return Color.FromArgb(255,
+      (int)(a.R * t + b.R * (1 - t)),
+      (int)(a.G * t + b.G * (1 - t)),
+      (int)(a.B * t + b.B * (1 - t)));
+  }
+
+  static GraphicsPath NodePath(string shape, RectangleF r) {
+    var p = new GraphicsPath();
+    if (shape == "diamond") {
+      p.AddPolygon(new PointF[] {
+        new PointF(r.X + r.Width / 2, r.Y), new PointF(r.Right, r.Y + r.Height / 2),
+        new PointF(r.X + r.Width / 2, r.Bottom), new PointF(r.X, r.Y + r.Height / 2) });
+      return p;
+    }
+    float rad = shape == "round" ? r.Height / 2 : Math.Min(12f, r.Height / 4);
+    float dd = rad * 2;
+    p.AddArc(r.X, r.Y, dd, dd, 180, 90);
+    p.AddArc(r.Right - dd, r.Y, dd, dd, 270, 90);
+    p.AddArc(r.Right - dd, r.Bottom - dd, dd, dd, 0, 90);
+    p.AddArc(r.X, r.Bottom - dd, dd, dd, 90, 90);
+    p.CloseFigure();
+    return p;
+  }
+
+  // Everything but the panel sits on the opaque panel fill, so antialiasing there
+  // never blends into the transparency color key.
+  void DrawDiagramPart(Graphics g, TeOverlayShape s) {
+    float x2 = s.X2 ?? s.X, y2 = s.Y2 ?? s.Y;
+    var rect = new RectangleF(Math.Min(s.X, x2), Math.Min(s.Y, y2), Math.Abs(x2 - s.X), Math.Abs(y2 - s.Y));
+    var sf = new StringFormat();
+    sf.LineAlignment = StringAlignment.Center;
+    sf.Alignment = StringAlignment.Center;
+    switch (s.Kind) {
+      case "panel": {
+        using (var bg = new SolidBrush(PanelBg)) g.FillRectangle(bg, rect);
+        using (var pen = new Pen(s.Color, 2f)) g.DrawRectangle(pen, rect.X, rect.Y, rect.Width, rect.Height);
+        break;
+      }
+      case "text": {
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        if (s.Align == "left") sf.Alignment = StringAlignment.Near;
+        else if (s.Align == "right") sf.Alignment = StringAlignment.Far;
+        string face = s.Weight == "bold" ? "Segoe UI Semibold" : "Segoe UI";
+        using (var font = new Font(face, Math.Max(8f, s.Size ?? 18f), GraphicsUnit.Pixel))
+        using (var fg = new SolidBrush(s.Color))
+          g.DrawString(s.Label ?? "", font, fg, rect, sf);
+        break;
+      }
+      case "node": {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        float size = Math.Max(8f, s.Size ?? 18f);
+        using (var path = NodePath(s.Shape ?? "box", rect))
+        using (var fill = new SolidBrush(Mix(s.Color, PanelBg, 0.22f)))
+        using (var pen = new Pen(s.Color, Math.Max(2f, size / 8f))) {
+          g.FillPath(fill, path);
+          g.DrawPath(pen, path);
+        }
+        var inner = rect;
+        if (s.Shape == "diamond") inner.Inflate(-rect.Width * 0.2f, -rect.Height * 0.2f);
+        using (var font = new Font("Segoe UI Semibold", size, GraphicsUnit.Pixel))
+        using (var fg = new SolidBrush(Color.FromArgb(255, 236, 242, 248)))
+          g.DrawString(s.Label ?? "", font, fg, inner, sf);
+        break;
+      }
+      case "edge": {
+        if (s.Points == null) break;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(s.Color, Math.Max(1.5f, s.Width ?? 2.5f))) {
+          pen.LineJoin = LineJoin.Round;
+          if (s.Arrow) pen.CustomEndCap = new AdjustableArrowCap(4f, 5f, true);
+          g.DrawLines(pen, s.Points);
+        }
+        if (!string.IsNullOrEmpty(s.Label) && s.Lx.HasValue && s.Ly.HasValue) {
+          g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+          using (var font = new Font("Segoe UI Semibold", Math.Max(8f, s.Size ?? 14f), GraphicsUnit.Pixel))
+          using (var bg = new SolidBrush(PanelBg))
+          using (var border = new Pen(s.Color, 1f))
+          using (var fg = new SolidBrush(Color.FromArgb(255, 220, 228, 238))) {
+            var sz = g.MeasureString(s.Label, font);
+            var lr = new RectangleF(s.Lx.Value - sz.Width / 2 - 6, s.Ly.Value - sz.Height / 2 - 2, sz.Width + 12, sz.Height + 4);
+            g.FillRectangle(bg, lr);
+            g.DrawRectangle(border, lr.X, lr.Y, lr.Width, lr.Height);
+            g.DrawString(s.Label, font, fg, lr, sf);
+          }
+        }
+        break;
+      }
+    }
+    sf.Dispose();
   }
 
   void DrawLabel(Graphics g, string text, float x, float y, Color c) {
