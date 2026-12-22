@@ -24,6 +24,12 @@ import {
   debugSource,
 } from "./debug-emit.mjs";
 import { isQuietMode } from "./talk-mode.mjs";
+import {
+  audioTransport,
+  playWavSerial,
+  serialAudioWanted,
+  SerialUnavailableError,
+} from "./serial/robot-serial.mjs";
 
 /**
  * /play wall time includes upload + robot prime before audible PCM. The
@@ -691,6 +697,22 @@ async function postPlayWithRetry(playUrl, headers, clip) {
   throw new Error(`robot /play still busy after retries: ${lastStatus} ${lastBody}`);
 }
 
+/**
+ * USB cable first (no Wi-Fi jitter), Wi-Fi /play when the robot is not plugged
+ * in or the port is held elsewhere. Returns the robot's JSON reply text.
+ */
+async function playOnRobot(anim, playUrl, headers, clip) {
+  if (serialAudioWanted()) {
+    try {
+      return JSON.stringify(await playWavSerial(clip, anim));
+    } catch (err) {
+      if (!(err instanceof SerialUnavailableError) || audioTransport() === "serial") throw err;
+      process.stderr.write(`[speak] USB audio unavailable, using Wi-Fi: ${err.message}\n`);
+    }
+  }
+  return postPlayWithRetry(playUrl, headers, clip);
+}
+
 function resolveSpeakTurn() {
   const existing = debugTurnId();
   if (existing) {
@@ -932,7 +954,7 @@ export async function speakToRobot(text, animation = "talking") {
         }).catch(() => {});
       }
       const playT0 = Date.now();
-      const out = await postPlayWithRetry(playUrl, headers, clip);
+      const out = await playOnRobot(anim, playUrl, headers, clip);
       const playWallMs = Date.now() - playT0;
       let playedMs;
       try {

@@ -28,11 +28,13 @@ constexpr size_t kChunkReadMax = 512;
 // One eye redraw can take longer than a 256-sample batch (~12 ms). Hold ~140 ms
 // of PCM before yielding so the shallow I2S DMA does not underrun (crackle/jitter).
 constexpr size_t kSamplesPerTick = 3072;
-// Prime ~250 ms before the first eye/servo tick / keep that much in the jitter
-// ring so Wi-Fi stalls up to ~170 ms (measured) do not underrun I2S or freeze servos.
-constexpr size_t kPrebufferSamples = 5513;
-constexpr size_t kJitterKeepSamples = 5513;
-constexpr size_t kPrebufferCap = 8192;
+// Prime ~700 ms before the first eye/servo tick / keep that much in the jitter
+// ring so Wi-Fi stalls up to ~670 ms (measured on a busy 2.4 GHz LAN) do not
+// underrun I2S or freeze servos. The ring is static .bss and free heap with
+// Wi-Fi up is only ~64 KB, so the cap stays just above the keep level.
+constexpr size_t kPrebufferSamples = 15435;
+constexpr size_t kJitterKeepSamples = 15435;
+constexpr size_t kPrebufferCap = 16384;
 constexpr size_t kIdleDrainSamples = 512;
 
 // One POST /play request. loop() is blocked while the body streams, so the

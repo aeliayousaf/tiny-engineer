@@ -50,6 +50,16 @@ function Test-KeyDown([int]$Vk) {
   return (([TeKb]::GetAsyncKeyState($Vk) -band 0x8000) -ne 0)
 }
 
+# Ctrl+Space (no Shift/Alt) = stand down. Exit 6 tells global-ptt to end the session.
+function Test-StandDown {
+  return (
+    (Test-KeyDown 0x20) -and
+    (Test-KeyDown 0x11) -and
+    -not (Test-KeyDown 0x10) -and
+    -not (Test-KeyDown 0x12)
+  )
+}
+
 function Test-HoldDown {
   switch ($HoldKey) {
     "F8" { return (Test-KeyDown 0x77) }
@@ -246,6 +256,11 @@ try {
         Write-Host "Cancelled."
         exit 2
       }
+      if (Test-StandDown) {
+        try { $proc.Kill() } catch {}
+        Write-Host "Stand down."
+        exit 6
+      }
       # Optional: F8 also ends the take.
       if (((Get-Date) - $started).TotalSeconds -ge 0.6 -and (Test-HoldDown)) { break }
       $held = ((Get-Date) - $started).TotalSeconds
@@ -325,6 +340,11 @@ try {
         try { $proc.Kill() } catch {}
         Write-Host "Cancelled."
         exit 2
+      }
+      if (Test-StandDown) {
+        try { $proc.Kill() } catch {}
+        Write-Host "Stand down."
+        exit 6
       }
       if (((Get-Date) - $started).TotalSeconds -ge $MaxSeconds) { break }
       if ((Get-Date) -ge $armedAt -and (Test-HoldDown)) { break }

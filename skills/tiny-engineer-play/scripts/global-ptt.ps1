@@ -118,6 +118,25 @@ function Test-HoldDown {
   }
 }
 
+function Test-StandDownDown {
+  # Ctrl+Space (no Shift/Alt) = stand down, same as saying "stand down".
+  # Shift is excluded so it never collides with -Hotkey CtrlShiftSpace.
+  return (
+    (Test-KeyDown 0x20) -and
+    (Test-KeyDown 0x11) -and
+    -not (Test-KeyDown 0x10) -and
+    -not (Test-KeyDown 0x12)
+  )
+}
+
+function Wait-StandDownRelease {
+  $t0 = Get-Date
+  while ((Test-StandDownDown) -and (((Get-Date) - $t0).TotalMilliseconds -lt 1500)) {
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 40
+  }
+}
+
 function Read-UserEnvFile {
   $map = @{}
   $envFile = Join-Path $env:APPDATA "tiny-engineer\env"
@@ -399,6 +418,7 @@ function Invoke-ChatProcess([string[]]$ChatArgs) {
   $psi.WorkingDirectory = $brainDir
   $proc = [System.Diagnostics.Process]::Start($psi)
   $hotWasDown = Test-HoldDown
+  $sdWasDown = Test-StandDownDown
   $reason = $null
   try {
     while (-not $proc.HasExited) {
@@ -406,6 +426,9 @@ function Invoke-ChatProcess([string[]]$ChatArgs) {
       $hot = Test-HoldDown
       if ($hot -and -not $hotWasDown) { $reason = "hotkey"; break }
       $hotWasDown = $hot
+      $sd = Test-StandDownDown
+      if ($sd -and -not $sdWasDown) { $reason = "standdown"; break }
+      $sdWasDown = $sd
       if ($barge) {
         $sig = Read-BargeSignal
         if ($sig) { $reason = $sig.Reason; break }
@@ -418,6 +441,18 @@ function Invoke-ChatProcess([string[]]$ChatArgs) {
     }
 
     & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+    if ($reason -eq "standdown") {
+      # Ctrl+Space: cut the reply and end the session — no follow-up listen.
+      Write-PttLog "stand down (Ctrl+Space) — reply cut, session ended"
+      Stop-BargeListener
+      $script:SessionEnded = $true
+      $script:EmptyRearms = 0
+      Stop-ConversationSession
+      $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+      try { [Console]::Beep(520, 80) } catch {}
+      Wait-StandDownRelease
+      return 0
+    }
     $mark = & node.exe $markInterruptedJs $reason 2>$null
     Write-PttLog "barge-in ($reason) — reply cut. $mark"
 
@@ -483,6 +518,7 @@ function Invoke-LiveSession([string]$Wav = "") {
   $proc = [System.Diagnostics.Process]::Start($psi)
   $errTask = $proc.StandardError.ReadToEndAsync()
   $hotWasDown = Test-HoldDown
+  $sdWasDown = Test-StandDownDown
   $stopSentAt = $null
   while (-not $proc.HasExited) {
     [System.Windows.Forms.Application]::DoEvents()
@@ -493,6 +529,14 @@ function Invoke-LiveSession([string]$Wav = "") {
       Write-PttLog "live session: F8 stop"
     }
     $hotWasDown = $hot
+    $sd = Test-StandDownDown
+    if ($sd -and -not $sdWasDown -and -not $stopSentAt) {
+      Set-Content -LiteralPath $stopFlag -Value "stand-down" -Encoding ascii
+      $stopSentAt = Get-Date
+      Write-PttLog "live session: Ctrl+Space stand down"
+      try { [Console]::Beep(520, 80) } catch {}
+    }
+    $sdWasDown = $sd
     if ($stopSentAt -and ((Get-Date) - $stopSentAt).TotalSeconds -gt 4) {
       & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
       break
@@ -511,7 +555,7 @@ function Invoke-LiveSession([string]$Wav = "") {
   # Live "stand down" writes the classic session-stop flag too; nothing consumes it here.
   Remove-Item -LiteralPath (Join-Path $env:APPDATA "tiny-engineer\session-stop.json") -Force -ErrorAction SilentlyContinue
   # Wait for the F8 release so the main loop does not start a new turn.
-  while ((Test-HoldDown) -and -not $script:shouldQuit) {
+  while (((Test-HoldDown) -or (Test-StandDownDown)) -and -not $script:shouldQuit) {
     [System.Windows.Forms.Application]::DoEvents()
     Start-Sleep -Milliseconds 40
   }
@@ -1128,6 +1172,20 @@ function Invoke-RecordedTurn {
   }
 
   if ($code -eq 2) { return "quit" }
+  if ($code -eq 6) {
+    # Ctrl+Space while listening: stand down — same as saying it.
+    Write-PttLog "stand down (Ctrl+Space) while listening"
+    $script:SessionEnded = $true
+    $script:EmptyRearms = 0
+    Stop-ConversationSession
+    $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+    try { [Console]::Beep(520, 80) } catch {}
+    Wait-StandDownRelease
+    if (-not $deferTurnEvents) {
+      Invoke-DebugEvent -TurnId $turnId -Stage "answer" -Status "end" -Detail @{ reply = "(stand down)"; hard_stop = $true }
+    }
+    return "ok"
+  }
   if ($code -eq 3 -or $code -eq 4 -or $code -eq 5) {
     $why = switch ($code) {
       3 { "too short" }
@@ -1480,6 +1538,7 @@ if (-not $ShowConsole) {
 
 $VK_ESCAPE = 0x1B
 $wasDown = $false
+$sdWasDown = Test-StandDownDown
 $wakeProbePath = Join-Path $env:TEMP "te-wake-probe.wav"
 $script:nextReminderCheck = Get-Date
 
@@ -1496,6 +1555,22 @@ try {
     if ((Get-Date) -ge $script:nextReminderCheck) {
       $script:nextReminderCheck = (Get-Date).AddSeconds(20)
       try { Invoke-DueReminders } catch {}
+    }
+
+    # --- Ctrl+Space (stand down): end an open conversation session while idle ---
+    $sdNow = Test-StandDownDown
+    if ($sdNow -and -not $sdWasDown) {
+      $sdWasDown = $true
+      if ((Test-Path -LiteralPath (Get-ConversationSessionPath)) -or (Test-Path -LiteralPath (Join-Path $env:APPDATA "tiny-engineer\await-reply.json"))) {
+        Write-PttLog "stand down (Ctrl+Space) — idle session ended"
+        $script:SessionEnded = $true
+        Stop-ConversationSession
+        $script:wakeCooldownUntil = (Get-Date).AddSeconds(4)
+        try { [Console]::Beep(520, 80) } catch {}
+        Set-TrayTip "Tiny Engineer" "Standing down" 1200
+      }
+    } elseif (-not $sdNow) {
+      $sdWasDown = $false
     }
 
     # --- F8 rising edge (always available) ---

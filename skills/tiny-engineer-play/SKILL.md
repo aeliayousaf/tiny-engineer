@@ -136,6 +136,14 @@ trigger celebrate / roast lines (failed tests/builds use the `error` pose).
 Uses **ElevenLabs** when configured, otherwise **OpenAI TTS**, then `ffmpeg` →
 `POST /play` on the robot. Put keys in `%APPDATA%\tiny-engineer\env`.
 
+**USB audio (default when plugged in).** `speak.mjs` and Gemini Live send speech
+over the USB cable (`brain/serial/robot-serial.mjs`, firmware `src/serial/play.cpp`)
+instead of Wi-Fi, so Wi-Fi stalls cannot make the voice stutter. If the robot is
+not plugged in or the port is busy, that clip falls back to Wi-Fi `/play`.
+`TINY_ENGINEER_AUDIO_TRANSPORT=auto|serial|http` (default `auto`),
+`TINY_ENGINEER_PORT=COM3` (empty = autodetect VID 303A). Sound effects
+(`play-wav.ps1`, idle fart, hook chatter curl path) still use Wi-Fi.
+
 ```text
 # Prefer ElevenLabs (falls back to OpenAI on error or if unset)
 ELEVENLABS_API_KEY=...
@@ -197,7 +205,9 @@ multi-turn listen window (~45s idle, max ~12 turns) so follow-ups like “and
 tomorrow?” or “play it” need **no second wake**. Flag:
 `%APPDATA%\tiny-engineer\conversation-session.json`. **Hard stop** (ends the
 session immediately): say **stand down** (primary), or `go to sleep` /
-`stop listening` / `that's all` / `goodbye`. Idle timeout also returns to
+`stop listening` / `that's all` / `goodbye`. The keyboard shortcut **Ctrl+Space**
+does the same from anywhere (Classic or Live: cuts the reply mid-speech, closes
+the mic and ends the session; low beep). Idle timeout also returns to
 wake-only. F8 push-to-talk still works when the room is noisy. Webcam eyes
 only attach when the ask is clearly visual.
 
@@ -401,7 +411,7 @@ utterance is streamed in first, then `scripts/live-mic.py` streams the mic
 `POST /play/talking` per reply (talking pose). Talking over Jarvis interrupts
 him. The session keeps the same tools as Classic (weather, Spotify, calendar,
 dance, …) plus the screen and action tools below. It ends on "stand down"
-(immediately), after `LIVE_IDLE_MS` of silence, when Jarvis calls
+or Ctrl+Space (immediately), after `LIVE_IDLE_MS` of silence, when Jarvis calls
 `end_session`, or on a second F8. If Gemini cannot connect (exit code 3),
 the wake turn falls back to Classic.
 

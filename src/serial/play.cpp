@@ -66,6 +66,7 @@ public:
     sinceTick_ = 0;
     active_ = true;
     failed_ = false;
+    lastFeedMs_ = millis();
     serialLogPrintln("[play] serial start");
     return true;
   }
@@ -88,6 +89,7 @@ public:
       return false;
     }
     credits_ = 0;
+    lastFeedMs_ = millis();
     parser_->feed(data, length);
     if (playAbortRequested()) {
       error = "preempted";
@@ -135,6 +137,15 @@ public:
       return false;
     }
     return true;
+  }
+
+  // A host that dies mid-stream (killed on barge-in, USB unplug) never sends
+  // play_end. Without this the busy lock stays held and every later play is 503.
+  void poll(uint32_t now) {
+    if (active_ && now - lastFeedMs_ >= kSerialPlayIdleMs) {
+      serialLogPrintln("[play] serial idle timeout");
+      abort_();
+    }
   }
 
   uint8_t streamId() const { return streamId_; }
@@ -243,6 +254,7 @@ private:
   bool failed_ = false;
   const char* error_ = nullptr;
   uint8_t nextStreamId_ = 1;
+  uint32_t lastFeedMs_ = 0;
 };
 
 SerialPlaySession g_play;
@@ -275,4 +287,8 @@ bool serialPlayEnd(uint8_t streamId, uint32_t& playedMs, const char*& error) {
 
 bool serialPlayActive() {
   return g_play.active();
+}
+
+void serialPlayPoll() {
+  g_play.poll(millis());
 }

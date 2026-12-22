@@ -670,6 +670,7 @@ void serialLinkPoll() {
     const uint8_t value = static_cast<uint8_t>(byte);
     g_decoder.feed(&value, 1);
   }
+  serialPlayPoll();
 }
 
 bool serialLinkReady() {

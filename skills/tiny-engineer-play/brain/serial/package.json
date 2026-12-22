@@ -1,0 +1,9 @@
+{
+  "name": "tiny-engineer-brain-serial",
+  "private": true,
+  "description": "USB serial audio transport for the Jarvis brain (robot firmware src/serial).",
+  "type": "module",
+  "dependencies": {
+    "serialport": "^13.0.0"
+  }
+}

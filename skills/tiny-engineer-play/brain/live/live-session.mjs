@@ -28,6 +28,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendHistory, buildSystemPrompt } from "../chat.mjs";
 import { postPlayChunked, writePlayRef, endPlayRef, synthesizeRobotWav } from "../speak.mjs";
+import { SerialPlayStream, serialAudioWanted } from "../serial/robot-serial.mjs";
 import {
   looksLikeHardStop,
   endSession,
@@ -308,6 +309,11 @@ class RobotStream {
     this.req = null;
     this.failed = false;
     this.closed = false;
+    // USB cable first (no Wi-Fi jitter); Wi-Fi stream when the port is unavailable.
+    this.useSerial = serialAudioWanted();
+    this.serial = null;
+    this.serialOpening = null;
+    this.serialPending = [];
     this.t0 = Date.now();
     this.done = new Promise((r) => (this.resolveDone = r));
     writePlayRef({
@@ -364,8 +370,42 @@ class RobotStream {
     if (this.resampler) out = this.resampler.process(out);
     if (this.filter) out = this.filter.process(out);
     this.pcm.push(out);
+    if (this.useSerial) {
+      this.serialPush(out);
+      return;
+    }
     if (!this.req && !this.failed && !RobotStream.clipMode) this.open();
     if (this.req && !this.failed) this.req.write(out);
+  }
+
+  serialPush(out) {
+    if (this.serial) {
+      this.serial.write(out);
+      return;
+    }
+    this.serialPending.push(out);
+    if (this.serialOpening) return;
+    this.serialOpening = SerialPlayStream.open({ name: "talking" }).then(
+      (s) => {
+        if (this.closed) {
+          s.abort();
+          return;
+        }
+        this.serial = s;
+        s.write(wavHeader(PLAY_RATE, 0xffffffff));
+        for (const b of this.serialPending) s.write(b);
+        this.serialPending = [];
+      },
+      (err) => {
+        log(`USB audio unavailable (${err?.message || err}); using Wi-Fi`);
+        this.useSerial = false;
+        const pending = this.serialPending;
+        this.serialPending = [];
+        if (this.closed || RobotStream.clipMode) return;
+        this.open();
+        for (const b of pending) this.req?.write(b);
+      }
+    );
   }
 
   streamFailed() {
@@ -380,6 +420,17 @@ class RobotStream {
   async finish() {
     if (this.closed || this.ending) return this.done;
     this.ending = true;
+    if (this.serialOpening) await this.serialOpening;
+    if (this.serial) {
+      this.serial.end().then(
+        () => this.settle("played"),
+        (err) => {
+          log(`USB audio error: ${err?.message || err}`);
+          this.settle("error");
+        }
+      );
+      return this.done;
+    }
     if (this.req && !this.failed) {
       this.req.end();
     } else {
@@ -416,6 +467,7 @@ class RobotStream {
   abort() {
     if (this.closed) return;
     this.closed = true;
+    this.serial?.abort();
     try {
       this.req?.destroy();
     } catch {
@@ -1012,12 +1064,19 @@ class LiveSession {
   tick() {
     if (this.ended) return;
     if (fs.existsSync(STOP_FLAG)) {
+      // F8 writes "stop"; Ctrl+Space writes "stand-down" (same as saying it).
+      let flag = "";
+      try {
+        flag = fs.readFileSync(STOP_FLAG, "utf8").trim();
+      } catch {
+        /* ignore */
+      }
       try {
         fs.unlinkSync(STOP_FLAG);
       } catch {
         /* ignore */
       }
-      this.end("hotkey");
+      this.end(flag === "stand-down" ? "stand-down" : "hotkey");
       return;
     }
     if (!this.ready) return;

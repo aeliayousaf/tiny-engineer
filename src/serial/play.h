@@ -32,3 +32,9 @@ bool serialPlayFeed(
 bool serialPlayEnd(uint8_t streamId, uint32_t& playedMs, const char*& error);
 
 bool serialPlayActive();
+
+// A session with no DATA for this long is abandoned and the busy lock released.
+constexpr uint32_t kSerialPlayIdleMs = 3000;
+
+// Drops an abandoned session (see kSerialPlayIdleMs). Call from loop().
+void serialPlayPoll();
