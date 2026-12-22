@@ -943,6 +943,12 @@ h1 .ver {
   box-shadow: 0 0 8px currentColor;
 }
 
+.conn.wifi {
+  color: #f0b45a;
+  border-color: rgba(240, 180, 90, 0.45);
+  box-shadow: 0 0 12px rgba(240, 180, 90, 0.15);
+}
+
 .conn.ok {
   color: var(--done);
   border-color: rgba(62, 207, 142, 0.4);

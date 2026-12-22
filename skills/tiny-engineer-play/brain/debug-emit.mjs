@@ -16,6 +16,20 @@ const HUB = HUB_BASE + "/event";
 const HUB_AMP = HUB_BASE + "/amplitude";
 const HUB_EYES = HUB_BASE + "/eyes-frame";
 const HUB_CAMERA = HUB_BASE + "/camera";
+const HUB_VOICE_LINK = HUB_BASE + "/voice-link";
+
+/**
+ * Tell the dashboard which cable a spoken clip used ("usb" | "wifi").
+ * Fire-and-forget; never blocks speech.
+ */
+export function emitVoiceLink(link, { reason = null, source = null } = {}) {
+  fetch(HUB_VOICE_LINK, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ link, reason, source }),
+    signal: AbortSignal.timeout(1500),
+  }).catch(() => {});
+}
 
 export function debugTurnId() {
   return (

@@ -28,13 +28,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendHistory, buildSystemPrompt } from "../chat.mjs";
 import { postPlayChunked, writePlayRef, endPlayRef, synthesizeRobotWav } from "../speak.mjs";
-import { SerialPlayStream, serialAudioWanted } from "../serial/robot-serial.mjs";
+import { SerialPlayStream, audioTransport, serialAudioWanted } from "../serial/robot-serial.mjs";
 import {
   looksLikeHardStop,
   endSession,
   markSessionStopped,
 } from "../conversation-session.mjs";
-import { emitDebugEvent } from "../debug-emit.mjs";
+import { emitDebugEvent, emitVoiceLink } from "../debug-emit.mjs";
 import { getLiveSpeaker, getLiveVoice } from "../voice-mode.mjs";
 import { liveFunctionDeclarations, runLiveTool } from "./live-tools.mjs";
 
@@ -329,7 +329,8 @@ class RobotStream {
     });
   }
 
-  open() {
+  open(reason = "Wi-Fi only is selected") {
+    emitVoiceLink("wifi", { reason, source: "live" });
     const { url, headers } = robotPlay();
     const u = new URL(url);
     const lib = u.protocol === "https:" ? https : http;
@@ -365,7 +366,7 @@ class RobotStream {
   }
 
   push(pcm) {
-    if (this.closed || this.ending) return;
+    if (this.closed || this.ending || this.usbOnlyFailed) return;
     let out = pcm;
     if (this.resampler) out = this.resampler.process(out);
     if (this.filter) out = this.filter.process(out);
@@ -392,17 +393,24 @@ class RobotStream {
           return;
         }
         this.serial = s;
+        emitVoiceLink("usb", { source: "live" });
         s.write(wavHeader(PLAY_RATE, 0xffffffff));
         for (const b of this.serialPending) s.write(b);
         this.serialPending = [];
       },
       (err) => {
+        if (audioTransport() === "serial") {
+          log(`USB audio unavailable (${err?.message || err}); USB only is selected, so not using Wi-Fi`);
+          this.usbOnlyFailed = true;
+          this.serialPending = [];
+          return;
+        }
         log(`USB audio unavailable (${err?.message || err}); using Wi-Fi`);
         this.useSerial = false;
         const pending = this.serialPending;
         this.serialPending = [];
         if (this.closed || RobotStream.clipMode) return;
-        this.open();
+        this.open(String(err?.message || err));
         for (const b of pending) this.req?.write(b);
       }
     );
@@ -421,6 +429,10 @@ class RobotStream {
     if (this.closed || this.ending) return this.done;
     this.ending = true;
     if (this.serialOpening) await this.serialOpening;
+    if (this.usbOnlyFailed) {
+      this.settle("error");
+      return this.done;
+    }
     if (this.serial) {
       this.serial.end().then(
         () => this.settle("played"),

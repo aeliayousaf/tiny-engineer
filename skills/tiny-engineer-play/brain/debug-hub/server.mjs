@@ -35,6 +35,7 @@ import {
   geminiConfigured,
   LIVE_VOICES,
 } from "../voice-mode.mjs";
+import { audioTransport, setAudioTransport } from "../serial/robot-serial.mjs";
 import { getActionsMode, setActionsMode } from "../actions-mode.mjs";
 import { overlayTest } from "../live/overlay.mjs";
 import {
@@ -695,6 +696,14 @@ function geminiDailyTokenBudget() {
 }
 
 let overlayState = { seq: 0, shapes: [] };
+/** Which cable the last spoken clip took to the robot ("usb" | "wifi"); set by speak.mjs / live-session. */
+let voiceLink = { link: null, reason: null, source: null, t: 0 };
+
+/** Speech cable preference as the dashboard names it: "auto" | "usb" | "wifi". */
+function audioTransportUi() {
+  const t = audioTransport();
+  return t === "serial" ? "usb" : t === "http" ? "wifi" : "auto";
+}
 let liveStatus = { state: "off", model: null, voice: null, reason: null, t: Date.now() };
 /** Mic is open and waiting for speech (follow-up / F8 / wake). Drives the yellow Listening glow. */
 let micLive = { on: false, kind: null, t: Date.now() };
@@ -782,6 +791,8 @@ function snapshot() {
     ledger: ledgerSummary(),
     openaiTokenBudget: openaiDailyTokenBudget(),
     geminiTokenBudget: geminiDailyTokenBudget(),
+    voiceLink,
+    audioTransport: audioTransportUi(),
     elevenlabsQuota: getElevenQuotaCached(),
     systemStats: getSystemStatsCached(),
     talkAmplitude,
@@ -1242,6 +1253,42 @@ const server = http.createServer(async (req, res) => {
       };
       broadcast({ type: "camera", on: enabled, seq: cameraDesired.seq });
       send(res, 200, { ok: true, ...cameraDesired });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && p === "/audio-transport") {
+    send(res, 200, { ok: true, audioTransport: audioTransportUi() });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/audio-transport") {
+    try {
+      const raw = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      setAudioTransport(raw.audioTransport ?? raw.transport);
+      const audioTransport = audioTransportUi();
+      broadcast({ type: "audioTransport", audioTransport });
+      send(res, 200, { ok: true, audioTransport });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && p === "/voice-link") {
+    try {
+      const raw = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const link = raw.link === "usb" ? "usb" : "wifi";
+      voiceLink = {
+        link,
+        reason: raw.reason ? String(raw.reason).slice(0, 200) : null,
+        source: raw.source ? String(raw.source).slice(0, 40) : null,
+        t: Date.now(),
+      };
+      broadcast({ type: "voiceLink", voiceLink });
+      send(res, 200, { ok: true, voiceLink });
     } catch (err) {
       send(res, 400, { ok: false, error: String(err?.message || err) });
     }

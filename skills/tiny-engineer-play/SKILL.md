@@ -140,7 +140,11 @@ Uses **ElevenLabs** when configured, otherwise **OpenAI TTS**, then `ffmpeg` →
 over the USB cable (`brain/serial/robot-serial.mjs`, firmware `src/serial/play.cpp`)
 instead of Wi-Fi, so Wi-Fi stalls cannot make the voice stutter. If the robot is
 not plugged in or the port is busy, that clip falls back to Wi-Fi `/play`.
-`TINY_ENGINEER_AUDIO_TRANSPORT=auto|serial|http` (default `auto`),
+Pick the link in the dashboard toolbar (**Audio**: Auto / USB only / Wi-Fi only);
+the choice is saved in `%APPDATA%\tiny-engineer\audio-transport` and overrides
+`TINY_ENGINEER_AUDIO_TRANSPORT=auto|serial|http` (default `auto`). USB only never
+falls back, so speech fails if the cable is out. The header chip
+(**Voice · USB / Wi-Fi**) shows which link the last clip used.
 `TINY_ENGINEER_PORT=COM3` (empty = autodetect VID 303A). Sound effects
 (`play-wav.ps1`, idle fart, hook chatter curl path) still use Wi-Fi.
 

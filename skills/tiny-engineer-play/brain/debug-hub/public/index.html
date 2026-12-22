@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=pipe12" />
+    <link rel="stylesheet" href="/styles.css?v=pipe14" />
   </head>
   <body>
     <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
@@ -96,6 +96,7 @@
             </div>
           </div>
           <span class="conn" id="conn">Connecting…</span>
+        <span class="conn voice-link" id="voiceLink" title="Which cable Jarvis's voice uses (updates when the robot speaks)">Voice · —</span>
           <div class="top-host" title="Host PC running the hub">
             <svg class="ico-svg" viewBox="0 0 24 24" aria-hidden="true">
               <rect x="3" y="4" width="18" height="12" rx="1.5" />
@@ -189,6 +190,16 @@
               <select id="voiceModeSelect" class="tts-provider-select" aria-label="Jarvis voice mode">
                 <option value="classic">Classic</option>
                 <option value="live">Gemini Live</option>
+              </select>
+            </span>
+          </label>
+          <label class="tool-field" title="How Jarvis's voice reaches the robot. Auto: USB cable when plugged in, Wi-Fi as backup. USB only: never Wi-Fi (speech fails if the cable is out). Wi-Fi only: never USB.">
+            <span class="tool-label">Audio</span>
+            <span class="tts-provider-wrap">
+              <select id="audioTransportSelect" class="tts-provider-select" aria-label="Robot audio link">
+                <option value="auto">Auto</option>
+                <option value="usb">USB only</option>
+                <option value="wifi">Wi-Fi only</option>
               </select>
             </span>
           </label>
@@ -560,6 +571,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js?v=pipe12" type="module"></script>
+    <script src="/app.js?v=pipe14" type="module"></script>
   </body>
 </html>

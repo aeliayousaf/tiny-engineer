@@ -20,6 +20,7 @@ import {
   emitDebugEventReliable,
   emitTalkAmplitude,
   emitTalkAmplitudeEnd,
+  emitVoiceLink,
   debugTurnId,
   debugSource,
 } from "./debug-emit.mjs";
@@ -701,15 +702,20 @@ async function postPlayWithRetry(playUrl, headers, clip) {
  * USB cable first (no Wi-Fi jitter), Wi-Fi /play when the robot is not plugged
  * in or the port is held elsewhere. Returns the robot's JSON reply text.
  */
-async function playOnRobot(anim, playUrl, headers, clip) {
+async function playOnRobot(anim, playUrl, headers, clip, source) {
+  let reason = "Wi-Fi only is selected";
   if (serialAudioWanted()) {
     try {
-      return JSON.stringify(await playWavSerial(clip, anim));
+      return JSON.stringify(
+        await playWavSerial(clip, anim, { onOpen: () => emitVoiceLink("usb", { source }) })
+      );
     } catch (err) {
       if (!(err instanceof SerialUnavailableError) || audioTransport() === "serial") throw err;
+      reason = err.message;
       process.stderr.write(`[speak] USB audio unavailable, using Wi-Fi: ${err.message}\n`);
     }
   }
+  emitVoiceLink("wifi", { reason, source });
   return postPlayWithRetry(playUrl, headers, clip);
 }
 
@@ -954,7 +960,7 @@ export async function speakToRobot(text, animation = "talking") {
         }).catch(() => {});
       }
       const playT0 = Date.now();
-      const out = await playOnRobot(anim, playUrl, headers, clip);
+      const out = await playOnRobot(anim, playUrl, headers, clip, source);
       const playWallMs = Date.now() - playT0;
       let playedMs;
       try {

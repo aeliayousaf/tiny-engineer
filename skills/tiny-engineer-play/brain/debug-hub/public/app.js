@@ -360,6 +360,27 @@ let ledger = null;
 /** Soft daily ChatGPT token budget for the GPT tok ring (from hub env). */
 let openaiTokenBudget = 500_000;
 let geminiTokenBudget = 500_000;
+
+function setAudioTransportUi(value) {
+  const sel = document.getElementById("audioTransportSelect");
+  if (sel && ["auto", "usb", "wifi"].includes(value)) sel.value = value;
+}
+
+/** Header chip: which cable the last spoken clip took to the robot. */
+function setVoiceLinkUi(v) {
+  const el = document.getElementById("voiceLink");
+  if (!el || !v?.link) return;
+  const usb = v.link === "usb";
+  el.textContent = usb ? "Voice · USB" : "Voice · Wi-Fi";
+  el.classList.toggle("ok", usb);
+  el.classList.toggle("wifi", !usb);
+  const when = v.t ? new Date(v.t).toLocaleTimeString() : "";
+  const parts = [usb ? "Speech audio is going over the USB cable" : "Speech audio is going over Wi-Fi"];
+  if (!usb && v.reason) parts.push(`Why: ${v.reason}`);
+  if (v.source) parts.push(`From: ${v.source}`);
+  if (when) parts.push(`Last clip: ${when}`);
+  el.title = parts.join("\n");
+}
 /** @type {any} */
 let elevenlabsQuota = null;
 
@@ -1481,6 +1502,8 @@ function applySnapshot(data) {
     const n = Number(data.geminiTokenBudget);
     if (Number.isFinite(n) && n > 0) geminiTokenBudget = n;
   }
+  if (data.voiceLink) setVoiceLinkUi(data.voiceLink);
+  if (data.audioTransport) setAudioTransportUi(data.audioTransport);
   if (data.elevenlabsQuota) elevenlabsQuota = data.elevenlabsQuota;
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
@@ -3599,6 +3622,10 @@ function connect() {
         setVoiceModeUi(msg);
       } else if (msg.type === "actions" && msg.actions) {
         setActionsUi(msg.actions);
+      } else if (msg.type === "audioTransport" && msg.audioTransport) {
+        setAudioTransportUi(msg.audioTransport);
+      } else if (msg.type === "voiceLink" && msg.voiceLink) {
+        setVoiceLinkUi(msg.voiceLink);
       } else if (msg.type === "liveStatus" && msg.liveStatus) {
         setLiveStatusUi(msg.liveStatus);
       } else if (msg.type === "micLive" && msg.micLive) {
@@ -3652,6 +3679,20 @@ el.musicDanceBtn?.addEventListener("click", async () => {
 
 el.voiceModeSelect?.addEventListener("change", () => {
   postVoiceMode({ mode: el.voiceModeSelect.value || "classic" });
+});
+
+document.getElementById("audioTransportSelect")?.addEventListener("change", async (e) => {
+  try {
+    const res = await fetch("/audio-transport", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ audioTransport: e.target.value || "auto" }),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (j.audioTransport) setAudioTransportUi(j.audioTransport);
+  } catch {
+    /* ignore */
+  }
 });
 
 el.liveVoiceSelect?.addEventListener("change", () => {

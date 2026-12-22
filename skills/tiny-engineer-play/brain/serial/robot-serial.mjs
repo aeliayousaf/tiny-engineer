@@ -47,9 +47,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Thrown when the USB link cannot be used at all; callers fall back to Wi-Fi. */
 export class SerialUnavailableError extends Error {}
 
+/** Dashboard choice; when present it wins over TINY_ENGINEER_AUDIO_TRANSPORT. */
+const PREF_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "audio-transport");
+
+function normalizeTransport(value) {
+  const v = String(value || "").trim().toLowerCase();
+  if (v === "serial" || v === "usb") return "serial";
+  if (v === "http" || v === "wifi" || v === "wi-fi") return "http";
+  if (v === "auto") return "auto";
+  return null;
+}
+
+/** @returns {"auto"|"serial"|"http"} */
 export function audioTransport() {
-  const v = env("TINY_ENGINEER_AUDIO_TRANSPORT", "auto").trim().toLowerCase();
-  return v === "serial" || v === "usb" ? "serial" : v === "http" || v === "wifi" ? "http" : "auto";
+  try {
+    const saved = normalizeTransport(fs.readFileSync(PREF_FILE, "utf8"));
+    if (saved) return saved;
+  } catch {}
+  return normalizeTransport(env("TINY_ENGINEER_AUDIO_TRANSPORT", "auto")) || "auto";
+}
+
+/** Save the dashboard choice ("auto" | "usb" | "wifi"). Returns the stored transport. */
+export function setAudioTransport(value) {
+  const next = normalizeTransport(value);
+  if (!next) throw new Error('audio transport must be "auto", "usb" or "wifi"');
+  fs.mkdirSync(path.dirname(PREF_FILE), { recursive: true });
+  fs.writeFileSync(PREF_FILE, `${next}\n`, "utf8");
+  return next;
 }
 
 export function serialAudioWanted() {
@@ -479,9 +503,13 @@ export class SerialPlayStream {
   }
 }
 
-/** Play one complete WAV over USB. Resolves the robot's { ok, played_ms }. */
-export async function playWavSerial(wav, name = "talking") {
+/**
+ * Play one complete WAV over USB. Resolves the robot's { ok, played_ms }.
+ * onOpen fires once the robot has accepted the stream (before audio is sent).
+ */
+export async function playWavSerial(wav, name = "talking", { onOpen } = {}) {
   const stream = await SerialPlayStream.open({ name });
+  onOpen?.();
   stream.write(wav);
   try {
     return await stream.end();
