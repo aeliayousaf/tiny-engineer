@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Orbitron:wght@500;600;700&family=Syne:wght@600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=pipe14" />
+    <link rel="stylesheet" href="/styles.css?v=pipe15" />
   </head>
   <body>
     <div class="boot" id="boot" role="status" aria-live="polite" aria-label="System boot sequence">
@@ -213,6 +213,17 @@
           >
             <span class="btn-ico" id="actionsIco" aria-hidden="true">⚡</span>
             <span id="actionsLabel">Actions Off</span>
+            <span class="switch" aria-hidden="true"></span>
+          </button>
+          <button
+            type="button"
+            id="memAlertBtn"
+            class="mem-alert-btn switch-btn"
+            title="High-memory warning. On: the robot says so when PC memory use reaches the limit (default 20 GB). Off: no warning."
+            aria-pressed="true"
+          >
+            <span class="btn-ico" aria-hidden="true">🧠</span>
+            <span id="memAlertLabel">Mem Warn On</span>
             <span class="switch" aria-hidden="true"></span>
           </button>
           <button
@@ -571,6 +582,6 @@
         </section>
       </div>
     </div>
-    <script src="/app.js?v=pipe14" type="module"></script>
+    <script src="/app.js?v=pipe15" type="module"></script>
   </body>
 </html>

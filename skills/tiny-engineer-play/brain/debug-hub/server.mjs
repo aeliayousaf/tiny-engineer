@@ -695,6 +695,77 @@ function geminiDailyTokenBudget() {
   return Number.isFinite(n) && n > 0 ? n : 500_000;
 }
 
+/**
+ * High-memory warning. When used RAM reaches MEMORY_ALERT_GB (default 20, 0 = off)
+ * the robot says so once; it re-arms after usage drops 1 GB below the limit, and
+ * repeats every MEMORY_ALERT_REPEAT_MIN minutes (default 30) while still high.
+ */
+const GIB = 1024 ** 3;
+let memAlertArmed = true;
+let memAlertLastAt = 0;
+
+function memoryAlertGb() {
+  const n = Number(env("MEMORY_ALERT_GB", "20"));
+  return Number.isFinite(n) && n >= 0 ? n : 20;
+}
+
+const MEM_ALERT_FILE = path.join(process.env.APPDATA || "", "tiny-engineer", "memory-alert");
+
+/** Dashboard switch ("on" | "off" in %APPDATA%\tiny-engineer\memory-alert); default on. */
+function memoryAlertEnabled() {
+  try {
+    const v = fs.readFileSync(MEM_ALERT_FILE, "utf8").trim().toLowerCase();
+    if (v === "off") return false;
+    if (v === "on") return true;
+  } catch {}
+  return true;
+}
+
+function setMemoryAlertEnabled(on) {
+  fs.mkdirSync(path.dirname(MEM_ALERT_FILE), { recursive: true });
+  fs.writeFileSync(MEM_ALERT_FILE, on ? "on\n" : "off\n", "utf8");
+  if (on) memAlertArmed = true; // turning it back on warns again right away if still high
+  return on;
+}
+
+function checkMemoryAlert(stats) {
+  if (!memoryAlertEnabled()) return;
+  const limit = memoryAlertGb();
+  const used = Number(stats?.memUsed);
+  if (!limit || !Number.isFinite(used) || used <= 0) return;
+  const usedGb = used / GIB;
+  if (usedGb < limit - 1) {
+    memAlertArmed = true;
+    return;
+  }
+  if (usedGb < limit) return;
+  const now = Date.now();
+  const repeatMs = Math.max(1, Number(env("MEMORY_ALERT_REPEAT_MIN", "30")) || 30) * 60_000;
+  if (!memAlertArmed && now - memAlertLastAt < repeatMs) return;
+  memAlertArmed = false;
+  memAlertLastAt = now;
+  const amount = usedGb.toFixed(1);
+  const text = `Warning. Memory utilization is ${amount} gigabytes, and that is high.`;
+  console.log(`debug-hub: memory alert — ${amount} GB used (limit ${limit} GB)`);
+  broadcast({ type: "memoryAlert", memoryAlert: { usedGb: Number(amount), limitGb: limit, t: now } });
+  try {
+    const child = spawn(process.execPath, [SPEAK_JS, text, "talking"], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      // Source "speak" so Cursor quiet mode never mutes a warning.
+      env: { ...process.env, TINY_ENGINEER_DEBUG_SOURCE: "speak" },
+    });
+    child.unref();
+  } catch (err) {
+    console.error("debug-hub: memory alert speak failed", err);
+  }
+}
+
+function memoryAlertState() {
+  return { enabled: memoryAlertEnabled(), limitGb: memoryAlertGb() };
+}
+
 let overlayState = { seq: 0, shapes: [] };
 /** Which cable the last spoken clip took to the robot ("usb" | "wifi"); set by speak.mjs / live-session. */
 let voiceLink = { link: null, reason: null, source: null, t: 0 };
@@ -793,6 +864,7 @@ function snapshot() {
     geminiTokenBudget: geminiDailyTokenBudget(),
     voiceLink,
     audioTransport: audioTransportUi(),
+    memoryAlertSetting: memoryAlertState(),
     elevenlabsQuota: getElevenQuotaCached(),
     systemStats: getSystemStatsCached(),
     talkAmplitude,
@@ -1259,6 +1331,24 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && p === "/memory-alert") {
+    send(res, 200, { ok: true, memoryAlert: memoryAlertState() });
+    return;
+  }
+
+  if (req.method === "POST" && p === "/memory-alert") {
+    try {
+      const raw = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      setMemoryAlertEnabled(Boolean(raw.enabled ?? raw.on));
+      const memoryAlert = memoryAlertState();
+      broadcast({ type: "memoryAlertSetting", memoryAlert });
+      send(res, 200, { ok: true, memoryAlert });
+    } catch (err) {
+      send(res, 400, { ok: false, error: String(err?.message || err) });
+    }
+    return;
+  }
+
   if (req.method === "GET" && p === "/audio-transport") {
     send(res, 200, { ok: true, audioTransport: audioTransportUi() });
     return;
@@ -1649,7 +1739,10 @@ server.listen(PORT, HOST, () => {
 
   const pushSystemStats = () =>
     refreshSystemStats()
-      .then((s) => broadcast({ type: "systemStats", systemStats: s }))
+      .then((s) => {
+        broadcast({ type: "systemStats", systemStats: s });
+        checkMemoryAlert(s);
+      })
       .catch(() => {});
   pushSystemStats();
   setInterval(pushSystemStats, 2000).unref?.();

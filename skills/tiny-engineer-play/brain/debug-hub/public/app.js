@@ -361,6 +361,37 @@ let ledger = null;
 let openaiTokenBudget = 500_000;
 let geminiTokenBudget = 500_000;
 
+let memAlertOn = true;
+
+function setMemAlertUi(m) {
+  if (!m) return;
+  memAlertOn = Boolean(m.enabled);
+  const btn = document.getElementById("memAlertBtn");
+  if (btn) {
+    btn.classList.toggle("off", !memAlertOn);
+    btn.setAttribute("aria-pressed", memAlertOn ? "true" : "false");
+    if (m.limitGb) {
+      btn.title = `High-memory warning at ${m.limitGb} GB. On: the robot says so when PC memory use reaches the limit. Off: no warning.`;
+    }
+  }
+  const label = document.getElementById("memAlertLabel");
+  if (label) label.textContent = memAlertOn ? "Mem Warn On" : "Mem Warn Off";
+}
+
+document.getElementById("memAlertBtn")?.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/memory-alert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: !memAlertOn }),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (j.memoryAlert) setMemAlertUi(j.memoryAlert);
+  } catch {
+    /* ignore */
+  }
+});
+
 function setAudioTransportUi(value) {
   const sel = document.getElementById("audioTransportSelect");
   if (sel && ["auto", "usb", "wifi"].includes(value)) sel.value = value;
@@ -1504,6 +1535,7 @@ function applySnapshot(data) {
   }
   if (data.voiceLink) setVoiceLinkUi(data.voiceLink);
   if (data.audioTransport) setAudioTransportUi(data.audioTransport);
+  if (data.memoryAlertSetting) setMemAlertUi(data.memoryAlertSetting);
   if (data.elevenlabsQuota) elevenlabsQuota = data.elevenlabsQuota;
   if (data.systemStats) systemStats = data.systemStats;
   if (data.talkAmplitude) startTalkAmplitude(data.talkAmplitude);
@@ -3622,6 +3654,8 @@ function connect() {
         setVoiceModeUi(msg);
       } else if (msg.type === "actions" && msg.actions) {
         setActionsUi(msg.actions);
+      } else if (msg.type === "memoryAlertSetting" && msg.memoryAlert) {
+        setMemAlertUi(msg.memoryAlert);
       } else if (msg.type === "audioTransport" && msg.audioTransport) {
         setAudioTransportUi(msg.audioTransport);
       } else if (msg.type === "voiceLink" && msg.voiceLink) {

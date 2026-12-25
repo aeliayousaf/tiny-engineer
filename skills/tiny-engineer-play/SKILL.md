@@ -145,6 +145,12 @@ the choice is saved in `%APPDATA%\tiny-engineer\audio-transport` and overrides
 `TINY_ENGINEER_AUDIO_TRANSPORT=auto|serial|http` (default `auto`). USB only never
 falls back, so speech fails if the cable is out. The header chip
 (**Voice · USB / Wi-Fi**) shows which link the last clip used.
+**High-memory warning.** Switch it on/off with the **Mem Warn** button in the dashboard
+toolbar (saved in `%APPDATA%\tiny-engineer\memory-alert`). While the dashboard hub runs, the robot says "Warning.
+Memory utilization is X gigabytes, and that is high." once when used RAM reaches
+`MEMORY_ALERT_GB` (default 20; `0` turns it off). It re-arms after usage drops 1 GB
+below the limit and repeats every `MEMORY_ALERT_REPEAT_MIN` minutes (default 30)
+while still high.
 `TINY_ENGINEER_PORT=COM3` (empty = autodetect VID 303A). Sound effects
 (`play-wav.ps1`, idle fart, hook chatter curl path) still use Wi-Fi.
 
@@ -609,3 +615,4 @@ Speech / DictationGrammar. Robot must be on Wi‑Fi (`ws://<host>:81/mic`).
 | Jarvis cuts himself off | Check `%TEMP%\te-barge-out.txt`; raise `TE_BARGE_VAD` / `TE_BARGE_SPEECH_MS`, or `TE_BARGE_IN=0` |
 | Talking over Jarvis does nothing | `py -m pip install livekit`; lower `TE_BARGE_MIN_DBFS`; F8 always interrupts |
 | Robot dances to noise / never dances | `MUSIC` lines in `%TEMP%\te-wake-local-out.txt`; tune `TE_MUSIC_BEAT` / `TE_MUSIC_ACTIVE`; flash firmware with `dance` |
+

@@ -822,20 +822,20 @@ export async function synthesizeRobotWav(text, provider) {
 export async function speakToRobot(text, animation = "talking") {
   const cleaned = String(text || "").trim();
   if (!cleaned) throw new Error("empty speak text");
-  const { turnId, source } = resolveSpeakTurn();
+  const { turnId, source, owned } = resolveSpeakTurn();
   // Quiet mode only mutes Cursor hook chatter — Hey Jarvis / explicit speak stay on.
   if (isQuietMode() && source === "cursor") {
     return JSON.stringify({ ok: true, quiet: true, played_ms: 0 });
   }
   const ttsT0 = Date.now();
-  if (source === "speak" || source === "cursor") {
-    await emitDebugEvent({
-      turnId,
-      source,
-      stage: source === "cursor" ? "cursor" : "speak",
-      status: "start",
-      detail: { text: cleaned.slice(0, 120), source },
-    });
+  // Only open (and close) the cursor/speak stage when this process owns the turn.
+  // A hook-started turn already ended its cursor stage before spawning us; a second
+  // "start" here would leave it showing "Running" forever.
+  if (owned && (source === "speak" || source === "cursor")) {
+    const stage = source === "cursor" ? "cursor" : "speak";
+    const detail = { text: cleaned.slice(0, 120), source };
+    await emitDebugEvent({ turnId, source, stage, status: "start", detail });
+    await emitDebugEvent({ turnId, source, stage, status: "end", detail });
   }
   await emitDebugEvent({
     turnId,
